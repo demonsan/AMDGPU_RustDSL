@@ -30,13 +30,25 @@ if (-not $Repo) { $Repo = (Get-Location).Path }
 $cfg = @{
     node1 = @{ host = '192.0.2.1'; work = '/data/user/amdrustdsl'; lock = $false }
     node2 = @{ host = 'gpu-node.example.invalid'; work = '$HOME/amdrustdsl'; lock = $true }
-    node3 = @{ host = '192.0.2.3'; user = 'amd'; work = '/data/user/amdrustdsl'; lock = $true; pergpu = $true; extra = 'export HIPCC_COMPILE_FLAGS_APPEND=--gcc-install-dir=/usr/lib/gcc/x86_64-linux-gnu/15 CCC_OVERRIDE_OPTIONS=+--gcc-install-dir=/usr/lib/gcc/x86_64-linux-gnu/15' }   # Ubuntu 26.04: gcc 16 has no libstdc++ headers; clang must use gcc 15
+    node3 = @{ host = '192.0.2.3'; user = 'amd'; work = '/data/user/amdrustdsl'; lock = $true; pergpu = $true; password = $true; extra = 'export HIPCC_COMPILE_FLAGS_APPEND=--gcc-install-dir=/usr/lib/gcc/x86_64-linux-gnu/15 CCC_OVERRIDE_OPTIONS=+--gcc-install-dir=/usr/lib/gcc/x86_64-linux-gnu/15' }   # Ubuntu 26.04: gcc 16 has no libstdc++ headers; clang must use gcc 15
 }[$Node]
 $user = if ($cfg.user) { $cfg.user } else { 'user' }
 $key = Join-Path $env:USERPROFILE '.ssh\id_ed25519'
 $kh = Join-Path $env:USERPROFILE '.ssh\mi450_known_hosts'
 $wsdir = "$($cfg.work)/ws/$Tag"
 $sshBase = @('-i', $key, '-o', 'BatchMode=yes', '-o', 'ConnectTimeout=20', '-o', 'ServerAliveInterval=20', '-o', 'StrictHostKeyChecking=accept-new', '-o', "UserKnownHostsFile=$kh", "$user@$($cfg.host)")
+$scpAuth = @('-i', $key, '-o', 'BatchMode=yes')
+
+# node3: key login is NOT allowed (policy): password login only, through a local credential-helper helper (%USERPROFILE%\.ssh\<node>-credential-helper.cmd,
+# outside the repo: the password never enters the repository). No key is ever installed on the node.
+if ($cfg.password) {
+    $credential-helper = Join-Path $env:USERPROFILE ".ssh\$Node-credential-helper.cmd"
+    if (-not (Test-Path $credential-helper)) { Write-Error "missing $credential-helper (echoes the node password)"; exit 250 }
+    $env:SSH_credential-helper = $credential-helper; $env:SSH_credential-helper_REQUIRE = 'force'; if (-not $env:DISPLAY) { $env:DISPLAY = 'x' }
+    $pw = @('-o', 'PubkeyAuthentication=no', '-o', 'PreferredAuthentications=password,keyboard-interactive', '-o', 'NumberOfPasswordPrompts=1')
+    $sshBase = $pw + @('-o', 'ConnectTimeout=20', '-o', 'ServerAliveInterval=20', '-o', 'StrictHostKeyChecking=accept-new', '-o', "UserKnownHostsFile=$kh", "$user@$($cfg.host)")
+    $scpAuth = $pw
+}
 
 function Invoke-Remote([string]$bash, [switch]$Wrap) {
     if ($Wrap) { $bash = "echo @@MI450-BEGIN@@`n" + $bash + "`n" + 'echo "@@MI450-END rc=$?@@"' }
@@ -73,7 +85,7 @@ if ($Sync) {
     $sz = [math]::Round((Get-Item $tgz).Length / 1MB, 1)
     Write-Host "[mi450] syncing $sz MB to $Node"
     $rcMk = Invoke-Remote ("mkdir -p " + $wsdir.Replace('$HOME', '~')) -Wrap
-    $scpArgs = @('-i', $key, '-o', 'BatchMode=yes', '-o', 'StrictHostKeyChecking=accept-new', '-o', "UserKnownHostsFile=$kh")
+    $scpArgs = $scpAuth + @('-o', 'StrictHostKeyChecking=accept-new', '-o', "UserKnownHostsFile=$kh")
     $eap2 = $ErrorActionPreference; $ErrorActionPreference = 'Continue'
     $scprc = 1; for ($try = 0; $try -lt 3 -and $scprc -ne 0; $try++) { if ($try -gt 0) { Start-Sleep 5 }; & scp @scpArgs $tgz ($user + "@" + $cfg.host + ":" + $wsdir.Replace('$HOME', '~') + "/src.tgz") 2>&1 | Out-Null; $scprc = $LASTEXITCODE }
     $ErrorActionPreference = $eap2
