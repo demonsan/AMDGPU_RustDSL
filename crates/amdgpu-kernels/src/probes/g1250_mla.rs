@@ -302,3 +302,41 @@ fn mla_g1250_qh16_with(name: &str, async_kv: bool, slots: u8, prefetch: bool) ->
     b.end_if();
     b.finish()
 }
+
+/// `global_load_tr8_b64` against `ds_load_tr8_b64` on the same 16 x 16-byte tile (host `tests/gpu/g1250_gtr8_host.cpp`): every lane l
+/// addresses row l % 16, half l / 16 (8 bytes at 16 (l % 16) + 8 (l / 16)) of `src`, once through the transposing global load and once
+/// through LDS (the tile copied there first); out[2 l ..] = the global result, out[64 + 2 l ..] = the LDS one. Kernargs: src @0, out @8.
+pub fn probe_g1250_gtr8() -> Function {
+    let mut b = FnBuilder::new("probe_g1250_gtr8", 32);
+    b.arg("src", DType::Ptr, 0, 8);
+    b.arg("out", DType::Ptr, 8, 8);
+    b.arg_tensor("src", Ext::c(256));
+    b.arg_tensor("out", Ext::c(128 * 4));
+    b.lds(256);
+    let ps = b.let_(Op::KernargPtr { offset: 0 });
+    let po = b.let_(Op::KernargPtr { offset: 8 });
+    let tid = b.let_(Op::WorkitemId);
+    // the tile into LDS: lane l copies bytes 8 l .. 8 l + 7
+    let o8 = b.let_(Op::ShlI32(Opnd::Val(tid), Opnd::I32(3)));
+    let q8 = b.let_(Op::PtrAdd { base: Opnd::Val(ps), byte_off: Opnd::Val(o8) });
+    let v = b.load_global(q8, 0, MemTy::B64);
+    b.store_lds(o8, v, MemTy::B64, false);
+    b.wait_lds(0);
+    b.barrier();
+    let row = b.let_(Op::AndI32(Opnd::Val(tid), Opnd::I32(15)));
+    let half = b.let_(Op::LshrI32(Opnd::Val(tid), Opnd::I32(4)));
+    let ra = b.let_(Op::ShlI32(Opnd::Val(row), Opnd::I32(4)));
+    let ha = b.let_(Op::ShlI32(Opnd::Val(half), Opnd::I32(3)));
+    let addr = b.add_i32(ra, ha);
+    let qg = b.let_(Op::PtrAdd { base: Opnd::Val(ps), byte_off: Opnd::Val(addr) });
+    let g = b.load_global(qg, 0, MemTy::TrB8);
+    let l = b.load_lds_tr_b8(addr);
+    for (k, x) in [(0u32, g), (256u32, l)] {
+        let q = b.let_(Op::PtrAdd { base: Opnd::Val(po), byte_off: Opnd::Val(o8) });
+        let x0 = b.frag_slice(Opnd::Val(x), 0, 1);
+        let x1 = b.frag_slice(Opnd::Val(x), 1, 1);
+        b.store_global(q, k, x0, MemTy::B32, false);
+        b.store_global(q, k + 4, x1, MemTy::B32, false);
+    }
+    b.finish()
+}

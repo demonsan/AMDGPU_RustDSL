@@ -225,6 +225,7 @@ pub fn kernel_by_name_raw(name: &str) -> Option<amdgpu_dsl::Function> {
         "probe_g1250_wmma_f4" => Some(crate::probes::g1250::probe_g1250_wmma_f4()),
         "probe_g1250_wmma_f4_row1" => Some(crate::probes::g1250::probe_g1250_wmma_f4_row1()),
         "probe_g1250_wmma_loop" => Some(crate::probes::g1250_bw::probe_g1250_wmma_loop()),
+        "probe_g1250_gtr8" => Some(crate::probes::g1250_mla::probe_g1250_gtr8()),
         "gemm_g1250_tdm_fp8_k128" => Some(crate::probes::g1250_gemm::gemm_tdm_fp8(2)),
         "gemm_g1250_tdm_fp8_k192" => Some(crate::probes::g1250_gemm::gemm_tdm_fp8(3)),
         "gemm_g1250_tdm_stage_fp8" => Some(crate::probes::g1250_gemm::gemm_tdm_stage_fp8()),
