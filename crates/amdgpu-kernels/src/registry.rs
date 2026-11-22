@@ -38,11 +38,18 @@ pub fn kernel_by_name_raw(name: &str) -> Option<amdgpu_dsl::Function> {
         }
     }
     // skinny-M experiment (64 x 32 tile, deep ring)
-    if let Some(rest) = name.strip_prefix("exp_gemm_g1250_tdm_stage_f4_64x32_ks4_s") {
-        let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
-        let tail = &rest[digits.len()..];
-        if !digits.is_empty() && digits.parse::<u32>().map_or(false, |d| (3..=12).contains(&d)) && ["_epit_roles", "_epit_roles_stamps"].contains(&tail) {
-            return Some(crate::probes::g1250_gemm::gemm_tdm_stage_f4_skinny(name));
+    for bmp in ["64x32", "128x32", "256x32"] {
+        if let Some(rest) = name.strip_prefix(&format!("exp_gemm_g1250_tdm_stage_f4_{bmp}_ks4_s")) {
+            let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
+            let tail = &rest[digits.len()..];
+            if let Some(tokens) = tail.strip_prefix("_epit_roles") {
+                if !digits.is_empty()
+                    && digits.parse::<u32>().map_or(false, |d| (3..=12).contains(&d))
+                    && tokens.split('_').filter(|s| !s.is_empty()).all(|t| ["lazy", "sshuf", "pre3", "stamps"].contains(&t))
+                {
+                    return Some(crate::probes::g1250_gemm::gemm_tdm_stage_f4_skinny(name));
+                }
+            }
         }
     }
     // the 256-K-stage variant (ks 2) of the same experiment
