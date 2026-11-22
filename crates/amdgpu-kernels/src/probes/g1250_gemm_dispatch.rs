@@ -108,6 +108,32 @@ pub fn choose(m: i64, n: i64, k: i64) -> Option<F4Choice> {
     None
 }
 
+/// The skinny-M (decode) kernels: the activation rows M (<= 128) are padded to a multiple of 64 (`skinny_m_pad`: the A and A-scale buffers hold that many rows, rows >= M of C are undefined), the
+/// weights N x K (K a multiple of 512) are streamed once by tiles of 32 / 64 weight rows, bf16 output, natural layouts, no cluster, no persistent grid. `None` = the vendor kernel is as good or better
+/// (node2, 2026-11-22, paired, bit-exact; the table is in docs/mxfp4-gemm-gfx1250-plan.md): M <= 64 wins everywhere measured except N >= 24576 with K > 2048 (36864 x 7168: 1.6 x); 64 < M <= 128 wins
+/// only for N <= 8192 (N = 16384 squares: 1.5 x, N >= 24576: 1.0 - 2.7 x).
+pub fn choose_skinny(m: i64, n: i64, k: i64) -> Option<F4Choice> {
+    if m < 1 || m > 128 || n < 32 || n % 32 != 0 || k % 512 != 0 || k < 512 {
+        return None;
+    }
+    if (m > 64 && n > 8192) || (k > 2048 && n >= 24576) {
+        return None;
+    }
+    // K <= 2048 and N a multiple of 64: 64 weight rows per workgroup, 2 slots (the small-K / large-N shapes: fewer workgroups, less fixed work); else 32 rows with a 4-slot lazy ring (needs K >= 1536)
+    let (kernel, bn) = if k <= 2048 && n % 64 == 0 {
+        ("gemm_g1250_tdm_stage_f4_64x64_ks4_s2_epit_roles_bf16_e7", 64)
+    } else if k >= 1536 {
+        ("gemm_g1250_tdm_stage_f4_64x32_ks4_s4_epit_roles_lazy_bf16_e7", 32)
+    } else {
+        return None;
+    };
+    Some(F4Choice { kernel, block: (64, bn, 128), cluster: None, persistent: false, out_bf16: true, b_preshuffle: 0, scale_shuffle: false })
+}
+
+/// M padded to the skinny tile's 64 rows (the host `M` argument).
+pub fn skinny_m_pad(m: i64) -> i64 {
+    (m + 63) / 64 * 64
+}
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -155,4 +181,32 @@ mod tests {
         assert!(choose(4096, 4096, 1000).is_none());
         assert!(choose(1000, 4096, 2048).is_none());
     }
-}
+
+    #[test]
+    fn skinny_rows_follow_the_paired_measurements() {
+        // M <= 64, the decode list
+        for &(nn, kk, want) in &[(7168i64, 2048i64, "64x64"), (2112, 7168, "64x32"), (24576, 1536, "64x64"), (32768, 512, "64x64"), (7168, 16384, "64x32"), (4096, 7168, "64x32"), (7168, 18432, "64x32"), (4096, 4096, "64x32"), (8192, 8192, "64x32"), (16384, 16384, "64x32")] {
+            for &m in &[1i64, 8, 16, 32, 64] {
+                let c = choose_skinny(m, nn, kk).unwrap_or_else(|| panic!("{m} {nn} {kk}"));
+                assert!(c.kernel.contains(&format!("_{want}_")), "{m} {nn} {kk}: {}", c.kernel);
+                assert!(c.out_bf16 && c.cluster.is_none() && !c.persistent && c.b_preshuffle == 0 && !c.scale_shuffle);
+                assert_eq!(c.block.0, 64);
+            }
+        }
+        // the vendor kernel keeps the huge-N / large-K shape and the M = 128 shapes it wins or ties
+        assert!(choose_skinny(1, 36864, 7168).is_none());
+        assert!(choose_skinny(128, 36864, 7168).is_none());
+        assert!(choose_skinny(128, 16384, 16384).is_none());
+        assert!(choose_skinny(128, 24576, 1536).is_none());
+        assert!(choose_skinny(128, 32768, 512).is_none());
+        assert!(choose_skinny(128, 8192, 8192).is_some());
+        assert!(choose_skinny(128, 7168, 18432).is_some());
+        // outside the kernels' contract
+        assert!(choose_skinny(129, 4096, 4096).is_none());
+        assert!(choose_skinny(16, 4100, 4096).is_none());
+        assert!(choose_skinny(16, 4096, 4000).is_none());
+        // M padding
+        assert_eq!(skinny_m_pad(1), 64);
+        assert_eq!(skinny_m_pad(64), 64);
+        assert_eq!(skinny_m_pad(65), 128);
+    }}

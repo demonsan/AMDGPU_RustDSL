@@ -94,6 +94,19 @@ mod tests {
     }
 
     #[test]
+    fn the_skinny_dispatch_choices_are_legal_launches() {
+        use crate::probes::g1250_gemm_dispatch::{choose_skinny, skinny_m_pad};
+        for &(n, k) in &[(7168i64, 2048i64), (2112, 7168), (24576, 1536), (32768, 512), (7168, 16384), (4096, 7168), (7168, 18432), (4096, 4096), (8192, 8192), (16384, 16384)] {
+            for &m in &[1i64, 16, 64, 128] {
+                if let Some(c) = choose_skinny(m, n, k) {
+                    let (bm, bn) = (c.block.0 as i64, c.block.1 as i64);
+                    assert!(grid_error(0, false, n / bn, skinny_m_pad(m) / bm, n / bn, skinny_m_pad(m) / bm, 1, 1).is_ok(), "{m} {n} {k}");
+                }
+            }
+        }
+    }
+
+    #[test]
     fn the_shipped_dispatch_choices_are_legal_launches() {
         // every kernel of the dispatch module on its documented host options launches a legal grid (default PERSIST = min(256, tiles) for the persistent ones)
         use crate::probes::g1250_gemm_dispatch::{choose, choose_bf16_shuffled, choose_shuffled};
