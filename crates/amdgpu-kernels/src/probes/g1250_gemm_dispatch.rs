@@ -42,6 +42,9 @@ pub fn choose_shuffled(m: i64, n: i64, k: i64) -> Option<F4Choice> {
         T256X128_S
     } else if c.kernel == M4 {
         M4_S
+    } else if c.kernel == D && k >= 4096 && m % 1024 == 0 && n % 1024 == 0 && (144..=256).contains(&((m / 256) * (n / 256))) {
+        // 144 .. 256 tiles on a 4 x 4 grid with many K iterations: the one-tile multicast kernel on shuffled scales beats the non-cluster kernel by 3 - 4 % (node4 3072^2: K 4096 13.1 vs 13.7 us, K 8192 21.5 vs 22.1)
+        M4_S
     } else {
         return Some(c);
     };
@@ -134,7 +137,9 @@ mod tests {
         let s = choose_shuffled(8192, 8192, 8192).unwrap();
         assert_eq!((s.kernel, s.scale_shuffle, s.persistent), (PCC_S, true, true));
         assert_eq!(choose_shuffled(4096, 2048, 4096).unwrap().kernel, T256X128_S);
-        assert!(!choose_shuffled(3072, 3072, 2048).unwrap().scale_shuffle);
+        assert!(!choose_shuffled(3072, 3072, 2048).unwrap().scale_shuffle);   // K 2048: the non-cluster kernel (equal)
+        assert_eq!(choose_shuffled(3072, 3072, 4096).unwrap().kernel, M4_S);
+        assert!(choose_shuffled(3072, 3072, 4096).unwrap().scale_shuffle);
         assert_eq!(choose_shuffled(4096, 4096, 1536).unwrap().kernel, M4_S);
         let bs = choose_bf16_shuffled(4096, 4096, 1024).unwrap();
         assert_eq!((bs.kernel, bs.out_bf16, bs.scale_shuffle), (M4_BF16_S, true, true));
