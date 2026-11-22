@@ -616,7 +616,7 @@ pub fn mla_g1250_qh16_ws2X() -> Function {
 
 /// the fused KV split on top of the current `_ws` (mode 2, ralru, the lean / last-page-apart form, the padded merge); for B below the CU count
 pub fn mla_g1250_qh16_wskfN() -> Function {
-    with_split_abi(with_mode2(with_vopd(mla_ws_with("mla_g1250_qh16_wskfN", false, 64 | 32 | 524288 | 16384 | 65536 | 256 | 1073741824, false))), 2, 16)
+    with_split_abi(with_mode2(with_vopd(mla_ws_with("mla_g1250_qh16_wskfN", false, 64 | 32 | 524288 | 16384 | 65536 | 256 | 1073741824 | 2147483648 | (1u64 << 32), false))), 2, 16)
 }
 
 pub fn mla_g1250_qh16_wsbm() -> Function {
@@ -2111,11 +2111,26 @@ fn mla_ws_with(name: &str, dsplit: bool, branchless: u64, pipe: bool) -> Functio
     stamp(&mut b);
     if split {
         // the partial of this work-group: O un-normalised (scaled to the merged max), the max and the sum of head h
-        let fb: Vec<ValueId> = (0..nwl).map(|wi| b.bind_i32(ev(h) * 2048 + ev(d0) * 4 + ev(wl[wi]) * 32768 + mo.base as i32)).collect();
+        // (bit 31) the lane-interleaved read here too: chunk k of thread j = dims 4 (8 k + j) .. (8 threads of a head on consecutive chunks)
+        let ileave = branchless & 2147483648 != 0 && dg == 1;
+        let jj = b.bind_i32(ev(tid) & 7);
+        let fb: Vec<ValueId> = (0..nwl)
+            .map(|wi| {
+                if ileave {
+                    if mpad {
+                        b.bind_i32(ev(h) * 2048 + (ev(h) >> 3) * 64 + ev(jj) * 16 + ev(wl[wi]) * wstride + mo.base as i32)
+                    } else {
+                        b.bind_i32(ev(h) * 2048 + ev(jj) * 16 + ev(wl[wi]) * wstride + mo.base as i32)
+                    }
+                } else {
+                    b.bind_i32(ev(h) * 2048 + ev(d0) * 4 + ev(wl[wi]) * 32768 + mo.base as i32)
+                }
+            })
+            .collect();
     let outs: Vec<ValueId> = mo.at(&t0).read(&mut b, |b| {
             let mut acc: Vec<Option<ValueId>> = vec![None; 64];
             for wi in 0..nwl {
-                let v4s: Vec<ValueId> = (0..16).map(|k| { let a = b.bind_i32(ev(fb[wi]) + 16 * k); b.load_lds_b128(a) }).collect();
+                let v4s: Vec<ValueId> = (0..16).map(|k| { let a = b.bind_i32(ev(fb[wi]) + if ileave { 128 * k } else { 16 * k }); b.load_lds_b128(a) }).collect();
                 for k in 0..16 {
                     let v4 = v4s[k as usize];
                     for e in 0..4u8 {
@@ -2135,7 +2150,7 @@ fn mla_ws_with(name: &str, dsplit: bool, branchless: u64, pipe: bool) -> Functio
         let pws = b.let_(Op::KernargPtr { offset: 80 });
         let s_count = b.let_(Op::KernargI32 { offset: 100 });
         let wsb = b.bind_i32((ev(bidx) * ev(s_count) + ev(sid)) * WS_BYTES as i32);
-        let wo = b.bind_i32(ev(wsb) + (ev(h) * 512 + ev(d0)) * 4);
+        let wo = if ileave { b.bind_i32(ev(wsb) + (ev(h) * 512 + ev(jj) * 4) * 4) } else { b.bind_i32(ev(wsb) + (ev(h) * 512 + ev(d0)) * 4) };
         let pwo = b.let_(Op::PtrAdd { base: Opnd::Val(pws), byte_off: Opnd::Val(wo) });
         if fused {
             b.buf_produce("ws", sid);
@@ -2143,7 +2158,7 @@ fn mla_ws_with(name: &str, dsplit: bool, branchless: u64, pipe: bool) -> Functio
         for k in 0..16u32 {
             let parts: Vec<Opnd> = (0..4).map(|i| Opnd::Val(b.let_(Op::BitcastI32(Opnd::Val(outs[4 * k as usize + i]))))).collect();
             let v = b.frag_cat(&parts);
-            b.store_global(pwo, 16 * k, v, MemTy::B128, false);
+            b.store_global(pwo, if ileave { 128 * k } else { 16 * k }, v, MemTy::B128, false);
         }
         let wm = b.bind_i32(ev(wsb) + (8192 + ev(h)) * 4);
         let pwm = b.let_(Op::PtrAdd { base: Opnd::Val(pws), byte_off: Opnd::Val(wm) });
