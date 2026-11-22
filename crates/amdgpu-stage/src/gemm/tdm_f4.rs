@@ -167,6 +167,8 @@ pub struct TdmF4Body {
     pub row1: bool,
     /// timing-only bound: no scale tiles are loaded or read (every scale operand is a constant register): wrong results, measures the LDS / L2 cost of the scales
     pub noscale: bool,
+    /// wide scale loads: ONE `ds_load_b128` per scale row block at the start of the window returns the scales of all four sub-steps (16 bytes per row = K / 32 for 512 K): 8 - 12 LDS instructions per window instead of 48
+    pub wsc: bool,
     /// K rotation (cluster kernels): the tile's K slices are visited from a per-cluster start (physical K offset = (logical + rot) mod K): the clusters of a row / column no longer request the same A / B slice at the same time
     /// (L2 tag stalls of the lockstep requests); (rot in K elements, K) of the workgroup, constant over its tiles and equal in a whole cluster
     pub krot: Option<(ValueId, ValueId)>,
@@ -469,7 +471,7 @@ impl PipeBody for TdmF4Body {
         }
         let (a_s, b_s, sa_s, sb_s) = (self.a.clone(), self.b.clone(), self.sa.clone(), self.sb.clone());
         let (ra, rb, rsa, rsb) = (a_s.at(&t.cur), b_s.at(&t.cur), sa_s.at(&t.cur), sb_s.at(&t.cur));
-        let (perm_c, scale_shuf_c, pre3_c, row1_c, noscale_c) = (self.perm, self.scale_shuf, self.pre3, self.row1, self.noscale);
+        let (perm_c, scale_shuf_c, pre3_c, row1_c, noscale_c, wsc_c) = (self.perm, self.scale_shuf, self.pre3, self.row1, self.noscale, self.wsc);
         let sb_static: Option<[ValueId; 4]> = match t.cur.slot {
             Opnd::I32(k) if (k as usize) < self.slot_bases.len() => Some(self.slot_bases[k as usize]),
             _ => None,
@@ -484,6 +486,28 @@ impl PipeBody for TdmF4Body {
             fb: Vec<Opnd>,
             sb: Vec<Opnd>,
         }
+        let wsc_v: Option<(Vec<ValueId>, Vec<ValueId>)> = if wsc_c && !noscale_c {
+            assert!(!scale_shuf_c && sh.ks == 4, "wide scale loads: row-major scales, 512-K slots");
+            let mut sa4: Vec<ValueId> = Vec::new();
+            let mut sb4: Vec<ValueId> = Vec::new();
+            rsa.read(b, |b| {
+                for i in 0..sh.tm {
+                    let addr = b.bind_i32((match sb_static { Some(v) => ev(v[2]), None => rsa.base() + ev(sabase) }) + i * 32 * srow_bytes);
+                    sa4.push(b.load_lds_b128(addr));
+                }
+            });
+            rsb.read(b, |b| {
+                let n = if row1_c { sh.tn / 2 } else { sh.tn };
+                for p in 0..n {
+                    let step = if row1_c { 32 } else { 16 };
+                    let addr = b.bind_i32((match sb_static { Some(v) => ev(v[3]), None => rsb.base() + ev(sbbase) }) + p * step * srow_bytes);
+                    sb4.push(b.load_lds_b128(addr));
+                }
+            });
+            Some((sa4, sb4))
+        } else {
+            None
+        };
         let load = |b: &mut FnBuilder, s: i32| -> Frags {
             let mut f = Frags { fa: Vec::new(), sa: Vec::new(), fb: Vec::new(), sb: Vec::new() };
             ra.read(b, |b| {
@@ -507,7 +531,15 @@ impl PipeBody for TdmF4Body {
                     f.sb.push(Opnd::Val(c));
                 }
             }
-            if !noscale_c {
+            if let Some((sa4, sb4)) = &wsc_v {
+                for &v in sa4 {
+                    f.sa.push(Opnd::Val(b.frag_slice(Opnd::Val(v), s as u8, 1)));
+                }
+                for &v in sb4 {
+                    f.sb.push(Opnd::Val(b.frag_slice(Opnd::Val(v), s as u8, 1)));
+                }
+            }
+            if !noscale_c && wsc_v.is_none() {
             rsa.read(b, |b| {
                 for i in 0..sh.tm {
                     let st = if scale_shuf_c { 128 * s } else { 4 * s };
@@ -526,7 +558,7 @@ impl PipeBody for TdmF4Body {
                     f.fb.push(Opnd::Val(b.frag_cat(&parts)));
                 }
             });
-            if !noscale_c {
+            if !noscale_c && wsc_v.is_none() {
             rsb.read(b, |b| {
                 if row1_c {
                     for p in 0..sh.tn / 2 {
