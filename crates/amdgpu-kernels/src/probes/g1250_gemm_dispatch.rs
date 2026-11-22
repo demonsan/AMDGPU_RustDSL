@@ -28,6 +28,8 @@ const T256X128: &str = "gemm_g1250_tdm_stage_f4_256x128_ks4_s2_epit_roles_c4x4_l
 
 const PCC_S: &str = "gemm_g1250_tdm_stage_f4_256x256_ks4_s2_epit_roles_c4x4_lock_persist_carry_sshuf_row1";
 const T256X128_S: &str = "gemm_g1250_tdm_stage_f4_256x128_ks4_s2_epit_roles_c4x4_lock_sshuf_row1";
+const M4_S: &str = "gemm_g1250_tdm_stage_f4_256x256_ks4_s2_epit_roles_c4x4_lock_sshuf_row1";
+const M4_BF16_S: &str = "gemm_g1250_tdm_stage_f4_256x256_ks4_s2_epit_roles_c4x4_lock_bf16_cw64_sshuf_row1";
 const M4_BF16: &str = "gemm_g1250_tdm_stage_f4_256x256_ks4_s2_epit_roles_c4x4_lock_bf16_cw64";
 
 /// The same table for scales in the vendor`s pre-shuffled layout (host `SCALE_SHUF=1`): the persistent and the 256 x 128 cluster kernels read the scales from 128-byte lines instead of 16-byte rows and run 5 - 17 % faster
@@ -38,10 +40,22 @@ pub fn choose_shuffled(m: i64, n: i64, k: i64) -> Option<F4Choice> {
         PCC_S
     } else if c.kernel == T256X128 {
         T256X128_S
+    } else if c.kernel == M4 {
+        M4_S
     } else {
         return Some(c);
     };
     Some(F4Choice { kernel, scale_shuffle: true, ..c })
+}
+
+/// bf16 output on the vendor`s scale layout (host `OUT_BF16=1 BPRESHUF=1 SCALE_SHUF=1 CLUSTER=4,4`): the bf16 single-tile kernel with shuffled scales (4096^2 x 2048 9.38 -> 8.83 us, 3072^2 x 2048 8.55 -> 8.11), else `choose_shuffled`.
+pub fn choose_bf16_shuffled(m: i64, n: i64, k: i64) -> Option<F4Choice> {
+    let c = choose_bf16(m, n, k)?;
+    if c.kernel == M4_BF16 {
+        Some(F4Choice { kernel: M4_BF16_S, scale_shuffle: true, ..c })
+    } else {
+        choose_shuffled(m, n, k)
+    }
 }
 
 /// bf16 output (the vendor`s output type; the host passes `OUT_BF16=1` and B pre-shuffled, `BPRESHUF=1`, `CLUSTER=4,4`): where it wins over every f32 kernel. The drain of a tile`s f32 C is HBM-write bound when all
@@ -121,6 +135,10 @@ mod tests {
         assert_eq!((s.kernel, s.scale_shuffle, s.persistent), (PCC_S, true, true));
         assert_eq!(choose_shuffled(4096, 2048, 4096).unwrap().kernel, T256X128_S);
         assert!(!choose_shuffled(3072, 3072, 2048).unwrap().scale_shuffle);
+        assert_eq!(choose_shuffled(4096, 4096, 1536).unwrap().kernel, M4_S);
+        let bs = choose_bf16_shuffled(4096, 4096, 1024).unwrap();
+        assert_eq!((bs.kernel, bs.out_bf16, bs.scale_shuffle), (M4_BF16_S, true, true));
+        assert_eq!(choose_bf16_shuffled(8192, 8192, 8192).unwrap().kernel, PCC_S);
         // bf16 output
         let b = choose_bf16(4096, 4096, 1024).unwrap();
         assert_eq!((b.kernel, b.out_bf16, b.b_preshuffle), (M4_BF16, true, 1));

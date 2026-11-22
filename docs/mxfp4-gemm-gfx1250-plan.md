@@ -50,6 +50,8 @@ fragments per register (ROW1, `matrix_b_scale:MATRIX_SCALE_ROW1`: lanes 0 .. 15 
 (1.03 x). The non-cluster D kernel gains nothing (3072^2 x 2048 9.2 both). Also measured: wide scale loads (one `ds_load_b128` per row block for all four sub-steps, `_wsc`; 8 - 12 LDS instructions per window instead of 48) shrink the window by 8 % but the iteration is then
 bounded by the cluster barrier / stage landing and the time does not improve (PCC 8192^3 -1.4 %, 16384^2 x 8192 +2 %).
 
+**Shuffled scales on the other kernels** (paired, us, all `bad = 0`): the one-tile multicast kernel `..._c4x4_lock_sshuf_row1` (K = 1536 10.50 -> 9.72, K 4096 17.15 -> 15.53; K 2048 11.28 -> 11.04) and the bf16 single-tile kernel `..._c4x4_lock_bf16_cw64_sshuf_row1` (4096^2: K 2048 9.38 -> **8.83 (vendor 8.62)**, K 1024 6.33 -> 6.25, K 512 5.11 -> 5.07; 3072^2 x 2048 8.55 -> 8.11) are registered and selected by `choose_shuffled` / `choose_bf16_shuffled`; the 128 x 128 tile gains nothing (2048^3 5.31 / 5.50 / 5.25 for row-major / shuffled / shuffled + ROW1: one tile per CU with 4 K iterations is fixed-cost bound), its shuffled form stays an `exp_` name.
+
 **Measured dead ends** (each is a section below with its numbers; all were built and proven, or analysed, before being dropped):
 
 | idea | result | why it failed |
