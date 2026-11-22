@@ -132,3 +132,16 @@ pub fn order(insts: &[MInst], g: &Graph, p: Params) -> Option<Vec<usize>> {
         None
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::Params;
+
+    #[test]
+    fn params_parse() {
+        assert_eq!(Params::parse("44/32"), Some(Params { gl: 44, gw: 32, lead: 0 }));
+        assert_eq!(Params::parse("20/8/8"), Some(Params { gl: 20, gw: 8, lead: 8 }));
+        assert_eq!(Params::parse("0/8"), None);
+        assert_eq!(Params::parse("x"), None);
+    }
+}
