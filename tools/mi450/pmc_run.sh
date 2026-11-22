@@ -14,7 +14,7 @@
 #
 # PME (the performance-monitor enable that whole counter blocks need; without it they read exactly 0 while rocprofv3 exits 0): this
 # script NEVER arms it (arming is persistent shared GPU state, the user's decision). Before every counter pass it CHECKS it on the host
-# with the PME tool of the profiling-tool skill (`$PMC_PME_TOOL`, default $HOME/profiling-tool/scripts/pm_enable.sh, `--check`: read
+# with the PME tool of the profiling-tool skill (`$PMC_PME_TOOL`, default /data/user/profiling-tool/scripts/pm_enable.sh; umr at /data/user/umr-build; the card of GPU <gpu>; `--check`: read
 # only, exit 0 = 8/8 armed, 1 = reachable but not armed, 2 = cannot tell) and records the state in the pass (pme.txt, and the CSV's
 # directory name is unchanged). PMC_REQUIRE_PME=1 refuses the pass unless the check says armed; without it a pass on an unarmed or
 # unknown PME is run but marked, so a zero is never read as "no traffic" without that caveat.
@@ -43,7 +43,13 @@ esac
 echo "pmc_run: tag=$TAG gpu=$GPU pass=$(basename "$P") what='$WHAT'"
 echo "$WHAT | $APP" > "$P/request.txt"
 # the PME state (host side, read only; never armed here)
-PME_TOOL="${PMC_PME_TOOL:-$HOME/profiling-tool/scripts/pm_enable.sh}"
+PME_TOOL="${PMC_PME_TOOL:-/data/user/profiling-tool/scripts/pm_enable.sh}"
+UMR_BIN="${UMR_BIN:-/data/user/umr-build/src/app/umr}"
+# the DRM card of physical GPU $GPU (the cards with an ip_discovery tree, in PCI order = the amd-smi / HIP order): the PME state is per GPU
+if [ -z "${GPU_INSTANCE:-}" ]; then
+  GPU_INSTANCE=$(for c in /sys/class/drm/card*/device/ip_discovery; do d=${c%/ip_discovery}; n=${d%/device}; echo "$(basename "$(readlink -f "$d")") ${n##*card}"; done 2>/dev/null | sort | sed -n "$((GPU + 1))p" | awk '{print $2}')
+fi
+export GPU_INSTANCE
 PME=unknown
 if [ "$WHAT" != list ] && [ "$WHAT" != trace ]; then
   # (the tool builds umr when it finds none - never from here: without an installed umr the state stays unknown)
