@@ -496,8 +496,9 @@ pub fn gemm_tdm_stage_f4_256x256_ks4_s2(name: &str, relax: bool, roles: bool) ->
 /// Experiment (the vendor's structure): 128-K stages (ks 1) in a ring of `s<N>` slots, lockstep 4 x 4 multicast cluster, one barrier per 128 K; `_relax`: the stages after the next one stay in flight at the
 /// barrier (`wait_tensor` of depth - 2 stages), `_split`: the cluster signal goes out inside the window. Name: `exp_..._256x256_ks1_s5_epit_roles_c4x4_lock[_relax][_split][_stamps]`.
 pub fn gemm_tdm_stage_f4_256x256_ks1_cluster(name: &str) -> Function {
-    let slots: u8 = name.split("_ks1_s").nth(1).and_then(|r| r.chars().next()).and_then(|c| c.to_digit(10)).unwrap_or(5) as u8;
-    gemm_tdm_stage_f4_ring(name, F4Shape { wm: 2, wn: 2, tm: 4, tn: 8, ks: 1, relax: name.contains("_relax"), cx: 4, cy: 4, bf16: false, lock: true, split: name.contains("_split") }, true, false, false, true, RingOpts { slots, epilogue_lds: 2, roles: true, stamps: name.ends_with("_stamps"), ..RingOpts::default() })
+    let ks: i32 = if name.contains("_ks2_s") { 2 } else { 1 };
+    let slots: u8 = name.split(if ks == 2 { "_ks2_s" } else { "_ks1_s" }).nth(1).and_then(|r| r.chars().next()).and_then(|c| c.to_digit(10)).unwrap_or(5) as u8;
+    gemm_tdm_stage_f4_ring(name, F4Shape { wm: 2, wn: 2, tm: 4, tn: 8, ks, relax: name.contains("_relax"), cx: 4, cy: 4, bf16: false, lock: true, split: name.contains("_split") }, true, false, false, true, RingOpts { slots, epilogue_lds: 2, roles: true, stamps: name.ends_with("_stamps"), ..RingOpts::default() })
 }
 
 /// The ks 4 two-slot tile in a lockstep multicast cluster of `cx` x `cy` workgroups (one cluster barrier per 512 K).
