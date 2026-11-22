@@ -74,7 +74,7 @@ int main(int argc, char** argv) {
     for (auto& x : KV) x = f8();
     std::vector<int> perm(npages);
     std::iota(perm.begin(), perm.end(), 0);
-    std::shuffle(perm.begin(), perm.end(), rng);
+    if (!getenv("SEQ_PAGES")) std::shuffle(perm.begin(), perm.end(), rng);   // SEQ_PAGES=1: pages in order (a sequential KV stream, for bandwidth studies)
     std::vector<int> kv_indptr(B + 1), page_idx(npages), last(B), qo_indptr(B + 1), vsc(B, 1), splits_indptr(B + 1);
     for (int b = 0; b <= B; b++) { kv_indptr[b] = b * pages_per; qo_indptr[b] = b; splits_indptr[b] = b; }
     for (int i = 0; i < npages; i++) page_idx[i] = perm[i];
