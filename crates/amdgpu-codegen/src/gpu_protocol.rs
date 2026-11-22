@@ -424,18 +424,24 @@ impl<'a> Sim<'a> {
             let n = s.n;
             s.diag("GV-TILE-CARRY", Severity::Error, begin, format!("stmt {begin}: persistent tile loop with a carried stage: {msg} ({n} pipelined-loop iteration(s) simulated)"))
         };
-        if ifs.len() < 2 {
-            bad(self, format!("{} top-level `if`(s) with tile markers in the body; the carry form needs the prologue `if` (first tile) and the carry `if` (next tile)", ifs.len()));
+        // the number of carried stages (launch fact value; 1 = the original form): the LAST `k` top-level marker `if`s of the body are the
+        // carry `if`s (the peeled last windows, one carried stage each); together they must reproduce the prologue's stages
+        let k = f.kd.iter().find(|(key, _)| key == "g5:persistent_tile_carry").map_or(1, |(_, v)| (*v).max(1) as usize);
+        if ifs.len() < k + 1 {
+            bad(self, format!("{} top-level `if`(s) with tile markers in the body; the carry form with {k} carried stage(s) needs the prologue `if` (first tile) and {k} carry `if`(s) (next tile)", ifs.len()));
             return;
         }
-        let (p, c) = (ifs[0], ifs[ifs.len() - 1]);
+        let p = ifs[0];
+        let cs: Vec<(usize, usize)> = ifs[ifs.len() - k..].to_vec();
+        let c = cs[0];
         let evs: Vec<Ev> = self.evs[first_ev..].to_vec();
         let in_span = |e: &Ev, s: (usize, usize)| e.stmt > s.0 && e.stmt < s.1;
+        let in_carry = |e: &Ev| cs.iter().any(|&s| in_span(e, s));
         let pro: Vec<&Ev> = evs.iter().filter(|e| e.produce && in_span(e, p)).collect();
-        let car: Vec<&Ev> = evs.iter().filter(|e| e.produce && in_span(e, c)).collect();
+        let car: Vec<&Ev> = evs.iter().filter(|e| e.produce && in_carry(e)).collect();
         // the carried events stay live to the end of the body (checked against every later access of their bytes in check_pair)
         for e in self.evs[first_ev..].iter_mut() {
-            if e.produce && e.stmt > c.0 && e.stmt < c.1 {
+            if e.produce && cs.iter().any(|&s| e.stmt > s.0 && e.stmt < s.1) {
                 e.carried = true;
             }
         }

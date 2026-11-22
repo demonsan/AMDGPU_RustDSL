@@ -3980,6 +3980,11 @@ impl FnBuilder {
     pub fn persistent_tile_carry(&mut self) {
         self.f.kd.push(("g5:persistent_tile_carry".to_string(), 1));
     }
+    /// `persistent_tile_carry` with `k` carried stages (a deeper ring: the last `k` top-level marker `if`s of the body are the carry `if`s, one
+    /// stage each, together reproducing the prologue's stages; e.g. `k = R - 1` for an R-slot ring of one-window stages)
+    pub fn persistent_tile_carry_stages(&mut self, k: u32) {
+        self.f.kd.push(("g5:persistent_tile_carry".to_string(), k.max(1) as i64));
+    }
     /// Launch contract for the tile protocol: the outermost pipelined loop (the K loop) runs a multiple of `m` iterations (the host must
     /// check it, e.g. K a multiple of two ring windows); gpu_protocol simulates only those counts and lists the assumption (GV-ASSUME).
     pub fn loop_trip_multiple(&mut self, m: u32) {
