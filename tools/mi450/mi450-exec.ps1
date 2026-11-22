@@ -1,7 +1,7 @@
 # Run a bash payload on an MI450 (gfx1250) node: optional repo sync, idle-GPU selection, gpu-lock on node2, hard timeouts, hang watchdog.
 # ASCII only (Windows PowerShell 5.1 and pwsh).
 #
-#   mi450-exec.ps1 -Node node1|node2|node3 -Payload '<bash>' [-PayloadFile file.sh] [-Sync] [-TimeoutSec 600] [-GpuIdx N] [-NoGpu]
+#   mi450-exec.ps1 -Node node1|node2|node3|node4 -Payload '<bash>' [-PayloadFile file.sh] [-Sync] [-TimeoutSec 600] [-GpuIdx N] [-NoGpu]
 #
 # What the payload sees (exported by the bootstrap):
 #   $W          work dir on the node   (node1: /data/user/amdrustdsl, node2: ~/amdrustdsl);  $SRC = $W/src (the synced repo), $CARGO_TARGET_DIR = $W/target
@@ -11,7 +11,7 @@
 # Hard limits: the whole payload runs under `timeout -s KILL <TimeoutSec>` (its own process group, so children die too); gpurun has its own limit (-GpuTimeoutSec, default 120).
 # Output: only what the payload prints (the node's login banner is filtered); the exit code of the payload is the exit code of this script (250 = ssh / sync failure, 251 = no idle GPU).
 param(
-    [Parameter(Mandatory = $true)][ValidateSet('node1', 'node2', 'node3')][string]$Node,
+    [Parameter(Mandatory = $true)][ValidateSet('node1', 'node2', 'node3', 'node4')][string]$Node,
     [string]$Payload = '',
     [string]$PayloadFile = '',
     [switch]$Sync,
@@ -30,6 +30,8 @@ if (-not $Repo) { $Repo = (Get-Location).Path }
 $cfg = @{
     node1 = @{ host = '192.0.2.1'; work = '/data/user/amdrustdsl'; lock = $false }
     node2 = @{ host = 'gpu-node.example.invalid'; work = '$HOME/amdrustdsl'; lock = $true }
+    # node4 (gpu-node.example.invalid): key login as user; shared node (other users): the node's gpu-lock is the old whole-node one (no -g)
+    node4 = @{ host = 'gpu-node.example.invalid'; work = '/data/user/amdrustdsl'; lock = $true }
     node3 = @{ host = '192.0.2.3'; user = 'amd'; work = '/data/user/amdrustdsl'; lock = $true; pergpu = $true; password = $true; extra = 'export HIPCC_COMPILE_FLAGS_APPEND=--gcc-install-dir=/usr/lib/gcc/x86_64-linux-gnu/15 CCC_OVERRIDE_OPTIONS=+--gcc-install-dir=/usr/lib/gcc/x86_64-linux-gnu/15' }   # Ubuntu 26.04: gcc 16 has no libstdc++ headers; clang must use gcc 15
 }[$Node]
 $user = if ($cfg.user) { $cfg.user } else { 'user' }
