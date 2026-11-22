@@ -562,7 +562,8 @@ impl PipeBody for TdmF4Body {
             rsb.read(b, |b| {
                 if row1_c {
                     for p in 0..sh.tn / 2 {
-                        let addr = b.bind_i32((match sb_static { Some(v) => ev(v[3]), None => rsb.base() + ev(sbbase) }) + p * 32 * srow_bytes + 4 * s);
+                        let st = if scale_shuf_c { 128 * s } else { 4 * s };
+                        let addr = b.bind_i32((match sb_static { Some(v) => ev(v[3]), None => rsb.base() + ev(sbbase) }) + p * 32 * srow_bytes + st);
                         f.sb.push(Opnd::Val(b.load_lds_b32(addr)));
                     }
                 } else {

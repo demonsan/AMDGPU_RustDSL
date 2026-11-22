@@ -496,7 +496,7 @@ pub fn gemm_tdm_stage_f4_256x256_ks4_s2(name: &str, relax: bool, roles: bool) ->
 /// The ks 4 two-slot tile in a lockstep multicast cluster of `cx` x `cy` workgroups (one cluster barrier per 512 K).
 pub fn gemm_tdm_stage_f4_256x256_ks4_s2_cluster(name: &str, cx: i32, cy: i32) -> Function {
     let small = name.contains("_128x128_");   // the 128 x 128 tile (2 x 4 blocks per wave) in the same pipeline
-    gemm_tdm_stage_f4_ring(name, F4Shape { wm: 2, wn: 2, tm: if small { 2 } else { 4 }, tn: if small || name.contains("_256x128_") { 4 } else { 8 }, ks: 4, relax: false, cx, cy, bf16: name.contains("_bf16") || name.contains("_dst"), lock: true, split: name.contains("_split") }, true, false, false, true, RingOpts { slots: 2, epilogue_lds: if name.contains("_dst") { 0 } else if name.contains("_bf16") { 3 } else { 2 }, swap: name.contains("_bf16") || name.contains("_dst"), preshuf: name.contains("_bf16") || name.contains("_dst"), dstore: name.contains("_dst"), pre3: name.contains("_pre3"), row1: name.contains("_row1"), roles: name.contains("_roles_"), stamps: name.ends_with("_stamps"), hoist: name.contains("_hoist"), nowin: name.contains("_nowin"), ahead2: name.contains("_ahead2"), persistent: name.contains("_persist") || name.contains("_carry"), carry: name.contains("_carry"), tstamps: name.ends_with("_tst"), ..RingOpts::default() })
+    gemm_tdm_stage_f4_ring(name, F4Shape { wm: 2, wn: 2, tm: if small { 2 } else { 4 }, tn: if small || name.contains("_256x128_") { 4 } else { 8 }, ks: 4, relax: false, cx, cy, bf16: name.contains("_bf16") || name.contains("_dst"), lock: true, split: name.contains("_split") }, true, false, false, true, RingOpts { slots: 2, epilogue_lds: if name.contains("_dst") { 0 } else if name.contains("_bf16") { 3 } else { 2 }, swap: name.contains("_bf16") || name.contains("_dst"), preshuf: name.contains("_bf16") || name.contains("_dst"), dstore: name.contains("_dst"), pre3: name.contains("_pre3"), row1: name.contains("_row1"), roles: name.contains("_roles_"), stamps: name.ends_with("_stamps"), hoist: name.contains("_hoist"), nowin: name.contains("_nowin"), ahead2: name.contains("_ahead2"), persistent: name.contains("_persist") || name.contains("_carry"), scale_shuf: name.contains("_sshuf"), carry: name.contains("_carry"), tstamps: name.ends_with("_tst"), ..RingOpts::default() })
 }
 
 /// The 256 x 128 tile (waves of 128 x 64: 256 accumulator VGPRs) with K slots of 256 in a 2-slot ring: 116 KiB of ring, 131 KiB with the staged f32 epilogue aliasing it, so TWO workgroups fit
@@ -1137,7 +1137,8 @@ pub fn gemm_tdm_stage_f4_ring(name: &str, sh: F4Shape, coop: bool, grouped: bool
         let l4 = b.let_(Op::ShlI32(Opnd::Val(lane), Opnd::I32(2)));
         let sa_ = b.add_i32(ab, l4);
         let bb = b.mul_i32(b_row, Opnd::I32(4 * sh.ks));
-        let m4 = b.let_(Op::ShlI32(Opnd::Val(m), Opnd::I32(2)));
+        // ROW1 on the shuffled layout: lanes 0 .. 15 / 16 .. 31 are the two 16-row halves of the 32-row block (one contiguous 128-byte line per sub-step)
+        let m4 = if ring.row1 { l4 } else { b.let_(Op::ShlI32(Opnd::Val(m), Opnd::I32(2))) };
         let sb_ = b.add_i32(bb, m4);
         (sa_, sb_)
     } else {
