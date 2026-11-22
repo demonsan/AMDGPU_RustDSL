@@ -699,6 +699,10 @@ pub struct RingOpts {
     pub epi_rot: bool,
     /// persistent only: per tile and wave three shader-clock stamps (tile top, after the K loop, after the epilogue) into the debug buffer (`dbg` @64: dwords 4 t .. 4 t + 2 of the wave's 64-byte record; host STAMPS=1, at most 4 tiles per workgroup)
     pub tstamps: bool,
+    /// split-K (kernel-opt, skinny-M): 0 = off; S (a power of two) = the K range split over S work-groups (grid z = S, split s takes K elements
+    /// s K / S .. (s + 1) K / S); every wave publishes its f32 partial block to the workspace (kernarg `ws` @80), takes a ticket on its
+    /// per-(tile, wave) counter (`ctr` @88), and the wave holding the last ticket sums the S partials and stores bf16 (swap + bf16 only)
+    pub splitk: u8,
 }
 
 impl RingOpts {
@@ -710,7 +714,7 @@ impl RingOpts {
 
 impl Default for RingOpts {
     fn default() -> Self {
-        RingOpts { slots: SLOTS as u8, roles: false, persistent: false, scale_shuf: false, rcarry: false, epilogue_lds: 0, swizzle: 0, lazy: false, iprefetch: 0, stamps: false, swap: false, preshuf: false, row1: false, pre3: false, dstore: false, stagger: 0, wave_order: 0, ovl: 0, ovl_burst: false, epi_bands: 0, nopf: false, hoist: false, nowin: false, ahead2: false, pitch: false, racompact: false, lds_pad: 0, carry: false, epi_rot: false, tstamps: false }
+        RingOpts { slots: SLOTS as u8, roles: false, persistent: false, scale_shuf: false, rcarry: false, epilogue_lds: 0, swizzle: 0, lazy: false, iprefetch: 0, stamps: false, swap: false, preshuf: false, row1: false, pre3: false, dstore: false, stagger: 0, wave_order: 0, ovl: 0, ovl_burst: false, epi_bands: 0, nopf: false, hoist: false, nowin: false, ahead2: false, pitch: false, racompact: false, lds_pad: 0, carry: false, epi_rot: false, tstamps: false, splitk: 0 }
     }
 }
 
@@ -758,6 +762,15 @@ pub fn gemm_tdm_stage_f4_ring(name: &str, sh: F4Shape, coop: bool, grouped: bool
     }
     b.arg("k", DType::I32, 40, 4);
     b.arg("n", DType::I32, 44, 4);
+    let splitk = ring.splitk as i32;
+    if splitk > 0 {
+        assert!((splitk as u32).is_power_of_two() && splitk <= 32, "split-K: S a power of two <= 32");
+        assert!(ring.swap && sh.bf16 && ring.epilogue_lds == 0 && !ring.persistent && sh.cx * sh.cy == 1 && !ring.scale_shuf && !ring.pre3 && !ring.preshuf && !ring.pitch,
+            "split-K: the swap + bf16 direct epilogue, plain layouts, no cluster / persistent grid");
+        b.arg("ws", DType::Ptr, 80, 8);
+        b.arg("ctr", DType::Ptr, 88, 8);
+        b.grid_is(2, Ext::c(splitk as i64));
+    }
     if ring.stamps || ring.tstamps {
         b.arg("dbg", DType::Ptr, 64, 8);
         b.arg_tensor("dbg", (if ring.persistent && sh.cx * sh.cy > 1 { Ext::sym("GYS") * Ext::sym("NR") } else if ring.persistent { Ext::sym("TY") } else { Ext::grid_y() }) * Ext::c(64 * 4 * 64));
@@ -795,6 +808,10 @@ pub fn gemm_tdm_stage_f4_ring(name: &str, sh: F4Shape, coop: bool, grouped: bool
     let k128e: Ext = if ring.carry {
         b.sym_range("KQ", 2, 1 << 12);   // K >= 4 slots: the loop runs (nkv - 2) / 2 >= 1 pairs of windows
         Ext::sym("KQ") * Ext::c((if ring.rcarry { ring.slots as i64 } else { 2 }) * sh.ks as i64)
+    } else if splitk > 0 {
+        // split-K: K = S x KS128 x 128, every split at least `slots - 1` K slots
+        b.sym_range("KS128", (ring.slots as i64 - 1) * sh.ks as i64, 1 << 13);
+        Ext::sym("KS128") * Ext::c(splitk as i64)
     } else {
         Ext::sym("K128")
     };
@@ -1089,6 +1106,17 @@ pub fn gemm_tdm_stage_f4_ring(name: &str, sh: F4Shape, coop: bool, grouped: bool
     let b_org = b.mul_i32(col0w, pitch);
     let sa_org = b.mul_i32(row0w, ks);
     let sb_org = b.mul_i32(col0w, ks);
+    // split-K: split s (grid z) starts at K element s K / S: + s K / 2S bytes of every fp4 row, + s K / 32 S bytes of every scale row
+    let lgs = (splitk.max(1) as u32).trailing_zeros() as i32;
+    let ksplit = if splitk > 0 { b.let_(Op::LshrI32(Opnd::Val(kk), Opnd::I32(lgs))) } else { kk };
+    let (a_org, b_org, sa_org, sb_org) = if splitk > 0 {
+        let sz = b.let_(Op::WorkgroupIdZ);
+        let kb0 = b.bind_i32(ev(sz) * (ev(ksplit) >> 1));
+        let ks0 = b.bind_i32(ev(sz) * (ev(ksplit) >> 5));
+        (b.add_i32(a_org, kb0), b.add_i32(b_org, kb0), b.add_i32(sa_org, ks0), b.add_i32(sb_org, ks0))
+    } else {
+        (a_org, b_org, sa_org, sb_org)
+    };
     let wl = [
         b.mul_i32(rowa_w, Opnd::I32(row_l)),
         b.mul_i32(rowb_w, Opnd::I32(row_l)),
@@ -1222,9 +1250,10 @@ pub fn gemm_tdm_stage_f4_ring(name: &str, sh: F4Shape, coop: bool, grouped: bool
     };
     let lgk = 7 + sh.ks.trailing_zeros() as i32;   // K elements per slot: 128 ks
     assert!(sh.ks.count_ones() == 1, "ks a power of two");
-    let nkv = b.bind_i32(ev(kk).lshr(lgk));
-    b.assume_trusted(nkv, Ext::c(1), Ext::ka(40).ceil_div(128 * sh.ks as i64), "nkv = K / (128 ks) >= 1 (a K that is a multiple of the slot's K)");
-    let mut pipe = Pipeline::new(Cadence::OneWindow, nkv, kk, 128 * sh.ks, Ext::ka(40).ceil_div(128 * sh.ks as i64));
+    let nkv = b.bind_i32(ev(ksplit).lshr(lgk));
+    let kdiv = 128 * sh.ks as i64 * splitk.max(1) as i64;
+    b.assume_trusted(nkv, Ext::c(1), Ext::ka(40).ceil_div(kdiv), "nkv = K / (128 ks S) >= 1 (a K that is a multiple of the slot's K times the split count)");
+    let mut pipe = Pipeline::new(Cadence::OneWindow, nkv, ksplit, 128 * sh.ks, Ext::ka(40).ceil_div(kdiv));
     pipe.slots = ring.slots;
     pipe.lazy_prologue = ring.lazy;
     pipe.carry = ring.carry;
