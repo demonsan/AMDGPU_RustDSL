@@ -13,6 +13,10 @@
 //!   * reads must be complete (`wait_lds(0)`) before the next barrier so that the barrier really separates them from the next writer.
 
 use crate::fxhash::{FxMap as HashMap, FxSet as HashSet};
+
+/// At most this many protocol findings per kernel are collected (the dedup is linear: a badly broken kernel with tens of thousands of
+/// findings would otherwise make the verification quadratic; the first findings are the informative ones).
+const DIAG_CAP: usize = 2000;
 use std::collections::BTreeSet;
 
 use amdgpu_dsl::{AtomicOp, Function, Op, Opnd, Stmt, ValueId, VarId};
@@ -519,7 +523,7 @@ impl<'a> Sim<'a> {
     }
 
     fn diag(&mut self, code: &'static str, sev: Severity, stmt: usize, msg: String) {
-        if !self.diags.iter().any(|d| d.0 == code && d.2 == stmt) {
+        if self.diags.len() < DIAG_CAP && !self.diags.iter().any(|d| d.0 == code && d.2 == stmt) {
             self.diags.push((code, sev, stmt, msg));
         }
     }
@@ -1871,7 +1875,7 @@ fn check_pair(f: &Function, traces: &[&Trace], n: usize, diags: &mut Vec<(&'stat
                         "stmt {} / stmt {}: the {} of `{}` (role {}, phases {}..{}) and the {} of `{}` (role {}, phases {}..{}) may touch the same LDS bytes in [{}, {}): `{}` reuses the storage of `{}` (tile_over / overlays) but no barrier separates them and the write is not provably inside the writer's own slice - the reused range may still be live for another wave (complete the last reads with wait_lds(0) and put a barrier before reusing it, or write only the own wave's slice)",
                         a.ev.stmt, b.ev.stmt, what(a), name(a.ev.tile), a.role, wa.0, wa.1, what(b), name(b.ev.tile), b.role, wb.0, wb.1, ra.0.max(rb.0), ra.1.min(rb.1), newn, oldn
                     );
-                if !diags.iter().any(|d| d.3 == msg) {
+                if diags.len() < DIAG_CAP && !diags.iter().any(|d| d.3 == msg) {
                     diags.push(("GV-TILE-ALIAS-RACE", Severity::Error, a.ev.stmt.max(b.ev.stmt), msg));
                 }
             }
@@ -1897,7 +1901,7 @@ fn check_pair(f: &Function, traces: &[&Trace], n: usize, diags: &mut Vec<(&'stat
                     "stmt {} / stmt {}: the {} of `{}`[{}] (role {}, phase {}) touches the bytes of the carried stage `{}`[{}] (version {}, stmt {}, issued at phase {}) after its issue: the next tile reads that stage, so nothing of this tile may read or overwrite it",
                     x.ev.stmt, c.ev.stmt, if x.ev.produce { "write" } else { "read" }, name(x.ev.tile), x.ev.slot, x.role, x.ev.ord, name(c.ev.tile), c.ev.slot, c.ev.ver, c.ev.stmt, c.ev.ord
                 );
-                if !diags.iter().any(|d| d.3 == msg) {
+                if diags.len() < DIAG_CAP && !diags.iter().any(|d| d.3 == msg) {
                     diags.push(("GV-TILE-CARRY", Severity::Error, x.ev.stmt, msg));
                 }
             }
