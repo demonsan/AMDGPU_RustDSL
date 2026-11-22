@@ -37,6 +37,15 @@ pub fn kernel_by_name_raw(name: &str) -> Option<amdgpu_dsl::Function> {
             return Some(crate::probes::g1250_gemm::gemm_tdm_stage_f4_256x256_ks4_s2_bf16(name, true));
         }
     }
+    // the 128-K-stage deep-ring experiment (see gemm_tdm_stage_f4_256x256_ks1_cluster)
+    if let Some(rest) = name.strip_prefix("exp_gemm_g1250_tdm_stage_f4_256x256_ks1_s") {
+        if rest.len() > 1 && rest[1..].starts_with("_epit_roles_c4x4_lock") && matches!(rest.as_bytes()[0], b'2'..=b'5') {
+            let tail = &rest[1 + "_epit_roles_c4x4_lock".len()..];
+            if ["", "_stamps", "_relax", "_relax_stamps", "_split", "_split_stamps", "_relax_split", "_relax_split_stamps"].contains(&tail) {
+                return Some(crate::probes::g1250_gemm::gemm_tdm_stage_f4_256x256_ks1_cluster(name));
+            }
+        }
+    }
     // cluster-shape experiments: exp_..._ks4_s2_epit_roles_c<X>x<Y>_lock (X x Y work-groups per cluster, X * Y <= 16)
     // the shuffled-scale cluster kernels (host SCALE_SHUF=1, the vendor's aiter scale layout; metadata `.amdc_scale_preshuffle: 1`), B scales packed two fragments per register (ROW1)
     if ["gemm_g1250_tdm_stage_f4_256x256_ks4_s2_epit_roles_c4x4_lock_persist_carry_sshuf_row1", "gemm_g1250_tdm_stage_f4_256x128_ks4_s2_epit_roles_c4x4_lock_sshuf_row1"].contains(&name) {

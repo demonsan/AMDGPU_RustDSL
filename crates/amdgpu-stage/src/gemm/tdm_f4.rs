@@ -363,7 +363,7 @@ impl PipeBody for TdmF4Body {
         // (the stamps of the lock path: the tensor wait = window end -> data landed; the barrier phase = from there to the next stage, i.e. the workgroup and the cluster barriers)
         if self.sh.cx * self.sh.cy > 1 && self.sh.lock && self.sh.split && self.steady {
             // the signal went out in the window (every wave had read its fragments); our tensor wait, every wave done (the workgroup barrier), then the cluster wait
-            b.wait_tensor(0);
+            b.wait_tensor(if self.sh.relax { (if self.roles { 2 } else { 4 }) * (self.depth - 2) } else { 0 });   // (relax: the stages after the next one stay in flight)
             b.wait_lds(0);
             self.lock_stamp(b);
             b.barrier();
@@ -403,7 +403,7 @@ impl PipeBody for TdmF4Body {
         }
         if self.sh.cx * self.sh.cy > 1 && self.sh.lock {
             // our own tensor wait, every wave of the workgroup done (reads of the previous tile included: the barrier), then one wave signals the cluster barrier and all wait
-            b.wait_tensor(0);
+            b.wait_tensor(if self.sh.relax && self.steady { (if self.roles { 2 } else { 4 }) * (self.depth - 2) } else { 0 });   // (relax: the stages after the next one stay in flight)
             b.wait_lds(0);
             self.lock_stamp(b);
             b.barrier();
