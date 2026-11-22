@@ -106,7 +106,7 @@ All paired against the vendor on one node3 GPU, every run MLA_OK for our kernels
 completed. KV-split kernels (`_wsk`, `_wskf`, `_cmb`) carry their launch ABI in the code object (`.amdc_launch_abi`, the workspace /
 counter extents); `g1250_mla_host` refuses a mismatched launch before any allocation (tools/mi450/launch_contract.sh).
 
-Dispatch rule (2026-11-21, mode 2 + ralru): 1 page per sequence -> `_ws4`; 2 .. 7 -> `_ws2`; 8 and more -> `_ws`.
+Dispatch rule (2026-11-22, `_ws` with the 4-way direct merge, bit 51: -2.3 .. -6 % vs the merge + final pass): 1 page per sequence -> `_ws4`; 2 .. 6 -> `_ws2`; 7 and more -> `_ws` (paired `_ws` / `_ws2`: 3 pages 1.02, 4 pages 1.00, 5 / 6 pages 1.03 .. 1.05, 7 pages 0.93 .. 0.94).
 
 #### Large shapes: the bandwidth plateau, 2026-11-22 write-up
 
