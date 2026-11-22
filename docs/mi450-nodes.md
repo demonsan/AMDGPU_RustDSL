@@ -23,10 +23,24 @@ Both nodes are shared with other teams and with the other sessions of this proje
 | known test result | `co_oracle` (`the_in_process_code_object_is_byte_identical_to_clangs_for_every_reachable_kernel`) **fails there by design**: the node's clang (ROCm 10.3) is not the pinned assembler, so its code objects differ. Do not chase it; the gate there is the md5 / co / added / cert manifests, the other tests and `lite_contract` as everywhere |
 | profiler | the release `rocprofv3` lacks the gfx1250 derived metrics, and most SQ / TX counters read 0 without PME arming (shared GPU state: needs the user's authorisation; see the profiling-tool skill). Do not arm PME or install a profiler runtime without that authorisation |
 
+## 0b. node4 (`mi450-exec.ps1 -Node node4`, 2026-11-22)
+
+| | node4 |
+|---|---|
+| login | `user@gpu-node.example.invalid` (workstation ssh alias `mi450-node4-user`), **key login** (reservation system reservation). A shared node: other users are active; never touch their processes |
+| work dir | `/data/user/amdrustdsl` (`$BASE`, writable; `/data` has about 2 TB free). Toolchain: rustup 1.83.0 (minimal profile) installed in user space at `$BASE/cargo` / `$BASE/rustup`; no system install |
+| GPUs | **one** gfx1250 GPU visible (`amd-smi list`: GPU 0, BDF 0001:01:00.0; `rocminfo`: one gfx1250 agent) |
+| GPU lock | `/usr/local/bin/gpu-lock` is the **old whole-node** wrapper (`exec flock -x /var/lib/gpu-lock/amd-gpu.lock "$@"`: no `-g`, no `--help`). `gpurun` uses it as is (the system binary is not replaced); other users' jobs queue on the same lock |
+| ROCm | `/opt/rocm` = `/opt/rocm-rc8`, AMD clang / llvm-mc 24.0.0git (c7ceccf9); `rocprofv3` 1.4.2. `amd-smi` is under `/opt/rocm/bin` (on the runner's `PATH`, not on a plain ssh one) |
+| host compiler | Ubuntu 24.04, gcc 13 (no extra flags needed) |
+| known test result | as on node3: `co_oracle` (the node's clang is not the pinned assembler) and `lite_contract` (no pinned `llc`) fail by design |
+| gate (2026-11-22) | gfx950 md5 / co / added / cert manifests 0 differences, `gen_ir_codec --check` clean, cargo 829 passed / 2 failed (the two above, 181 targets); G1 `probe_g1250_add` 1 WG and 4096 WGs `PROBE_OK` on GPU 0 under the lock |
+| not done here | no PME arming, no SPM, no PMC, no undocumented mode bits (user rules after the node3 hang) |
+
 ## 1. `_scripts/mi450-exec.ps1` (`tools/mi450/mi450-exec.ps1`)
 
 ```
-mi450-exec.ps1 -Node node1|node2|node3 [-Sync -Repo <worktree>] [-PayloadFile x.sh | -Payload '<bash>'] [-Tag <session>]
+mi450-exec.ps1 -Node node1|node2|node3|node4 [-Sync -Repo <worktree>] [-PayloadFile x.sh | -Payload '<bash>'] [-Tag <session>]
                [-TimeoutSec 600] [-GpuTimeoutSec 120] [-GpuIdx N] [-NoGpu]
 ```
 
