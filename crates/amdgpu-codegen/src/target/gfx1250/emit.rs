@@ -71,6 +71,9 @@ pub fn emit_kd(m: &MFunction, a: &Alloc, kd: &[(String, i64)]) -> Result<String,
     if !m.exact {
         let p = (2 + super::preload_n()).next_multiple_of(2).max(6);
         abi_inputs_intact(m, a, p, super::preload_n())?;
+        // MODE bit 25 = REPLAY_MODE (multi-group XNACK replay, the mode the s_wait_xcnt placement assumes): public LLVM sets it at the
+        // entry of every gfx1250 kernel with XNACK (llvm/lib/Target/AMDGPU/SIInsertWaitcnts.cpp, `if (ST.hasWaitXcnt() &&
+        // ST.isXNACKEnabled())` in the entry-function block); the ROCm clang emits it for every gfx1250 kernel
         out.push_str("    s_setreg_imm32_b32 hwreg(HW_REG_WAVE_MODE, 25, 1), 1\n");
         out.push_str(&format!("    s_mov_b64 s[{p}:{}], 0\n", p + 1));
         out.push_str("    v_nop\n");

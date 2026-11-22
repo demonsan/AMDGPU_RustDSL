@@ -36,6 +36,7 @@ Both nodes are shared with other teams and with the other sessions of this proje
 | known test result | as on node3: `co_oracle` (the node's clang is not the pinned assembler) and `lite_contract` (no pinned `llc`) fail by design |
 | gate (2026-11-22) | gfx950 md5 / co / added / cert manifests 0 differences, `gen_ir_codec --check` clean, cargo 829 passed / 2 failed (the two above, 181 targets); G1 `probe_g1250_add` 1 WG and 4096 WGs `PROBE_OK` on GPU 0 under the lock |
 | not done here | no PME arming, no SPM, no PMC, no undocumented mode bits (user rules after the node3 hang) |
+| kernel prologue | our gfx1250 prologue's `s_setreg_imm32_b32 hwreg(HW_REG_WAVE_MODE, 25, 1), 1` is MODE.REPLAY_MODE (multi-group XNACK replay), as public LLVM sets it for gfx1250 entry functions (`llvm/lib/Target/AMDGPU/SIInsertWaitcnts.cpp`, the `hasWaitXcnt() && isXNACKEnabled()` entry block); the node's clang emits the same line first in every gfx1250 kernel |
 
 ## 1. `_scripts/mi450-exec.ps1` (`tools/mi450/mi450-exec.ps1`)
 
