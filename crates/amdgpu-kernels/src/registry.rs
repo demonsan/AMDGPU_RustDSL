@@ -37,11 +37,26 @@ pub fn kernel_by_name_raw(name: &str) -> Option<amdgpu_dsl::Function> {
             return Some(crate::probes::g1250_gemm::gemm_tdm_stage_f4_256x256_ks4_s2_bf16(name, true));
         }
     }
+    // skinny-M experiment (64 x 32 tile, deep ring)
+    for bmp in ["64x32", "128x32", "256x32"] {
+        if let Some(rest) = name.strip_prefix(&format!("exp_gemm_g1250_tdm_stage_f4_{bmp}_ks4_s")) {
+            let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
+            let tail = &rest[digits.len()..];
+            if let Some(tokens) = tail.strip_prefix("_epit_roles") {
+                if !digits.is_empty()
+                    && digits.parse::<u32>().map_or(false, |d| (3..=12).contains(&d))
+                    && tokens.split('_').filter(|s| !s.is_empty()).all(|t| ["lazy", "sshuf", "pre3", "stamps"].contains(&t))
+                {
+                    return Some(crate::probes::g1250_gemm::gemm_tdm_stage_f4_skinny(name));
+                }
+            }
+        }
+    }
     // the 256-K-stage variant (ks 2) of the same experiment
     if let Some(rest) = name.strip_prefix("exp_gemm_g1250_tdm_stage_f4_256x256_ks2_s") {
         if rest.len() > 1 && rest[1..].starts_with("_epit_roles_c4x4_lock") && matches!(rest.as_bytes()[0], b'2'..=b'5') {
             let tail = &rest[1 + "_epit_roles_c4x4_lock".len()..];
-            if tail.split('_').filter(|s| !s.is_empty()).all(|tok| ["relax", "split", "xpipe", "xpipe2", "nowin", "sshuf", "pre3", "stamps", "xnowmma", "xnoload", "persist", "bf16", "rcarry", "cw64", "cw128"].contains(&tok)) {
+            if tail.split('_').filter(|s| !s.is_empty()).all(|tok| ["relax", "split", "xpipe", "xpipe2", "nowin", "sshuf", "pre3", "stamps", "xnowmma", "xnoload", "persist", "bf16", "rcarry", "cw64", "cw128", "tst"].contains(&tok)) {
                 return Some(crate::probes::g1250_gemm::gemm_tdm_stage_f4_256x256_ks1_cluster(name));
             }
         }
@@ -50,7 +65,7 @@ pub fn kernel_by_name_raw(name: &str) -> Option<amdgpu_dsl::Function> {
     if let Some(rest) = name.strip_prefix("exp_gemm_g1250_tdm_stage_f4_256x256_ks1_s") {
         if rest.len() > 1 && rest[1..].starts_with("_epit_roles_c4x4_lock") && matches!(rest.as_bytes()[0], b'2'..=b'5') {
             let tail = &rest[1 + "_epit_roles_c4x4_lock".len()..];
-            if tail.split('_').filter(|s| !s.is_empty()).all(|tok| ["relax", "split", "xpipe", "xpipe2", "nowin", "sshuf", "pre3", "stamps", "xnowmma", "xnoload", "persist", "bf16", "rcarry", "cw64", "cw128"].contains(&tok)) {
+            if tail.split('_').filter(|s| !s.is_empty()).all(|tok| ["relax", "split", "xpipe", "xpipe2", "nowin", "sshuf", "pre3", "stamps", "xnowmma", "xnoload", "persist", "bf16", "rcarry", "cw64", "cw128", "tst"].contains(&tok)) {
                 return Some(crate::probes::g1250_gemm::gemm_tdm_stage_f4_256x256_ks1_cluster(name));
             }
         }
