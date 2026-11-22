@@ -130,11 +130,21 @@ pub fn probe_g1250_bw_tdm() -> Function {
 /// workgroup w reads pages [(4 w + v) iters, (4 w + v + 1) iters). The digest XOR-folds dword `lane` of every page. Kernargs: src @0,
 /// out @8 (u32 per work-item), iters @16.
 pub fn probe_g1250_bw_page(pad: bool) -> Function {
+    page_with(pad, false)
+}
+
+/// `probe_g1250_bw_page` at the MLA's occupancy: the LDS of the shipped `_ws` (308 736 bytes), so one workgroup (4 waves, 4 pages in
+/// flight) per CU.
+pub fn probe_g1250_bw_page_1wg() -> Function {
+    page_with(true, true)
+}
+
+fn page_with(pad: bool, one_wg: bool) -> Function {
     const PAGE: i32 = 36864;
     let layout = amdgpu_stage::attention::mla::PageLayout::plan();
     let pad_v = if pad { layout.pad } else { None };
     let slot = if pad { layout.slot_bytes } else { PAGE };
-    let mut b = FnBuilder::new(if pad { "probe_g1250_bw_page" } else { "probe_g1250_bw_page_nopad" }, 128);
+    let mut b = FnBuilder::new(if one_wg { "probe_g1250_bw_page_1wg" } else if pad { "probe_g1250_bw_page" } else { "probe_g1250_bw_page_nopad" }, 128);
     b.arg("src", DType::Ptr, 0, 8);
     b.arg("out", DType::Ptr, 8, 8);
     b.arg("iters", DType::I32, 16, 4);
@@ -142,7 +152,7 @@ pub fn probe_g1250_bw_page(pad: bool) -> Function {
     b.ka_is(16, Ext::sym("ITERS"));
     b.arg_tensor("src", Ext::grid_x() * Ext::sym("ITERS") * Ext::c(4 * PAGE as i64));
     b.arg_tensor("out", Ext::grid_x() * Ext::c(512));
-    b.lds((4 * slot) as u32);
+    b.lds(if one_wg { 308_736 } else { (4 * slot) as u32 });
     let ps = b.let_(Op::KernargPtr { offset: 0 });
     let po = b.let_(Op::KernargPtr { offset: 8 });
     let iters = b.let_(Op::KernargI32 { offset: 16 });
