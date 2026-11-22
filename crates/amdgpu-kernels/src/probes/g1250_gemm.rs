@@ -774,7 +774,10 @@ pub fn gemm_tdm_stage_f4_ring(name: &str, sh: F4Shape, coop: bool, grouped: bool
         // the outermost loop is the persistent tile loop (G5 verifies one tile body ending quiescent)
         b.persistent_tile_loop();
         if ring.rcarry {
-            b.persistent_tile_carry_stages(ring.slots as u32 - 1);   // slots - 1 carried stages, one top-level marker `if` each (GV-TILE-CARRY, prototype)
+            b.persistent_tile_carry_stages(ring.slots as u32 - 1);
+            // the pass loop (2 windows per pass over the windows 0 .. nkv - R - 1, nkv a multiple of R = slots): an EVEN number of passes (nkv = R KQ: (R KQ - R) / 2 = R (KQ - 1) / 2 passes, even for R = 4)
+            // (the simulator counts loop HEADER executions: n = passes + 1, so an even number of passes = odd n)
+            b.loop_trip(2, 1);   // slots - 1 carried stages, one top-level marker `if` each (GV-TILE-CARRY, prototype)
         } else if ring.carry {
             b.persistent_tile_carry();   // the body issues the next tile's first stage late; the verifier checks it equals the prologue's (GV-TILE-CARRY)
         }

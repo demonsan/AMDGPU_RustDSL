@@ -431,13 +431,26 @@ b.assume_trusted(
         }
         if self.pair {
             // two windows per pass (fragment sets 0 and 1), then the two last windows peeled: nkv - 2 (set 0, a steady window) and nkv - 1 (set 1, the last)
-            b.tile_trust_periodic("the ring slot of a window is (window mod slots) by construction: one cycling counter advanced by +1 (mod slots) twice per pass; the protocol repeats with the period lcm(slots, 2) windows, fully covered by the simulated iterations");
-            for p in 0..2u8 {
-                body.set_window_parity(p);
-                let i_x = self.iter(b, role, body, it, idx, false, true, true, None);
-                b.set_var(idx, i_x);
-                let it_x = b.bind_i32(varx(it) + 1);
-                b.set_var(it, it_x);
+            if !self.carry {
+                b.tile_trust_periodic("the ring slot of a window is (window mod slots) by construction: one cycling counter advanced by +1 (mod slots) twice per pass; the protocol repeats with the period lcm(slots, 2) windows, fully covered by the simulated iterations");
+            }
+            if self.carry {
+                // carry (R-slot ring, nkv a multiple of R by construction: R windows per pass + R peeled): every window has a STATIC slot and parity
+                let r = self.slots as i32;
+                for p in 0..r {
+                    body.set_window_parity((p % 2) as u8);
+                    let _ = self.iter(b, role, body, it, idx, false, true, true, None, Some(p));
+                    let it_x = b.bind_i32(varx(it) + 1);
+                    b.set_var(it, it_x);
+                }
+            } else {
+                for p in 0..2u8 {
+                    body.set_window_parity(p);
+                    let i_x = self.iter(b, role, body, it, idx, false, true, true, None, None);
+                    b.set_var(idx, i_x);
+                    let it_x = b.bind_i32(varx(it) + 1);
+                    b.set_var(it, it_x);
+                }
             }
             let stop_p = b.bind_cond(!varx(it).lt(&nkv_m1));
             b.break_if(stop_p);
@@ -449,15 +462,14 @@ b.assume_trusted(
                 for w in 0..r {
                     body.set_window_parity((w % 2) as u8);
                     let cj = if w == 0 { None } else { Some((w - 1) as u8) };
-                    let i_w = self.iter(b, role, body, it, idx, false, w < r - 1, true, cj);
-                    b.set_var(idx, i_w);
+                    let _ = self.iter(b, role, body, it, idx, false, w < r - 1, true, cj, Some(w));
                     let it_w = b.bind_i32(varx(it) + 1);
                     b.set_var(it, it_w);
                 }
                 return;
             }
             body.set_window_parity(0);
-            let i_c = self.iter(b, role, body, it, idx, false, true, true, None);
+            let i_c = self.iter(b, role, body, it, idx, false, true, true, None, None);
             b.set_var(idx, i_c);
             let it_c = b.bind_i32(varx(it) + 1);
             b.set_var(it, it_c);
@@ -465,13 +477,13 @@ b.assume_trusted(
             let last_barrier = role != Role::B;
             let is_tail = b.bind_cond(ev(self.kv_len).lt((varx(it) << self.lg()) + self.tile_rows));
             b.begin_if(is_tail);
-            self.iter(b, role, body, it, idx, true, false, last_barrier, None);
+            self.iter(b, role, body, it, idx, true, false, last_barrier, None, None);
             b.else_();
-            self.iter(b, role, body, it, idx, false, false, last_barrier, None);
+            self.iter(b, role, body, it, idx, false, false, last_barrier, None, None);
             b.end_if();
             return;
         }
-        let i_next = self.iter(b, role, body, it, idx, false, true, true, None);
+        let i_next = self.iter(b, role, body, it, idx, false, true, true, None, None);
         b.set_var(idx, i_next);
         let it_next = b.bind_i32(varx(it) + 1);
         b.set_var(it, it_next);
@@ -482,9 +494,9 @@ b.assume_trusted(
         let is_tail = b.bind_cond(ev(self.kv_len).lt((varx(it) << self.lg()) + self.tile_rows));
         let last_barrier = role != Role::B;
         b.begin_if(is_tail);
-        self.iter(b, role, body, it, idx, true, false, last_barrier, None);
+        self.iter(b, role, body, it, idx, true, false, last_barrier, None, None);
         b.else_();
-        self.iter(b, role, body, it, idx, false, false, last_barrier, None);
+        self.iter(b, role, body, it, idx, false, false, last_barrier, None, None);
         b.end_if();
     }
 
@@ -628,7 +640,7 @@ b.assume_trusted(
 
     /// One iteration; returns the next ring index.
     #[allow(clippy::too_many_arguments)]
-    fn iter(&self, b: &mut FnBuilder, role: Role, body: &mut dyn PipeBody, it: VarId, idx: VarId, masked: bool, staged: bool, last_barrier: bool, carry_j: Option<u8>) -> ValueId {
+    fn iter(&self, b: &mut FnBuilder, role: Role, body: &mut dyn PipeBody, it: VarId, idx: VarId, masked: bool, staged: bool, last_barrier: bool, carry_j: Option<u8>, static_slot: Option<i32>) -> ValueId {
         let nkv = ev(self.nkv);
         match self.cadence {
             Cadence::TwoPhaseOffset => {
@@ -683,14 +695,27 @@ b.assume_trusted(
                 let it_p1 = b.let_i32(varx(it) + 1);
                 // the tile staged in this iteration: t + slots - 1 (t + 2 in the default 3-slot ring), into the slot of t - 1
                 let it_p2 = b.let_i32(varx(it) + (d - 1));
-                let t = TileIt {
-                    it: Opnd::Var(it),
-                    cur: SlotIdx::new(idx, it),
-                    next: SlotIdx::new(i1, b.bind_opnd(&it_p1)),
-                    n2: Some(SlotIdx::new(i2, b.bind_opnd(&it_p2))),
-                    masked,
-                    staged,
-                    tile_rows: self.tile_rows,
+                let t = if let Some(p) = static_slot {
+                    // static slots (the carry form): window slot p, next (p + 1) mod d, the staged tile (p + d - 1) mod d
+                    TileIt {
+                        it: Opnd::Var(it),
+                        cur: SlotIdx::new(p, it),
+                        next: SlotIdx::new((p + 1) % d, b.bind_opnd(&it_p1)),
+                        n2: Some(SlotIdx::new((p + d - 1) % d, b.bind_opnd(&it_p2))),
+                        masked,
+                        staged,
+                        tile_rows: self.tile_rows,
+                    }
+                } else {
+                    TileIt {
+                        it: Opnd::Var(it),
+                        cur: SlotIdx::new(idx, it),
+                        next: SlotIdx::new(i1, b.bind_opnd(&it_p1)),
+                        n2: Some(SlotIdx::new(i2, b.bind_opnd(&it_p2))),
+                        masked,
+                        staged,
+                        tile_rows: self.tile_rows,
+                    }
                 };
                 self.prebind(b, &t);
                 if !staged && self.carry && carry_j.is_none() {

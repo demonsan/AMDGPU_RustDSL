@@ -374,8 +374,12 @@ impl PipeBody for TdmF4Body {
         // the carried stage j goes to the STATIC slot j (the prologue's slot j: nkv is a multiple of the slot count, the carried stages of the previous tile occupy slots 0 .. slots - 2)
         let sj = SlotIdx::new(Opnd::I32(j as i32), slot.gen.clone());
         let key = amdgpu_dsl::I32::c(j as i32 * 128 * self.sh.ks);
+        // BOTH arms issue the stage: the stage after the last tile is a dummy (the next tile's origins are clamped to the last tile row; the loop exit drains it), so the tensor-op counts that the windows
+        // wait on are the same on every path (a skipped carried stage would leave the following window's wait not covering the older stage); the if keeps the shape of a carry stage for the protocol
         if let Some(live) = self.next_live {
             b.begin_if(Opnd::Val(live));
+            self.stage(b, role, &key, &sj);
+            b.else_();
             self.stage(b, role, &key, &sj);
             b.end_if();
         } else {
