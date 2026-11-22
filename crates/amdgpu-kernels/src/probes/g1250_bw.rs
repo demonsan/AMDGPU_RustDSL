@@ -329,3 +329,57 @@ pub fn probe_g1250_bw_pagew(hex: &str) -> Option<Function> {
     b.store_global(qj, 0, jj, MemTy::B32, false);
     Some(b.finish())
 }
+
+/// `probe_g1250_wmma_loop`: a register-only stream of block-scaled f4 WMMAs (8 independent accumulators, 64 WMMAs per iteration; A / B /
+/// scales constant in registers), for measuring the WMMA issue counters of encoding variants (tools/mi450/wmma_issue.sh patches the
+/// assembled forms). Kernargs: out @0 (u32 per work-item), iters @8. 128 work-items.
+pub fn probe_g1250_wmma_loop() -> Function {
+    use amdgpu_dsl::{WmmaKind, WmmaScale};
+    let mut b = FnBuilder::new("probe_g1250_wmma_loop", 128);
+    b.arg("out", DType::Ptr, 0, 8);
+    b.arg("iters", DType::I32, 8, 4);
+    b.sym_range("ITERS", 1, 1 << 20);
+    b.ka_is(8, Ext::sym("ITERS"));
+    b.arg_tensor("out", Ext::grid_x() * Ext::c(512));
+    let po = b.let_(Op::KernargPtr { offset: 0 });
+    let iters = b.let_(Op::KernargI32 { offset: 8 });
+    let tid = b.let_(Op::WorkitemId);
+    let wg = b.let_(Op::WorkgroupIdX);
+    let k = WmmaKind::ScaleF4_32x16x128;
+    let fa: Vec<_> = (0..2).map(|i| b.frag_cat(&vec![Opnd::I32(0x2222_2222 + i); k.a_dwords() as usize])).collect();
+    let fb: Vec<_> = (0..4).map(|i| b.frag_cat(&vec![Opnd::I32(0x1111_1111 + i); k.b_dwords() as usize])).collect();
+    let sa = b.c_i32(0x7f7f_7f7f);
+    let sb = b.c_i32(0x7f7f_7f7f);
+    let z = b.c_i32(0);
+    let mut inits: Vec<(DType, Opnd)> = vec![(DType::I32, Opnd::Val(z))];
+    for _ in 0..8 {
+        let za = b.frag_cat(&vec![Opnd::I32(0); k.c_dwords() as usize]);
+        inits.push((k.acc_ty(), Opnd::Val(za)));
+    }
+    let v = b.begin_loop(&inits);
+    let it = v[0];
+    let acc: Vec<_> = v[1..].to_vec();
+    b.assume(it, Ext::c(0), Ext::sym("ITERS") - Ext::c(1));
+    for r in 0..8usize {
+        // row i (A fragment i % 2) across the 8 accumulators (B fragment j % 4): the GEMM's row order
+        for j in 0..8usize {
+            let d = b.wmma_scaled(k, fa[r % 2], fb[j % 4], Some(Opnd::Var(acc[j])), WmmaScale { sa: Opnd::Val(sa), sb: Opnd::Val(sb), b_row1: false });
+            b.set_var(acc[j], Opnd::Val(d));
+        }
+    }
+    let tn = b.bind_i32(varx(it) + 1);
+    b.set_var(it, Opnd::Val(tn));
+    let fin = b.cmp(CmpPred::Ge, CmpTy::I32, tn, iters);
+    b.break_if(fin);
+    b.end_loop();
+    let mut x = Opnd::I32(0);
+    for a in &acc {
+        let s = b.frag_slice(Opnd::Var(*a), 0, 1);
+        let y = b.let_(Op::XorI32(x, Opnd::Val(s)));
+        x = Opnd::Val(y);
+    }
+    let o = b.bind_i32(ev(wg) * 512 + ev(tid) * 4);
+    let q = b.let_(Op::PtrAdd { base: Opnd::Val(po), byte_off: Opnd::Val(o) });
+    b.store_global(q, 0, x, MemTy::B32, false);
+    b.finish()
+}

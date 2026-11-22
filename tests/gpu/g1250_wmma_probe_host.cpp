@@ -3,7 +3,7 @@
 // random matrices through the atom layouts below (the same formulas as the atoms, CDNA5 ISA 7.12), and the result is compared with
 // D = A x B (x scales) + C computed on the CPU, mapped through the C layout. A wrong layout shows up as wrong elements.
 //
-//   g1250_wmma_probe_host <co> <kernel> <fp8|fp8k128|f4> <with_c 0|1> [deadline_ms]
+//   g1250_wmma_probe_host <co> <kernel> <fp8|fp8k128|f4|f4r1> <with_c 0|1> [deadline_ms]
 // Kernarg: pointers a, b, c, d, sa, sb (48 bytes). One workgroup of 32 lanes. Prints `WMMA_OK` / `WMMA_FAIL ...` and a JSON line.
 #include <hip/hip_runtime.h>
 #include "g1250_co_meta.h"
@@ -33,11 +33,13 @@ static float fp4(uint8_t n) {
 }
 
 int main(int argc, char** argv) {
-    if (argc < 5) { std::fprintf(stderr, "usage: %s co kernel fp8|fp8k128|f4 with_c [deadline_ms]\n", argv[0]); return 1; }
+    if (argc < 5) { std::fprintf(stderr, "usage: %s co kernel fp8|fp8k128|f4|f4r1 with_c [deadline_ms]\n", argv[0]); return 1; }
     const std::string kind = argv[3];
     const bool with_c = atoi(argv[4]) != 0;
     const long deadline = argc > 5 ? atol(argv[5]) : 10000;
-    const bool f4 = kind == "f4";
+    // f4r1: the scaled f4 WMMA with matrix_b_scale:MATRIX_SCALE_ROW1 (B's scales in lanes 16..31; lanes 0..15 carry a decoy scale)
+    const bool row1 = kind == "f4r1";
+    const bool f4 = kind == "f4" || row1;
     const int M = f4 ? 32 : 16, N = 16, K = kind == "fp8" ? 64 : 128;
     const int na = f4 ? 16 : K / 8, nb = f4 ? 8 : K / 8, nc = f4 ? 16 : 8;  // dwords per lane
     std::mt19937 rng(1);
@@ -96,7 +98,8 @@ int main(int argc, char** argv) {
             }
             for (int j = 0; j < 4; j++) {
                 lsa[l] |= (uint32_t)SA[l * 4 + j] << (8 * j);
-                if (l < 16) lsb[l] |= (uint32_t)SB[l * 4 + j] << (8 * j);
+                if (!row1 && l < 16) lsb[l] |= (uint32_t)SB[l * 4 + j] << (8 * j);
+                if (row1) lsb[l] |= (uint32_t)(l >= 16 ? SB[(l - 16) * 4 + j] : 131) << (8 * j);
             }
         }
     }

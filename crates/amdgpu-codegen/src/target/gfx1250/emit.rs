@@ -326,6 +326,12 @@ pub fn emit_kd(m: &MFunction, a: &Alloc, kd: &[(String, i64)]) -> Result<String,
     if !m.exact && super::mode2_enabled(m) {
         out = crate::gpu_verify_1250::mode2_complete(&out);
     }
+    // WMMA wait batching (opt-in `AMDC_WMMA_WAIT_BATCH`, kd `wmma_wait_batch` = 1): inside a run of WMMAs interleaved only with
+    // `s_wait_dscnt` / `s_set_vgpr_msb`, the per-WMMA LDS waits become one wait before the run with the smallest count (a stronger wait:
+    // always sound), so the WMMAs issue back to back and the reuse bits can chain
+    if !m.exact && (kdv("wmma_wait_batch").unwrap_or(0) != 0 || std::env::var("AMDC_WMMA_WAIT_BATCH").is_ok()) {
+        out = wmma_wait_batch(&out);
+    }
     // operand reuse, default on (kd entry `wmma_reuse` = 0 or `AMDC_NO_WMMA_REUSE` turn it off): a WMMA whose very next instruction is a
     // WMMA of the same opcode reading the same A (B) register text - no line in between, so no window change and no write between -
     // tells the matrix core to keep them (`matrix_a_reuse` / `matrix_b_reuse`, as the vendor kernels do; LLVM exposes the bits as operands
@@ -1129,4 +1135,64 @@ pub fn wmma_reuse(asm: &str) -> String {
         out.push('\n');
     }
     out
+}
+
+/// See `AMDC_WMMA_WAIT_BATCH` in `emit_kd`.
+pub fn wmma_wait_batch(asm: &str) -> String {
+    let lines: Vec<&str> = asm.lines().collect();
+    let kind = |l: &str| -> u8 {
+        let t = l.trim();
+        if t.starts_with("v_wmma") {
+            1
+        } else if t.starts_with("s_wait_dscnt") {
+            2
+        } else if t.starts_with("s_set_vgpr_msb") {
+            3
+        } else {
+            0
+        }
+    };
+    let mut out: Vec<String> = Vec::with_capacity(lines.len());
+    let mut k = 0;
+    while k < lines.len() {
+        if kind(lines[k]) != 1 {
+            out.push(lines[k].to_string());
+            k += 1;
+            continue;
+        }
+        // the run: from this WMMA while lines are WMMA / dscnt waits / MSB settings (a trailing wait / MSB setting stays after it)
+        let mut e = k;
+        let mut last_wmma = k;
+        while e < lines.len() && kind(lines[e]) != 0 {
+            if kind(lines[e]) == 1 {
+                last_wmma = e;
+            }
+            e += 1;
+        }
+        let run = &lines[k..=last_wmma];
+        let waits: Vec<u32> = run
+            .iter()
+            .filter(|l| kind(l) == 2)
+            .filter_map(|l| {
+                let v = l.trim().trim_start_matches("s_wait_dscnt").trim();
+                u32::from_str_radix(v.trim_start_matches("0x"), if v.starts_with("0x") { 16 } else { 10 }).ok()
+            })
+            .collect();
+        if waits.len() >= 2 {
+            let n = waits.iter().copied().min().unwrap_or(0);
+            // the wait goes before the run's first WMMA (after any MSB setting already in front of it, which stays where it is)
+            out.push(format!("    s_wait_dscnt {n:#x}"));
+            for l in run {
+                if kind(l) != 2 {
+                    out.push(l.to_string());
+                }
+            }
+        } else {
+            out.extend(run.iter().map(|l| l.to_string()));
+        }
+        k = last_wmma + 1;
+    }
+    let mut s = out.join("\n");
+    s.push('\n');
+    s
 }
