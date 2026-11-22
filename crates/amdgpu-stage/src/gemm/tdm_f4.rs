@@ -170,6 +170,8 @@ pub struct TdmF4Body {
     /// cross-stage fragment pipeline (ks 1, lock cluster kernels): the fragments of window t + 1 are read while the WMMAs of window t run, and the stage barrier of window t + 1 is taken at the START of window t
     /// (after the relaxed landing wait), so the fragment pipeline does not restart at the stage boundary; the fragments are loop-carried (`xvars`: A, A scales, B, B scales)
     pub xpipe: bool,
+    /// timing-only ablation of `xpipe`: the next window's fragments are loaded but not carried (wrong results): measures the window without the copies
+    pub xnocopy: bool,
     pub xvars: Vec<VarId>,
     /// wide scale loads: ONE `ds_load_b128` per scale row block at the start of the window returns the scales of all four sub-steps (16 bytes per row = K / 32 for 512 K): 8 - 12 LDS instructions per window instead of 48
     pub wsc: bool,
@@ -727,7 +729,7 @@ impl PipeBody for TdmF4Body {
                 }
             }
             b.barrier_wait(-3);
-            if let Some(n) = next {
+            if let (Some(n), false) = (next, self.xnocopy) {
                 for (k, o) in n.fa.iter().chain(n.sa.iter()).chain(n.fb.iter()).chain(n.sb.iter()).enumerate() {
                     b.set_var(self.xvars[k], *o);
                 }
