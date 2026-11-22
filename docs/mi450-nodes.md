@@ -149,3 +149,21 @@ work-item counts, SQ / GUI busy cycles, and L2 / memory traffic (read / write se
   - It reruns the SQ instruction / LDS / WMMA / wait counters, first on `probe_g1250_add` (known per-wave instruction counts), then on MLA `_ws2` at ctx 1000 vs 2048.
   - It stops at the first refusal.
 - **Before the retry (2026-11-21 state of node3):** neither the skill nor `umr` is installed there; passwordless sudo is available.
+
+**Read bandwidth (2026-11-22, `tools/mi450/bw.sh`, GPU 0).**
+- **The probes:** `probe_g1250_bw_load` (global_load_b128) and `probe_g1250_bw_tdm` (one wave per workgroup, 4-slot TDM ring of 16 KiB rows), with the host `tests/gpu/g1250_bw_host.cpp`.
+- **What a run is:** each workgroup streams its own chunk once and every byte is checked; the result is the median of 20 timed launches after a warm-up, at most 4 GiB (32-bit offsets).
+
+| source size | global_load GB/s | TDM GB/s |
+|---|---|---|
+| 64 MiB | 7 252 | 10 878 |
+| 256 MiB | 11 435 | 12 837 |
+| 1 GiB | 14 004 | 15 583 |
+| 4 GiB (16 KiB x 16 per workgroup) | 15 101 | **18 508** |
+| 4 GiB (x 64 per workgroup) | 15 152 | 18 068 |
+
+- **Achievable HBM read bandwidth on node3 is about 18.5 TB/s with TDM streaming**, and about 15.1-15.5 TB/s with vector loads.
+- **Counter calibration (same probes, 1 GiB):**
+  - `GL2C_READ_SECTORS` = 33.55 M = 1 GiB / 32 B;
+  - `GL2C_EA_RDREQ` = `GL2C_MISS` = 4.20 M = 1 GiB / 256 B, so **DRAM read bytes = `GL2C_EA_RDREQ` x 256**.
+  - Applied to the MLA at 128 x 8192, that is 2.374 M x 256 = 608 MB, the KV stream.
