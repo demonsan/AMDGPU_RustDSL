@@ -515,6 +515,7 @@ impl PipeBody for TdmF4Body {
                     f.sa.push(Opnd::Val(b.load_lds_b32(addr)));
                 }
             });
+            }
             rb.read(b, |b| {
                 for j in 0..sh.tn {
                     let mut parts: Vec<Opnd> = Vec::new();
@@ -525,6 +526,7 @@ impl PipeBody for TdmF4Body {
                     f.fb.push(Opnd::Val(b.frag_cat(&parts)));
                 }
             });
+            if !noscale_c {
             rsb.read(b, |b| {
                 if row1_c {
                     for p in 0..sh.tn / 2 {
