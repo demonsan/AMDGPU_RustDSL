@@ -32,13 +32,18 @@ pub fn probe_g1250_bw_load() -> Function {
     let z = b.c_i32(0);
     let v = b.begin_loop(&[(DType::I32, Opnd::Val(z)), (DType::I32, Opnd::Val(z))]);
     let (it, dig) = (v[0], v[1]);
-    b.assume(it, Ext::c(0), Ext::sym("ITERS"));
+    b.assume(it, Ext::c(0), Ext::sym("ITERS") - Ext::c(1));
     let row = b.bind_i32(ev(wbase) + varx(it));
     let rb = b.bind_i32(ev(row) * ROW);
     let off = b.bind_i32(ev(rb) + ev(lane16));
-    let q = b.let_(Op::PtrAdd { base: Opnd::Val(ps), byte_off: Opnd::Val(off) });
     let mut acc = Opnd::Var(dig);
-    let loads: Vec<_> = (0..4u32).map(|k| b.load_global(q, 4096 * k, MemTy::B128)).collect();
+    let loads: Vec<_> = (0..4i32)
+        .map(|k| {
+            let ok = b.bind_i32(ev(off) + 4096 * k);
+            let q = b.let_(Op::PtrAdd { base: Opnd::Val(ps), byte_off: Opnd::Val(ok) });
+            b.load_global(q, 0, MemTy::B128)
+        })
+        .collect();
     for l in loads {
         for d in 0..4u8 {
             let x = b.frag_slice(Opnd::Val(l), d, 1);
@@ -80,7 +85,7 @@ pub fn probe_g1250_bw_tdm() -> Function {
     let z = b.c_i32(0);
     let v = b.begin_loop(&[(DType::I32, Opnd::Val(z)), (DType::I32, Opnd::Val(z))]);
     let (it, dig) = (v[0], v[1]);
-    b.assume(it, Ext::c(0), Ext::sym("ITERS"));
+    b.assume(it, Ext::c(0), Ext::sym("ITERS") - Ext::c(1));
     let row = b.bind_i32(ev(wbase) + varx(it));
     let goff = b.bind_i32(ev(row) * ROW);
     let slot = b.bind_i32(varx(it) & (SLOTS - 1));
