@@ -165,6 +165,8 @@ pub struct TdmF4Body {
     /// ROW1 scale packing (`matrix_b_scale:MATRIX_SCALE_ROW1`): ONE B-scale VGPR per PAIR of B fragments (lanes 0 .. 15 = the scales of fragment 2 p, lanes 16 .. 31 those of fragment 2 p + 1): half the B-scale loads and registers;
     /// needs the lane base of the B-scale ring to include the lane group (g x 16 rows) and no preshuffled scales
     pub row1: bool,
+    /// timing-only bound: no scale tiles are loaded or read (every scale operand is a constant register): wrong results, measures the LDS / L2 cost of the scales
+    pub noscale: bool,
     /// K rotation (cluster kernels): the tile's K slices are visited from a per-cluster start (physical K offset = (logical + rot) mod K): the clusters of a row / column no longer request the same A / B slice at the same time
     /// (L2 tag stalls of the lockstep requests); (rot in K elements, K) of the workgroup, constant over its tiles and equal in a whole cluster
     pub krot: Option<(ValueId, ValueId)>,
@@ -269,10 +271,10 @@ impl TdmF4Body {
         if do_b {
             rb.write(b, |b| b.tensor_load_to_lds(Opnd::Val(g0b), Opnd::Val(g1b), None, cp));
         }
-        if do_a {
+        if do_a && !self.noscale {
             rsa.write(b, |b| b.tensor_load_to_lds(Opnd::Val(g0sa), Opnd::Val(g1sa), None, cps));
         }
-        if do_b {
+        if do_b && !self.noscale {
             rsb.write(b, |b| b.tensor_load_to_lds(Opnd::Val(g0sb), Opnd::Val(g1sb), None, cps));
         }
         if let Some(t0) = stamp_t0 {
@@ -467,7 +469,7 @@ impl PipeBody for TdmF4Body {
         }
         let (a_s, b_s, sa_s, sb_s) = (self.a.clone(), self.b.clone(), self.sa.clone(), self.sb.clone());
         let (ra, rb, rsa, rsb) = (a_s.at(&t.cur), b_s.at(&t.cur), sa_s.at(&t.cur), sb_s.at(&t.cur));
-        let (perm_c, scale_shuf_c, pre3_c, row1_c) = (self.perm, self.scale_shuf, self.pre3, self.row1);
+        let (perm_c, scale_shuf_c, pre3_c, row1_c, noscale_c) = (self.perm, self.scale_shuf, self.pre3, self.row1, self.noscale);
         let sb_static: Option<[ValueId; 4]> = match t.cur.slot {
             Opnd::I32(k) if (k as usize) < self.slot_bases.len() => Some(self.slot_bases[k as usize]),
             _ => None,
@@ -496,6 +498,16 @@ impl PipeBody for TdmF4Body {
                     f.fa.push(Opnd::Val(b.frag_cat(&parts)));
                 }
             });
+            if noscale_c {
+                let c = b.c_i32(0x7f7f_7f7f);
+                for _ in 0..sh.tm {
+                    f.sa.push(Opnd::Val(c));
+                }
+                for _ in 0..sh.tn {
+                    f.sb.push(Opnd::Val(c));
+                }
+            }
+            if !noscale_c {
             rsa.read(b, |b| {
                 for i in 0..sh.tm {
                     let st = if scale_shuf_c { 128 * s } else { 4 * s };
@@ -528,6 +540,7 @@ impl PipeBody for TdmF4Body {
                 }
                 }
             });
+            }
             f
         };
         // software pipeline inside the window: the loads of sub-step s + 1 are issued before the WMMAs of s
