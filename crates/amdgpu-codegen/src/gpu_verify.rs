@@ -3029,6 +3029,7 @@ impl<'a> An<'a> {
             Op::LoadLdsB128 { addr } => self.check_lds_at("ds_read_b128", addr, 16),
             Op::LoadLdsB64 { addr } => self.check_lds_at("ds_read_b64", addr, 8),
             Op::LoadLdsTrB8 { addr } => self.check_lds_at("ds_read_b64_tr_b8", addr, 8),
+            Op::LoadLdsTr16B128 { addr } => self.check_lds_at("ds_load_tr16_b128", addr, 16),
             Op::LoadLdsTr4B8 { addrs } => {
                 for ad in addrs.iter() {
                     self.check_lds_at("ds_read_b64_tr_b8 (x4)", ad, 8);
@@ -4760,7 +4761,7 @@ fn mem_counts(st: &Stmt) -> (u32, u32) {
         Stmt::Let { op, .. } => match op {
             Op::LoadU16 { .. } | Op::LoadF32 { .. } | Op::LoadGlobalB128 { .. } | Op::LoadF32Coherent { .. } | Op::BufferLoad { .. } => (1, 0),
             Op::BufferLoadB128x2 { .. } => (2, 0),
-            Op::LoadLdsB32 { .. } | Op::LoadLdsB128 { .. } | Op::LoadLdsB64 { .. } | Op::LoadLdsTrB8 { .. } => (0, 1),
+            Op::LoadLdsB32 { .. } | Op::LoadLdsB128 { .. } | Op::LoadLdsB64 { .. } | Op::LoadLdsTrB8 { .. } | Op::LoadLdsTr16B128 { .. } => (0, 1),
             Op::LoadLdsB128x2 { .. } => (0, 2),
             Op::LoadLdsTr4B8 { .. } => (0, 4),
             Op::LoadGlobalN { .. } | Op::LoadGlobalD16 { .. } | Op::BufferLoadN { .. } => (1, 0),

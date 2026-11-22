@@ -3547,7 +3547,7 @@ impl Lowerer {
         let pure_load = matches!(
             op,
             Op::LoadU16 { .. } | Op::LoadF32 { .. } | Op::LoadGlobalB128 { .. } | Op::BufferLoad { .. } | Op::BufferLoadB128x2 { .. }
-                | Op::LoadLdsB32 { .. } | Op::LoadLdsB64 { .. } | Op::LoadLdsB128 { .. } | Op::LoadLdsB128x2 { .. } | Op::LoadLdsTrB8 { .. }
+                | Op::LoadLdsB32 { .. } | Op::LoadLdsB64 { .. } | Op::LoadLdsB128 { .. } | Op::LoadLdsB128x2 { .. } | Op::LoadLdsTrB8 { .. } | Op::LoadLdsTr16B128 { .. }
                 | Op::LoadLdsTr4B8 { .. } | Op::LoadGlobalN { .. } | Op::LoadGlobalD16 { .. } | Op::BufferLoadN { .. } | Op::LoadLdsN { .. }
                 | Op::LoadLdsD16 { .. } | Op::LoadLds2 { .. } | Op::LoadLdsTrB16 { .. }
         );
@@ -5060,6 +5060,16 @@ impl Lowerer {
                 let (a, off) = self.lds_addr(*addr)?;
                 let d = self.new_vreg(RClass::V2);
                 self.push(MInst::new(MOp::LdsReadB64TrB8).def(d).srcreg(a).imm(off));
+                self.pending_lds.push(self.mir.canon(d));
+                self.val.insert(dst, d);
+            }
+            Op::LoadLdsTr16B128 { addr } => {
+                if crate::target::cur().name != "gfx1250" {
+                    return Err(format!("ds_load_tr16_b128 needs --target gfx1250 (compiling for {})", crate::target::cur().name));
+                }
+                let (a, off) = self.lds_addr(*addr)?;
+                let d = self.new_vreg(RClass::V4);
+                self.push(MInst::new(MOp::LdsReadTr16B128).def(d).srcreg(a).imm(off));
                 self.pending_lds.push(self.mir.canon(d));
                 self.val.insert(dst, d);
             }

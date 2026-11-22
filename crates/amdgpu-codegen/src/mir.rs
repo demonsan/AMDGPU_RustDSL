@@ -459,6 +459,8 @@ pub enum MOp {
     /// `ds_write_b64`: srcs [addr, value V2], imm offset
     LdsWriteB64,
     LdsReadB64TrB8,
+    /// gfx1250 `ds_load_tr16_b128`
+    LdsReadTr16B128,
     SBarrier,
     /// `s_setprio` imm.
     SSetPrio,
