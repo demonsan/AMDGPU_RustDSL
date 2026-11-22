@@ -105,6 +105,8 @@ pub trait PipeBody {
     /// `OneWindow`: the ring depth the driver runs with (`Pipeline::slots`), told to the body before anything is emitted: a body that waits for "all but the stages still in flight" needs it
     /// (`slots - 2` stages stay in flight at the end of a window).
     fn set_ring_depth(&mut self, _slots: u8) {}
+    /// `Pipeline::pair`: told before every window of a two-windows-per-pass loop which of the two fragment sets (0 / 1) the window reads (the peeled windows included).
+    fn set_window_parity(&mut self, _p: u8) {}
     /// The prologue's stage of tile 0 into `slot` (default: `stage` of key 0). A body in carry mode (`Pipeline::carry`) issues it only for the first output tile of a persistent loop: later tiles find it already in flight.
     /// `dov`: the (first-window, not-first-window) conditions of the window about to be staged and computed (`it == 0`, `it != 0`), or None
     fn set_first_window_cond(&mut self, _c: Option<(amdgpu_dsl::ValueId, amdgpu_dsl::ValueId)>) {}
@@ -158,6 +160,8 @@ pub struct Pipeline {
     /// `OneWindow`: the ring depth (>= 3, default 3). The producer runs `slots - 1` tiles ahead: iteration t stages tile t + slots - 1 into the slot of tile t - 1, and the prologue stages tiles
     /// 0 .. slots - 2. The body's ring must have `slots` slots (a deeper ring hides more tensor-load latency: `slots - 2` windows). The slot index cycles modulo `slots`.
     pub slots: u8,
+    /// `OneWindow`: the loop runs TWO windows per pass (the second with a second static fragment set: `PipeBody::set_window_parity`); the number of windows must be even: the pairs cover windows 0 .. nkv - 3, the last two are peeled
+    pub pair: bool,
     /// `OneWindow`: issue the prologue's stages back to back and wait only for tile 0 (`PipeBody::stage_complete_keep`): one serialized memory round trip fewer before the loop. The later
     /// prologue tiles are completed by the end of the first window, which waits for everything older than the stage it issued.
     pub lazy_prologue: bool,
@@ -309,12 +313,13 @@ b.assume_trusted(
             "tile counter (tile::Pipeline): starts at 0 and the loop exits at it >= nkv - 1, so the body only runs with it <= nkv - 2 <= ceil(rows / tile_rows); the guard compares against a derived value the interval engine cannot relate to the bound",
         );
         // wave-uniform: read_first_lane keeps the loop-exit compare scalar (s_cmp + s_cbranch_scc instead of v_cmp -> vcc + hazard nops)
+        let lim = if self.pair { 2 } else { 1 };
         let nkv_m1 = if self.scalar_exit {
-            let v = b.bind_i32(ev(self.nkv) - 1);
+            let v = b.bind_i32(ev(self.nkv) - lim);
             let s = b.read_first_lane(v);
             ev(s)
         } else {
-            b.let_i32(ev(self.nkv) - 1)
+            b.let_i32(ev(self.nkv) - lim)
         };
         let stop = b.bind_cond(!varx(it).lt(&nkv_m1));
         b.break_if(stop);
@@ -412,6 +417,33 @@ b.assume_trusted(
                     b.else_();
                 }
             }
+            b.end_if();
+            return;
+        }
+        if self.pair {
+            // two windows per pass (fragment sets 0 and 1), then the two last windows peeled: nkv - 2 (set 0, a steady window) and nkv - 1 (set 1, the last)
+            for p in 0..2u8 {
+                body.set_window_parity(p);
+                let i_x = self.iter(b, role, body, it, idx, false, true, true);
+                b.set_var(idx, i_x);
+                let it_x = b.bind_i32(varx(it) + 1);
+                b.set_var(it, it_x);
+            }
+            let stop_p = b.bind_cond(!varx(it).lt(&nkv_m1));
+            b.break_if(stop_p);
+            b.end_loop();
+            body.set_window_parity(0);
+            let i_c = self.iter(b, role, body, it, idx, false, true, true);
+            b.set_var(idx, i_c);
+            let it_c = b.bind_i32(varx(it) + 1);
+            b.set_var(it, it_c);
+            body.set_window_parity(1);
+            let last_barrier = role != Role::B;
+            let is_tail = b.bind_cond(ev(self.kv_len).lt((varx(it) << self.lg()) + self.tile_rows));
+            b.begin_if(is_tail);
+            self.iter(b, role, body, it, idx, true, false, last_barrier);
+            b.else_();
+            self.iter(b, role, body, it, idx, false, false, last_barrier);
             b.end_if();
             return;
         }
