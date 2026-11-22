@@ -4396,6 +4396,7 @@ fn check_mem_op(f: &Function, op: &Op) -> Vec<String> {
                 e.push(format!("global load: byte offset {byte_off} exceeds the 13-bit signed immediate (4095)"));
             }
         }
+        Op::BufferLoadN { ty: MemTy::TrB8, .. } | Op::LoadLdsN { ty: MemTy::TrB8, .. } => e.push("the transposing 8-byte form (MemTy::TrB8) exists for global loads only (gfx1250 global_load_tr8_b64)".into()),
         Op::BufferLoadN { rsrc, voff, soff, imm, .. } => e.extend(check_buffer_access(f, *rsrc, *voff, *soff, *imm, 1)),
         Op::Mfma { kind, a, b, c, scale } => e.extend(check_mfma(f, *kind, *a, *b, *c, scale.as_ref())),
         Op::Wmma { kind, a, b, c, scale, .. } => e.extend(check_wmma(f, *kind, *a, *b, *c, scale.as_ref())),

@@ -6678,7 +6678,8 @@ fn buffer_load_mop(t: amdgpu_dsl::MemTy) -> (RClass, MOp) {
         M::U16 => (RClass::V1, MOp::BufferLoadU16),
         M::I16 => (RClass::V1, MOp::BufferLoadI16),
         M::B32 => (RClass::V1, MOp::BufferLoadDwordX1),
-        M::B64 => (RClass::V2, MOp::BufferLoadDwordX2),
+        // (TrB8: rejected by the IR verifier outside global loads)
+        M::B64 | M::TrB8 => (RClass::V2, MOp::BufferLoadDwordX2),
         M::B96 => (RClass::V4, MOp::BufferLoadB96),
         M::B128 => (RClass::V4, MOp::BufferLoadDwordX4),
     }
@@ -6692,7 +6693,8 @@ fn lds_load_mop(t: amdgpu_dsl::MemTy) -> (RClass, MOp) {
         M::U16 => (RClass::V1, MOp::LdsReadU16),
         M::I16 => (RClass::V1, MOp::LdsReadI16),
         M::B32 => (RClass::V1, MOp::LdsReadB32),
-        M::B64 => (RClass::V2, MOp::LdsReadB64),
+        // (TrB8: rejected by the IR verifier outside global loads)
+        M::B64 | M::TrB8 => (RClass::V2, MOp::LdsReadB64),
         M::B96 => (RClass::V4, MOp::LdsReadB96),
         M::B128 => (RClass::V4, MOp::LdsReadB128),
     }
@@ -6721,6 +6723,7 @@ fn global_store_mop(t: amdgpu_dsl::MemTy, hi: bool) -> Result<MOp, String> {
         (M::B64, false) => MOp::GlobalStoreF32x2,
         (M::B96, false) => MOp::GlobalStoreB96,
         (M::B128, false) => MOp::GlobalStoreF32x4,
+        (M::TrB8, _) => return Err("no transposing store (TrB8 is a load form)".into()),
         (t, true) => return Err(format!("a d16_hi store of {t:?}: only 8 / 16-bit stores have a hi form")),
     })
 }
@@ -6736,6 +6739,7 @@ fn buffer_store_mop(t: amdgpu_dsl::MemTy, hi: bool) -> Result<MOp, String> {
         (M::B64, false) => MOp::BufferStoreDwordX2,
         (M::B96, false) => MOp::BufferStoreB96,
         (M::B128, false) => MOp::BufferStoreDwordX4,
+        (M::TrB8, _) => return Err("no transposing store (TrB8 is a load form)".into()),
         (t, true) => return Err(format!("a d16_hi store of {t:?}: only 8 / 16-bit stores have a hi form")),
     })
 }
