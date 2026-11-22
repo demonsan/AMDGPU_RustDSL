@@ -422,6 +422,7 @@ b.assume_trusted(
         }
         if self.pair {
             // two windows per pass (fragment sets 0 and 1), then the two last windows peeled: nkv - 2 (set 0, a steady window) and nkv - 1 (set 1, the last)
+            b.tile_trust_periodic("the ring slot of a window is (window mod slots) by construction: one cycling counter advanced by +1 (mod slots) twice per pass; the protocol repeats with the period lcm(slots, 2) windows, fully covered by the simulated iterations");
             for p in 0..2u8 {
                 body.set_window_parity(p);
                 let i_x = self.iter(b, role, body, it, idx, false, true, true);
