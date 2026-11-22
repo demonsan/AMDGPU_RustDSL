@@ -172,6 +172,9 @@ pub struct TdmF4Body {
     pub xpipe: bool,
     /// timing-only ablation of `xpipe`: the next window's fragments are loaded but not carried (wrong results): measures the window without the copies
     pub xnocopy: bool,
+    /// timing-only ablations of the xpipe window (wrong results): xnowmma = no WMMAs, xnoload = the next set is the current one (no fragment loads)
+    pub xnowmma: bool,
+    pub xnoload: bool,
     /// `xpipe` with two static fragment sets (`Pipeline::pair`): set 0 = the loop variables, set 1 = values handed from the even window to the odd one: no copies
     pub xpair: bool,
     pub xpar: u8,
@@ -721,36 +724,55 @@ impl PipeBody for TdmF4Body {
             let xnext_in = self.xnext.clone();
             let accs = self.acc.clone();
             let mut produced: Vec<Opnd> = Vec::new();
+            let cur = if par == 1 {
+                Frags {
+                    fa: xnext_in[..nfa].to_vec(),
+                    sa: xnext_in[nfa..nfa + nsa_].to_vec(),
+                    fb: xnext_in[nfa + nsa_..nfa + nsa_ + nfb].to_vec(),
+                    sb: xnext_in[nfa + nsa_ + nfb..].to_vec(),
+                }
+            } else {
+                Frags {
+                    fa: (0..nfa).map(|k| Opnd::Var(xvars[k])).collect(),
+                    sa: (nfa..nfa + nsa_).map(|k| Opnd::Var(xvars[k])).collect(),
+                    fb: (nfa + nsa_..nfa + nsa_ + nfb).map(|k| Opnd::Var(xvars[k])).collect(),
+                    sb: (nfa + nsa_ + nfb..xvars.len()).map(|k| Opnd::Var(xvars[k])).collect(),
+                }
+            };
+            let xnowmma = self.xnowmma;
+            let xnoload = self.xnoload;
+            let wm = |b: &mut FnBuilder, i: i32, j: i32| {
+                if xnowmma {
+                    return;
+                }
+                let acc = accs[(i * sh.tn + j) as usize];
+                let d = b.wmma_scaled(WmmaKind::ScaleF4_32x16x128, cur.fa[i as usize], cur.fb[j as usize], Some(Opnd::Var(acc)), WmmaScale { sa: cur.sa[i as usize], sb: cur.sb[if row1_c { (j / 2) as usize } else { j as usize }], b_row1: row1_c && j % 2 == 1 });
+                b.set_var(acc, Opnd::Val(d));
+            };
+            // the workgroup barrier is SPLIT and hidden under the first WMMA group (8 WMMAs on the current set): our landing wait of stage t + 2 (the later stages stay in flight), every wave has completed its
+            // reads of this window's fragments (`wait_lds`), the arrival; the first group of WMMAs; then the wait
+            b.wait_tensor((if roles { 2 } else { 4 }) * (depth - 3));
+            b.wait_lds(0);
+            b.barrier_signal(-1);
+            for j in 0..sh.tn {
+                wm(b, 0, j);
+            }
+            b.barrier_wait(-1);
+            // the cluster signal (one wave per workgroup: a branch); the wait is after the WMMAs: the loads below read stage t + 1, confirmed by the previous window's rendezvous, and the slot of stage t - 1 is free everywhere
+            b.begin_if(Opnd::Val(leader));
+            b.barrier_signal(-3);
+            b.end_if();
             b.weave_region("window", |b| {
-                // the rendezvous of stage t + 2 (landed here: the later stages stay in flight): every wave has completed its reads of this window''s fragments (the workgroup barrier), the leader signals the cluster; the
-                // wait is after the WMMAs: the loads below read stage t + 1, confirmed by the previous window''s rendezvous, and the slot of stage t - 1 is free everywhere
-                b.wait_tensor((if roles { 2 } else { 4 }) * (depth - 3));
-                b.wait_lds(0);
-                b.barrier();
-                b.begin_if(Opnd::Val(leader));
-                b.barrier_signal(-3);
-                b.end_if();
-                let cur = if par == 1 {
-                    Frags {
-                        fa: xnext_in[..nfa].to_vec(),
-                        sa: xnext_in[nfa..nfa + nsa_].to_vec(),
-                        fb: xnext_in[nfa + nsa_..nfa + nsa_ + nfb].to_vec(),
-                        sb: xnext_in[nfa + nsa_ + nfb..].to_vec(),
-                    }
+                let next = if !staged {
+                    None
+                } else if xnoload {
+                    Some(Frags { fa: cur.fa.clone(), sa: cur.sa.clone(), fb: cur.fb.clone(), sb: cur.sb.clone() })
                 } else {
-                    Frags {
-                        fa: (0..nfa).map(|k| Opnd::Var(xvars[k])).collect(),
-                        sa: (nfa..nfa + nsa_).map(|k| Opnd::Var(xvars[k])).collect(),
-                        fb: (nfa + nsa_..nfa + nsa_ + nfb).map(|k| Opnd::Var(xvars[k])).collect(),
-                        sb: (nfa + nsa_ + nfb..xvars.len()).map(|k| Opnd::Var(xvars[k])).collect(),
-                    }
+                    Some(load_next(b, 0))
                 };
-                let next = if staged { Some(load_next(b, 0)) } else { None };
-                for i in 0..sh.tm {
+                for i in 1..sh.tm {
                     for j in 0..sh.tn {
-                        let acc = accs[(i * sh.tn + j) as usize];
-                        let d = b.wmma_scaled(WmmaKind::ScaleF4_32x16x128, cur.fa[i as usize], cur.fb[j as usize], Some(Opnd::Var(acc)), WmmaScale { sa: cur.sa[i as usize], sb: cur.sb[if row1_c { (j / 2) as usize } else { j as usize }], b_row1: row1_c && j % 2 == 1 });
-                        b.set_var(acc, Opnd::Val(d));
+                        wm(b, i, j);
                     }
                 }
                 b.barrier_wait(-3);
@@ -764,8 +786,7 @@ impl PipeBody for TdmF4Body {
                         }
                     }
                 }
-            });
-            if par == 0 {
+            });            if par == 0 {
                 self.xnext = produced;
             }
             return;

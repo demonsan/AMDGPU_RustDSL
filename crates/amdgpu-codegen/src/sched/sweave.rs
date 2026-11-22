@@ -1,0 +1,134 @@
+//! Sync weave (docs/sync-weave-design.md): the order of a WMMA window block. The WMMAs are the skeleton (program order); the LDS fragment
+//! loads are issued in groups of `gl` between groups of `gw` WMMAs; every other instruction (address arithmetic, waits, barriers, the tensor
+//! issue) keeps its place relative to the WMMA stream: it is emitted as soon as it is ready AND at least as many WMMAs as preceded it in the
+//! original order have been emitted (its anchor). The order is accepted only if it keeps every edge of the dependence graph; the waits are
+//! recomputed afterwards by the scheduler's wait pass and the result goes through the usual verification.
+
+use super::depgraph::Graph;
+use crate::mir::*;
+
+/// Opt-in parameters: `sweave=GL/GW[/LEAD]` (scheduler token).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Params {
+    /// loads per group
+    pub gl: usize,
+    /// WMMAs per group
+    pub gw: usize,
+    /// WMMAs emitted before the first load group
+    pub lead: usize,
+}
+
+impl Params {
+    pub fn parse(v: &str) -> Option<Params> {
+        let p: Vec<usize> = v.split('/').map(|x| x.parse().ok()).collect::<Option<Vec<_>>>()?;
+        match p.as_slice() {
+            [gl, gw] if *gl > 0 && *gw > 0 => Some(Params { gl: *gl, gw: *gw, lead: 0 }),
+            [gl, gw, lead] if *gl > 0 && *gw > 0 => Some(Params { gl: *gl, gw: *gw, lead: *lead }),
+            _ => None,
+        }
+    }
+}
+
+fn is_wmma(i: &MInst) -> bool {
+    crate::op_attrs::attrs(i.op).cost.pipe == super::model::Pipe::Mfma
+}
+
+fn is_lds_load(i: &MInst) -> bool {
+    let mn = crate::op_attrs::attrs(i.op).mnemonic;
+    mn.starts_with("ds_read") || mn.starts_with("ds_load")
+}
+
+/// Does the block qualify (a window: at least 16 WMMAs and 16 LDS loads)?
+pub fn qualifies(insts: &[MInst]) -> bool {
+    insts.iter().filter(|i| is_wmma(i)).count() >= 16 && insts.iter().filter(|i| is_lds_load(i)).count() >= 16
+}
+
+/// The woven order (a permutation of the block's indices), or None when the policy would break a dependence.
+pub fn order(insts: &[MInst], g: &Graph, p: Params) -> Option<Vec<usize>> {
+    let n = insts.len();
+    let w: Vec<bool> = insts.iter().map(is_wmma).collect();
+    let l: Vec<bool> = insts.iter().map(is_lds_load).collect();
+    // anchor of a non-WMMA instruction: the WMMAs before it in the original order
+    let mut anchor = vec![0usize; n];
+    let mut seen = 0usize;
+    for i in 0..n {
+        anchor[i] = seen;
+        if w[i] {
+            seen += 1;
+        }
+    }
+    let mut placed = vec![false; n];
+    let mut out: Vec<usize> = Vec::with_capacity(n);
+    let mut nw = 0usize;
+    let ready = |i: usize, placed: &[bool]| !placed[i] && g.preds[i].iter().all(|&(q, _)| placed[q]);
+    let mut first_group = true;
+    while out.len() < n {
+        let before = out.len();
+        // 1. the anchored rest, as soon as ready (repeat: one may enable the next)
+        loop {
+            let mut any = false;
+            for i in 0..n {
+                if !w[i] && !l[i] && anchor[i] <= nw && ready(i, &placed) {
+                    placed[i] = true;
+                    out.push(i);
+                    any = true;
+                }
+            }
+            if !any {
+                break;
+            }
+        }
+        // 2. a load group (after the lead WMMAs)
+        if !first_group || nw >= p.lead {
+            let mut k = 0;
+            for i in 0..n {
+                if k == p.gl {
+                    break;
+                }
+                if l[i] && ready(i, &placed) {
+                    placed[i] = true;
+                    out.push(i);
+                    k += 1;
+                }
+            }
+            first_group = false;
+        }
+        // 3. a WMMA group (program order)
+        let mut k = 0;
+        for i in 0..n {
+            if k == (if first_group { p.lead.max(1) } else { p.gw }) {
+                break;
+            }
+            if w[i] {
+                if placed[i] {
+                    continue;
+                }
+                if !ready(i, &placed) {
+                    break;
+                }
+                placed[i] = true;
+                out.push(i);
+                nw += 1;
+                k += 1;
+            }
+        }
+        // no progress: the oldest ready instruction (keeps the policy total)
+        if out.len() == before {
+            let i = (0..n).find(|&i| ready(i, &placed))?;
+            placed[i] = true;
+            out.push(i);
+            if w[i] {
+                nw += 1;
+            }
+        }
+    }
+    let mut pos = vec![0usize; n];
+    for (k, &i) in out.iter().enumerate() {
+        pos[i] = k;
+    }
+    if (0..n).all(|i| g.succs[i].iter().all(|&(j, _)| pos[i] < pos[j])) {
+        Some(out)
+    } else {
+        None
+    }
+}
