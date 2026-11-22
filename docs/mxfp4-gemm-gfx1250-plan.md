@@ -316,6 +316,29 @@ stores read). Bit-exact; the tile protocol reports exactly one finding (`GV-TILE
 slower**: 8192^3 109.1 - 111.9 us vs 105.5 - 106.9 for PCC (+3.5 %), 4096^3 17.1 - 17.6 vs 16.7, 8192 x 8192 x 4096 equal: the stage lands about 1.95 k cycles after its issue and window 0 is 1.9 k, so issuing it half a window late
 (plus the extra barriers) stalls window 1 by about what the overlapped drain saves, and the draining stores compete with that stage's loads. Not promoted.
 
+### Small outputs: the 128 x 128 tile (node3, 2026-11-22)
+
+Shapes with 64 tiles of 256 x 256 (2048^3) leave 192 of the 256 CUs idle, and a single tile per CU has no carry to hide its prologue / epilogue, so the fixed cost (F = 6.4 us for PCC against the vendor's 3.3 us, fitted from the
+4096^3 / 8192^3 times) dominates. `gemm_g1250_tdm_stage_f4_128x128_ks4_s2_epit_roles` (registered): the same template with a 128 x 128 tile (4 waves 2 x 2, each 64 x 64 = 2 x 4 WMMA blocks), 512-K slots in a 2-slot ring (144 KiB of LDS),
+wave roles and the staged f32 epilogue; no cluster, not persistent: output M x N = 256 tiles of 128 x 128 (2048 x 2048, 1024 x 4096, 4096 x 1024), K a multiple of 512; host args `128 128 128`. Strict proof, bit-exact on every shape below
+(`bad = 0`, 64 checked rows). Paired alternating against the vendor and the 256 x 256 default (D) on the same GPU (us; vendor / 128 x 128 / D):
+
+| M x N x K | vendor | 128 x 128 | D (256 x 256) |
+|---|---:|---:|---:|
+| 2048 x 2048 x 512 | 3.72 | 3.5 - 3.8 | 4.9 |
+| 2048 x 2048 x 1024 | 4.45 | **4.12** | 5.8 |
+| 2048 x 2048 x 1536 | 5.08 | 5.1 | 6.9 - 7.1 |
+| 2048 x 2048 x 2048 | 5.73 | **5.3 - 5.4** | 8.0 |
+| 2048 x 2048 x 3072 | 6.97 | 7.1 - 7.25 | 10.0 |
+| 2048 x 2048 x 4096 | 8.18 | 8.6 - 8.85 | 12.2 |
+| 2048 x 2048 x 6144 | 10.8 | 11.9 - 12.4 | 16.8 |
+| 2048 x 2048 x 8192 | 13.2 | 14.5 - 15.2 | 20.7 |
+| 1024 x 4096 x 2048 | 5.71 | **5.4 - 5.6** | 7.9 - 8.0 |
+| 4096 x 1024 x 2048 | 5.72 | 5.6 | 7.9 - 8.3 |
+
+It beats the vendor for K <= 2048 (6 - 8 %), matches it at K = 1536 / 3072, trails it by 5 - 15 % for K >= 4096, and is 28 - 35 % faster than D everywhere. It is the wrong kernel for more than 256 tiles (4096 x 2048 x 2048: 9.5 - 9.9 us against
+the vendor's 6.4 and D's 9.05; 3072^2 and 4096^2 x 1024 likewise): with 2 tiles per CU the 128 x 128 tile loses its advantage (one resident workgroup per CU: 144 KiB of LDS and 528 VGPRs).
+
 ### Smaller first stage (analysis, not built)
 
 The idea: split the first stage's loads into K halves, wait for the first half only, and run the first two sub-steps while the second half lands (peeling tile 0's window into the prologue). A layout-compatible
@@ -331,6 +354,7 @@ compute, so at most 960 cycles = 3.0 % of the 31.8 k-cycle tile (about 1.5 - 2 %
 |---|---|---|---|
 | 256 (e.g. 4096 x 4096), grid divisible by 4 x 4 | <= 4096 and 8192 | `..._ks4_s2_epit_roles_c4x4_lock` | 4096^3 7.9 (default 6.3 - 7.1); K = 2048 / 3072 6.0 / 7.2 (default 5.5 / 6.9); K = 8192 9.5 (default 9.1) |
 | 256 | 5120 - 6144, other K | `..._ks4_s2_epit_roles` | 7.5 (default) |
+| 256 tiles of 128 x 128 (2048 x 2048, 1024 x 4096, 4096 x 1024), K a multiple of 512 | any (best <= 3072) | `gemm_g1250_tdm_stage_f4_128x128_ks4_s2_epit_roles` | 2048^3 5.3 us = 3.2 PF/s (vendor 5.73 us; D 8.0 us) |
 | >= 1,024 (8192 x 8192 and larger) | any multiple of 512 | `..._ks4_s2_epit_roles` | 9.9 - 10.1 (8192^3, K = 16384) |
 | **any output divisible by 4 x 4 tiles (>= 256 tiles; 4096^2 and larger)** | multiple of 1024, >= 2048 | **`..._ks4_s2_epit_roles_c4x4_lock_persist_carry`** (persistent 4 x 4 cluster, carried first stage, slot-staged epilogue; fully proven: GV-TILE-CARRY, negative case rejected; host PERSIST defaults to 256) | 4096^3 7.9 - 8.25 (multicast 7.95, default 6.25); 8192^2 x 2048 6.9 (6.3 / 6.5); 8192^2 x 4096 8.6 - 8.7 (8.05 - 8.25 / 8.0 - 8.2); 8192^3 **10.2 - 10.3** (9.9 / 9.8 - 10.1); 16384 x 8192 x 4096 8.7 - 8.8 (8.35 - 8.5 / 8.0 - 8.15) |
 | outputs NOT divisible by 4 x 4 tiles, or K a multiple of 512 but not of 1024 | | the rows below | |
