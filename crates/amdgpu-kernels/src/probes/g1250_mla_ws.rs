@@ -622,6 +622,7 @@ pub fn mla_g1250_qh16_d2b() -> Function {
     with_mode2(with_vopd(mla_ws_with("mla_g1250_qh16_d2b", true, WS2_BITS | 134217728, false)))
 }
 
+/// (not registered: bit 40 puts the merge buffer over the slot-1 rings, which the tr16 ending of WS2_BITS (bit 53) also uses: a real race)
 pub fn mla_g1250_qh16_ws2N() -> Function {
     with_mode2(with_vopd(mla_ws_with("mla_g1250_qh16_ws2N", true, WS2_BITS | (1u64 << 40), false)))
 }
