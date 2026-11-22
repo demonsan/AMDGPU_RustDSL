@@ -591,7 +591,16 @@ pub fn mla_g1250_qh16_wsR() -> Function {
 }
 
 /// timing deletions of the shipped `_ws2` (not registered): `d2a` returns once its first page arrived, `d2b` before the merge
-const WS2_BITS: u64 = 64 | 256 | 16384 | 65536 | 1073741824 | 2147483648 | (1u64 << 32) | (1u64 << 33) | (1u64 << 34) | (1u64 << 35) | 1048576;
+const WS2_BITS: u64 = 64 | 256 | 16384 | 65536 | 1073741824 | 2147483648 | (1u64 << 32) | (1u64 << 33) | (1u64 << 34) | (1u64 << 35) | 1048576 | (1u64 << 47) | (1u64 << 52) | (1u64 << 53);
+const WS4_BITS: u64 = 64 | 256 | 4096 | 65536 | 536870912 | 1073741824 | (1u64 << 34) | (1u64 << 35) | 1048576 | (1u64 << 53);
+
+pub fn mla_g1250_qh16_d4a() -> Function {
+    with_mode2(with_vopd(mla_ws_with("mla_g1250_qh16_d4a", false, WS4_BITS | 2048 | 268435456, false)))
+}
+
+pub fn mla_g1250_qh16_d4b() -> Function {
+    with_mode2(with_vopd(mla_ws_with("mla_g1250_qh16_d4b", false, WS4_BITS | 134217728, false)))
+}
 
 pub fn mla_g1250_qh16_d2a() -> Function {
     with_mode2(with_vopd(mla_ws_with("mla_g1250_qh16_d2a", true, WS2_BITS | 2048 | 268435456, false)))
@@ -1643,6 +1652,7 @@ fn mla_ws_with(name: &str, dsplit: bool, branchless: u64, pipe: bool) -> Functio
         if branchless & 268435456 != 0 {
             // (bit 28, timing deletion) return right after the first page has arrived
             b.end_if();
+            b.wait_tensor(0);
             return b.finish();
         }
     }
