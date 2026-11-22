@@ -41,8 +41,9 @@ $user = if ($cfg.user) { $cfg.user } else { 'user' }
 $key = Join-Path $env:USERPROFILE '.ssh\id_ed25519'
 $kh = Join-Path $env:USERPROFILE '.ssh\mi450_known_hosts'
 $wsdir = "$($cfg.work)/ws/$Tag"
-$sshBase = @('-i', $key, '-o', 'BatchMode=yes', '-o', 'ConnectTimeout=20', '-o', 'ServerAliveInterval=20', '-o', 'StrictHostKeyChecking=accept-new', '-o', "UserKnownHostsFile=$kh", "$user@$($cfg.host)")
+$sshBase = @('-i', $key, '-o', 'BatchMode=yes', '-o', 'ConnectTimeout=20', '-o', 'ServerAliveInterval=15', '-o', 'ServerAliveCountMax=3', '-o', 'StrictHostKeyChecking=accept-new', '-o', "UserKnownHostsFile=$kh", "$user@$($cfg.host)")
 $scpAuth = @('-i', $key, '-o', 'BatchMode=yes')
+# a dead node fails fast: no answer to the connect in 20 s, or 3 missed keep-alives (45 s) on an open connection
 
 # node3: key login is NOT allowed (policy): password login only, through a local credential-helper helper (%USERPROFILE%\.ssh\<node>-credential-helper.cmd,
 # outside the repo: the password never enters the repository). No key is ever installed on the node.
@@ -51,7 +52,7 @@ if ($cfg.password) {
     if (-not (Test-Path $credential-helper)) { Write-Error "missing $credential-helper (echoes the node password)"; exit 250 }
     $env:SSH_credential-helper = $credential-helper; $env:SSH_credential-helper_REQUIRE = 'force'; if (-not $env:DISPLAY) { $env:DISPLAY = 'x' }
     $pw = @('-o', 'PubkeyAuthentication=no', '-o', 'PreferredAuthentications=password,keyboard-interactive', '-o', 'NumberOfPasswordPrompts=1')
-    $sshBase = $pw + @('-o', 'ConnectTimeout=20', '-o', 'ServerAliveInterval=20', '-o', 'StrictHostKeyChecking=accept-new', '-o', "UserKnownHostsFile=$kh", "$user@$($cfg.host)")
+    $sshBase = $pw + @('-o', 'ConnectTimeout=20', '-o', 'ServerAliveInterval=15', '-o', 'ServerAliveCountMax=3', '-o', 'StrictHostKeyChecking=accept-new', '-o', "UserKnownHostsFile=$kh", "$user@$($cfg.host)")
     $scpAuth = $pw
 }
 
@@ -89,8 +90,9 @@ if ($Sync) {
     Pop-Location
     $sz = [math]::Round((Get-Item $tgz).Length / 1MB, 1)
     Write-Host "[mi450] syncing $sz MB to $Node"
-    $rcMk = Invoke-Remote ("mkdir -p " + $wsdir.Replace('$HOME', '~')) -Wrap
-    $scpArgs = $scpAuth + @('-o', 'StrictHostKeyChecking=accept-new', '-o', "UserKnownHostsFile=$kh")
+    $rcMk = Invoke-Remote ("timeout -s KILL 60 mkdir -p " + $wsdir.Replace('$HOME', '~')) -Wrap
+    if ($rcMk -ne 0) { Write-Error "the node does not answer (mkdir rc=$rcMk): not syncing"; Remove-Item $list, $tgz -ErrorAction SilentlyContinue; exit 250 }
+    $scpArgs = $scpAuth + @('-o', 'ConnectTimeout=20', '-o', 'ServerAliveInterval=15', '-o', 'ServerAliveCountMax=3', '-o', 'StrictHostKeyChecking=accept-new', '-o', "UserKnownHostsFile=$kh")
     $eap2 = $ErrorActionPreference; $ErrorActionPreference = 'Continue'
     $scprc = 1; for ($try = 0; $try -lt 3 -and $scprc -ne 0; $try++) { if ($try -gt 0) { Start-Sleep 5 }; & scp @scpArgs $tgz ($user + "@" + $cfg.host + ":" + $wsdir.Replace('$HOME', '~') + "/src.tgz") 2>&1 | Out-Null; $scprc = $LASTEXITCODE }
     $ErrorActionPreference = $eap2
@@ -99,7 +101,7 @@ if ($Sync) {
         $ErrorActionPreference = 'Continue'; & scp @scpArgs $bun ($user + "@" + $cfg.host + ":" + $wsdir.Replace('$HOME', '~') + "/src.bundle") 2>&1 | Out-Null; $ErrorActionPreference = $eap2; Remove-Item $bun -ErrorAction SilentlyContinue
     }
     if ($scprc -ne 0) { Write-Error "scp failed ($scprc)"; exit 250 }
-    $ok = Invoke-Remote ("W=$wsdir; cd `$W && rm -rf src.new src.old && mkdir src.new && tar -xzf src.tgz -C src.new && { find src.new -type f \( -name '*.sh' -o -name '*.py' -o -name '*.rs' -o -name '*.toml' -o -name '*.md' -o -name '*.txt' -o -name '*.lock' -o -name '*.hip' -o -name '*.cpp' -o -name '*.h' -o -name '*.asm' -o -name '*.tbl' -o -name '*.json' -o -name '*.yml' -o -name '*.tsv' -o -name '.gitignore' -o -name '.gitattributes' -o -name '*.ps1' -o -name '*.irv1' -o -name '*.s' \) -print0 | xargs -0 -r sed -i 's/\r$//'; [ -d src ] && mv src src.old; mv src.new src; rm -rf src.old src.tgz; echo SYNCED; }") -Wrap
+    $ok = Invoke-Remote ("W=$wsdir; cd `$W && rm -rf src.new src.old && mkdir src.new && timeout -s KILL 300 tar -xzf src.tgz -C src.new && { find src.new -type f \( -name '*.sh' -o -name '*.py' -o -name '*.rs' -o -name '*.toml' -o -name '*.md' -o -name '*.txt' -o -name '*.lock' -o -name '*.hip' -o -name '*.cpp' -o -name '*.h' -o -name '*.asm' -o -name '*.tbl' -o -name '*.json' -o -name '*.yml' -o -name '*.tsv' -o -name '.gitignore' -o -name '.gitattributes' -o -name '*.ps1' -o -name '*.irv1' -o -name '*.s' \) -print0 | xargs -0 -r sed -i 's/\r$//'; [ -d src ] && mv src src.old; mv src.new src; rm -rf src.old src.tgz; echo SYNCED; }") -Wrap
     if ($Bundle) {
         $okb = Invoke-Remote ("W=$wsdir; cd `$W/src && rm -rf .git && git init -q && git fetch -q ../src.bundle '+refs/remotes/origin/*:refs/remotes/origin/*' HEAD:refs/b/head && git update-ref --no-deref HEAD `$(git rev-parse refs/b/head) && git reset -q && rm -f ../src.bundle && echo BUNDLED `$(git rev-parse --short HEAD)") -Wrap
         if ($okb -ne 0) { Write-Error 'bundle step failed'; exit 250 }
