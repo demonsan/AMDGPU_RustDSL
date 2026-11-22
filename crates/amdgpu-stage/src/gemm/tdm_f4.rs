@@ -754,34 +754,30 @@ impl PipeBody for TdmF4Body {
             b.wait_tensor((if roles { 2 } else { 4 }) * (depth - 3));
             b.wait_lds(0);
             b.barrier_signal(-1);
-            // the next window's fragments read stage t + 1 (confirmed by the previous generation): issued before the first WMMA group (they need neither barrier), group 0 hides the workgroup barrier
-            let mut next: Option<Vec<Opnd>> = None;
-            b.weave_region("window", |b| {
-                next = if !staged {
-                    None
-                } else if xnoload {
-                    Some(cur.fa.iter().chain(cur.sa.iter()).chain(cur.fb.iter()).chain(cur.sb.iter()).copied().collect())
-                } else {
-                    let n = load_next(b, 0);
-                    Some(n.fa.iter().chain(n.sa.iter()).chain(n.fb.iter()).chain(n.sb.iter()).copied().collect())
-                };
-                for j in 0..sh.tn {
-                    wm(b, 0, j);
-                }
-            });
+            for j in 0..sh.tn {
+                wm(b, 0, j);
+            }
             b.barrier_wait(-1);
-            // the cluster signal (one wave per workgroup: a branch); the wait is after the WMMAs
+            // the cluster signal (one wave per workgroup: a branch); the wait is after the WMMAs: the loads below read stage t + 1, confirmed by the previous window's rendezvous, and the slot of stage t - 1 is free everywhere
             b.begin_if(Opnd::Val(leader));
             b.barrier_signal(-3);
             b.end_if();
-            b.weave_region("window2", |b| {
+            b.weave_region("window", |b| {
+                let next = if !staged {
+                    None
+                } else if xnoload {
+                    Some(Frags { fa: cur.fa.clone(), sa: cur.sa.clone(), fb: cur.fb.clone(), sb: cur.sb.clone() })
+                } else {
+                    Some(load_next(b, 0))
+                };
                 for i in 1..sh.tm {
                     for j in 0..sh.tn {
                         wm(b, i, j);
                     }
                 }
                 b.barrier_wait(-3);
-                if let Some(flat) = next.take() {
+                if let Some(n) = next {
+                    let flat: Vec<Opnd> = n.fa.iter().chain(n.sa.iter()).chain(n.fb.iter()).chain(n.sb.iter()).copied().collect();
                     if par == 0 {
                         produced = flat;   // handed to the odd window (set 1)
                     } else {
