@@ -2002,10 +2002,11 @@ for q in 0..8i32 {
     if ring.scale_shuf {
         f.kd.push(("scale_preshuffle".into(), 1));   // the E8M0 scales of A and B in the aiter layout [rows / 32][K / 128][32 rows][4 bytes] (host SCALE_SHUF=1): a launch with row-major scales is refused
     }
-    if ring.pre3 {
+    if ring.pre3 && ring.preshuf {
+        f.kd.push(("b_preshuffle".into(), 4));   // 4 = 1 + 3: B rows 3 / 4 exchanged (the swapped-operand bf16 epilogue), then A and B in 16 x 16-byte tiles
+    } else if ring.pre3 {
         f.kd.push(("b_preshuffle".into(), 3));   // A and B in 16 x 16-byte tiles (the vendor's ABpreShuffle layout)
-    }
-    if ring.preshuf {
+    } else if ring.preshuf {
         f.kd.push(("b_preshuffle".into(), if ring.dstore { 2 } else { 1 }));   // the B matrix (and its scales) must be pre-shuffled on the host: declared in the code-object metadata, the hosts refuse an unshuffled B
     }
     if clustered {
