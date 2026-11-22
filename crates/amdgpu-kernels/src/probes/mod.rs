@@ -2310,6 +2310,7 @@ pub fn probe_mfma_scale_opsel() -> Function {
 
 pub mod g1250;
 pub mod g1250_gemm;
+pub mod g1250_gemm_dispatch;
 pub mod g1250_mla;
 pub mod g1250_mla_ws;
 pub mod g1250_mla_w1;

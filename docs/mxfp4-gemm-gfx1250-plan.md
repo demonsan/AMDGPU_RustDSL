@@ -2,6 +2,58 @@
 
 Kernel: `gemm_g1250_tdm_stage_f4*` in `crates/amdgpu-kernels/src/probes/g1250_gemm.rs`, body `amdgpu_stage::gemm::tdm_f4::TdmF4Body` driven by `Pipeline` with `Cadence::OneWindow` (3-slot ring, producer at iteration offset 2). Host `tests/gpu/g1250_f4own_host.cpp` (CPU reference on sampled rows, polled waits, `ONLY_K` bisect aid), payloads `tools/mi450/f4hw.sh`, `f4vs.sh`, `f4bisect.sh`, `f4variants.sh`.
 
+## Consolidated state (2026-11-22; supersedes the older numbers below where they differ)
+
+**Dispatch.** `amdgpu_kernels::probes::g1250_gemm_dispatch::choose(m, n, k)` (unit-tested) returns the kernel, its host block arguments, the cluster shape and whether the grid is persistent; every choice satisfies its own launch contract for the
+shape (the code objects declare cluster dims / K slots / layout and the hosts refuse a mismatch). Output C[M][N] f32 with natural row-major A / B / scales, K a multiple of 512:
+
+| rule (first match) | kernel | host |
+|---|---|---|
+| M x N = exactly 256 tiles of 128 x 128 (2048 x 2048, 1024 x 4096, 4096 x 1024) | `gemm_g1250_tdm_stage_f4_128x128_ks4_s2_epit_roles` | `128 128 128` |
+| M x N = exactly 256 tiles of 256 x 128 (4096 x 2048, 2048 x 4096), grid divisible by 4 x 4 | `..._256x128_ks4_s2_epit_roles_c4x4_lock` | `256 128 128`, `CLUSTER=4,4` |
+| >= 256 tiles of 256 x 256, grid divisible by 4 x 4, the default persistent grid valid (GYS = 256 / (N / 256) a multiple of 4 dividing M / 256: N = 1024, 2048, 4096, 8192 ... but not 5120), K a multiple of 1024 and >= 2048 | `..._256x256_ks4_s2_epit_roles_c4x4_lock_persist_carry` (PCC) | `256 256 128`, `CLUSTER=4,4`, default `PERSIST` |
+| 256 tiles of 256 x 256 on a 4 x 4 grid, K not a multiple of 1024 | `..._256x256_ks4_s2_epit_roles_c4x4_lock` | `CLUSTER=4,4` |
+| everything else (M, N multiples of 256) | `..._256x256_ks4_s2_epit_roles` (D) | `256 256 128` |
+
+**Paired against the vendor `f4gemm_bf16_mxfp4_BpreShuffle_256x256_4x4_ps` (node3, alternating, 3 reps, medians; the vendor writes bf16, we write f32; `bad = 0` for every row):**
+
+| M x N x K | kernel | vendor us (PF/s) | ours us (PF/s) | ours / vendor time |
+|---|---|---:|---:|---:|
+| 2048 x 2048 x 2048 | 128 x 128 | 5.75 (2.99) | **5.34 (3.22)** | 0.93 |
+| 2048 x 2048 x 4096 | 128 x 128 | 8.24 (4.17) | 8.71 (3.95) | 1.06 |
+| 4096 x 2048 x 2048 | 256 x 128 | 6.49 (5.30) | 7.10 (4.84) | 1.09 |
+| 4096 x 2048 x 4096 | 256 x 128 | 9.40 (7.31) | 12.17 (5.65) | 1.29 |
+| 3072 x 3072 x 2048 | D | 6.81 (5.68) | 9.18 (4.22) | 1.35 |
+| 3072 x 3072 x 8192 | D | 16.41 (9.43) | 22.83 (6.77) | 1.39 |
+| 4096 x 4096 x 1024 | D | 6.59 (5.22) | 9.23 (3.72) | 1.40 |
+| 4096 x 4096 x 2048 | PCC | 8.65 (7.95) | 10.94 (6.28) | 1.27 |
+| 4096 x 4096 x 4096 | PCC | 12.73 (10.8) | 16.38 (8.4) | 1.29 |
+| 8192 x 8192 x 2048 | PCC | 33.7 (8.15) | 39.49 (6.96) | 1.17 |
+| 8192 x 8192 x 4096 | PCC | 52.0 (10.6) | 62.0 (8.86) | 1.19 |
+| 8192 x 8192 x 8192 | PCC | 89.7 (12.26) | 105.98 (10.37) | 1.18 |
+| 16384 x 16384 x 2048 | PCC | 127.5 (8.62) | 151.9 (7.23) | 1.19 |
+| 16384 x 16384 x 4096 | PCC | 192.1 (11.45) | 243.4 (9.03) | 1.27 |
+| 16384 x 16384 x 8192 | PCC | 339.5 (12.95) | 434.8 (10.12) | 1.28 |
+
+Largest remaining gaps: the tile-count-mismatched mid-range (1.35 - 1.40: one 256 x 256 tile per CU or fewer, where the per-tile fixed cost dominates: ~6.4 us for us against ~2 - 3.3 us for the vendor), K >= 4096 on the
+small-tile kernels (1.29 - 1.34) and PCC at >= 4096 on every axis (1.17 - 1.29: 2.40 k cycles per 512-K iteration against the vendor's ~2.2 k, a clock that sags to 1.5 - 1.7 GHz at the power cap, and a 5.9 - 6.4 k-cycle f32 epilogue per tile).
+
+**Measured dead ends** (each is a section below with its numbers; all were built and proven, or analysed, before being dropped):
+
+| idea | result | why it failed |
+|---|---|---|
+| bf16 output through LDS staging + tensor store (swap + pre-shuffled B, `_bf16`) | epilogue 7.3 - 8.9 k cycles vs 5.9 k (f32), 8192^3 -9 % | LDS bank conflicts (16-byte stores at 256-byte rows collide 16-way) pull against global write-segment length (64-byte segments drain 2.7 x slower); padding is impossible (the tensor store reads LDS unpadded: GV-1250-TDM-STORE-PAD) |
+| bf16 direct global stores with a column-contiguous pre-shuffle (`_dst`) | -25 % at 8192^3 | 16-byte pieces scatter over 32 lines per instruction; the write path does not pipeline them under the next tile's loads |
+| tile-start epilogue overlap / separate staging region | not buildable | accumulators (512 VGPRs) must leave the registers before the next tile's first WMMA; the f32 tile is 256 KiB against 32 KiB free LDS; no TDM swizzle field; pad is 16 KiB |
+| drain overlap (stores stay in flight, stage 1 issued mid window 0, `_dov`) | +3.5 % slower | no slack: the stage lands ~1.95 k cycles after issue and window 0 is 1.9 k |
+| 3 x 256-K ring / deferred stages / split cluster barrier / hoisted fragments / read-ahead | <= 2 % or slower | the multicast loop is LDS-bandwidth bound (262 KiB reads + 147 KiB writes per iteration, ~85 % of the measured rate) and its ingest floor is below the window; barriers cost 0.4 k per iteration regardless of ring depth |
+| WMMA operand-reuse hints, 2 x 2 / j-major WMMA order | clock unchanged (1.70 vs 1.70 GHz); 2 x 2 order +17 % loop cycles | A is already reused 7 of 8; the matrix core wants long runs of the same big operand |
+| `AMDC_MSB_GROUP`, mode 2 (`AMDC_MODE2`), precomputed static fragment bases | neutral (+-2 %) | VGPR windows / VALU addresses are not on the critical path; mode 2 helps the dynamic-slot kernel only |
+| pre-shuffled A + B (16 x 16-byte tiles, long contiguous TDM rows, no pad) and vendor `th` cache-policy bits | identical L2 read sectors and time | the multicast read overhead (1.5 x the ideal for every cluster <= 4 wide, 2.7 - 3.6 x for 8-wide) is independent of row length / policy / output |
+| 128 x 128 tile persistent + carry + cluster; 256 x 128 persistent | 2 x slower than 256 x 256 / no gain | 1 KiB of LDS fragments per WMMA (64 x 64 wave tile) doubles the window-bound steady state; the small tiles only win with ONE tile per CU |
+| smaller first stage | bound <= 2.5 % | only the first two sub-steps (~1 k cycles) can overlap the second half's landing; needs half-slot protocol tiles |
+| stream-K / split-K for the mid-range | model: slower at K <= 2048, break-even at 4096, -18 % only at K >= 8192 | the second epilogue + fixup (~8.5 k cycles) lands on the critical path; the mid-range gap is the fixed per-tile cost, not tile count |
+
 ## Where we are (one GPU, f32 output, natural row-major A / B / scales; all bit-exact against the CPU reference)
 
 | kernel (tile, waves) | declared LDS | VGPRs | 4096^3 | 8192^3 (TFLOP/s) | note |
