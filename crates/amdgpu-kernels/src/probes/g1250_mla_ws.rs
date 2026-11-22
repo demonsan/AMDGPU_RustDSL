@@ -699,6 +699,14 @@ pub fn mla_g1250_qh16_ws4T() -> Function {
     with_mode2(with_vopd(mla_ws_with("mla_g1250_qh16_ws4T", false, 64 | 256 | 4096 | 65536 | 536870912 | 1073741824 | (1u64 << 34) | (1u64 << 35) | 1048576 | (1u64 << 53), false)))
 }
 
+pub fn mla_g1250_qh16_s2() -> Function {
+    with_mode2(with_vopd(mla_ws_with("mla_g1250_qh16_s2", true, WS2_BITS | (1u64 << 54), false)))
+}
+
+pub fn mla_g1250_qh16_s4() -> Function {
+    with_mode2(with_vopd(mla_ws_with("mla_g1250_qh16_s4", false, WS4_BITS | (1u64 << 54), false)))
+}
+
 pub fn mla_g1250_qh16_wsbm() -> Function {
     mla_ws_with("mla_g1250_qh16_wsbm", false, 1, false)
 }
@@ -864,6 +872,32 @@ fn mla_ws_with(name: &str, dsplit: bool, branchless: u64, pipe: bool) -> Functio
             stamps.borrow_mut().push(c);
         }
     };
+    // (bit 54, timing aid) light stamps: shader cycles at fixed points (0 entry, 1 page loop start, 2 page loop end, 3 merge barrier
+    // passed, 4 combine done, 5 end), kept in registers and written over R[b] (word 16 w + i) only at the very end (the output is garbage)
+    let lstamp = branchless & (1u64 << 54) != 0;
+    let lst: std::cell::RefCell<Vec<(i32, ValueId)>> = std::cell::RefCell::new(Vec::new());
+    let pstamp = |b: &mut FnBuilder, i: i32| {
+        if lstamp {
+            let c = cyc(b);
+            lst.borrow_mut().push((i, c));
+        }
+    };
+    let flush_stamps = |b: &mut FnBuilder| {
+        if lstamp {
+            let c5 = cyc(b);
+            lst.borrow_mut().push((5, c5));
+            let wb = b.let_(Op::WorkgroupIdY);
+            let tidx = b.let_(Op::WorkitemId);
+            let pr0 = b.let_(Op::KernargPtr { offset: 0 });
+            b.wait_vm(0);
+            for &(i, c) in lst.borrow().iter() {
+                let o = b.bind_i32(ev(wb) * (16 * 512 * 2) + ((ev(tidx) >> 5) * 16 + i) * 4);
+                let pa = b.let_(Op::PtrAdd { base: Opnd::Val(pr0), byte_off: Opnd::Val(o) });
+                b.store_global(pa, 0, c, MemTy::B32, false);
+            }
+        }
+    };
+    pstamp(&mut b, 0);
     if ipf {
         // MODE.SCALAR_PREFETCH_EN first: the prefetches are NOPs without it (the vendor kernels set it the same way)
         b.enable_scalar_prefetch();
@@ -1619,6 +1653,7 @@ fn mla_ws_with(name: &str, dsplit: bool, branchless: u64, pipe: bool) -> Functio
     };
     // the wave's own pages: nw = ceil((npages - w) / 4) (the page group's), in pairs (an odd last pair re-reads the last page, fully masked);
     // a wave without a page skips the loop. The trip count is the wave's own (wave-uniform): no barrier inside the loop needs the waves in step
+    pstamp(&mut b, 1);
     let nw = b.bind_i32((ev(npages) - ev(gbase) + ev(gstride) - 1) >> ev(gshift));
     let has = b.cmp(CmpPred::Gt, CmpTy::I32, nw, Opnd::I32(0));
     b.begin_if(has);
@@ -1846,6 +1881,7 @@ fn mla_ws_with(name: &str, dsplit: bool, branchless: u64, pipe: bool) -> Functio
     if !late_drain {
         b.wait_tensor(0);
     }
+    pstamp(&mut b, 2);
 
     stamp(&mut b);
     if branchless & 134217728 != 0 {
@@ -1872,11 +1908,13 @@ fn mla_ws_with(name: &str, dsplit: bool, branchless: u64, pipe: bool) -> Functio
                 let pk = b.let_(Op::PtrAdd { base: Opnd::Val(pa), byte_off: Opnd::I32(2048 * k as i32) });
                 b.store_global(pk, 0, v, MemTy::B128, false);
             }
+            flush_stamps(&mut b);
             return b.finish();
         }
         let ro = b.bind_i32(ev(bidx) * (16 * 512 * 2) + ev(tid) * 4);
         let pa = b.let_(Op::PtrAdd { base: Opnd::Val(pr), byte_off: Opnd::Val(ro) });
         b.store_global(pa, 0, acc.unwrap(), MemTy::B32, false);
+        flush_stamps(&mut b);
         return b.finish();
     }
     let t0 = SlotIdx::new(Opnd::I32(0), Opnd::I32(0));
@@ -2000,6 +2038,7 @@ fn mla_ws_with(name: &str, dsplit: bool, branchless: u64, pipe: bool) -> Functio
             let lo = b.bind_i32((ev(bidx) * 16 + ev(m)) * 4);
             let pl = b.let_(Op::PtrAdd { base: Opnd::Val(plse), byte_off: Opnd::Val(lo) });
             b.store_global(pl, 0, lse, MemTy::B32, false);
+            flush_stamps(&mut b);
             return b.finish();
         }
         // the wave's staging area: [16 heads][128 dims] f32 at w * 8 KB of the merge buffer
@@ -2050,6 +2089,7 @@ fn mla_ws_with(name: &str, dsplit: bool, branchless: u64, pipe: bool) -> Functio
         let lo = b.bind_i32((ev(bidx) * 16 + ev(m)) * 4);
         let pl = b.let_(Op::PtrAdd { base: Opnd::Val(plse), byte_off: Opnd::Val(lo) });
         b.store_global(pl, 0, lse, MemTy::B32, false);
+        flush_stamps(&mut b);
         return b.finish();
     }
     if fadd && dg == 1 && !split && !tstamp {
@@ -2206,6 +2246,7 @@ fn mla_ws_with(name: &str, dsplit: bool, branchless: u64, pipe: bool) -> Functio
         let lo = b.bind_i32((ev(bidx) * 16 + ev(h)) * 4);
         let pl = b.let_(Op::PtrAdd { base: Opnd::Val(plse), byte_off: Opnd::Val(lo) });
         b.store_global(pl, 0, lse, MemTy::B32, false);
+        flush_stamps(&mut b);
         return b.finish();
     }
     if branchless & (1u64 << 51) != 0 && dg == 1 && !split && !tstamp {
@@ -2361,6 +2402,7 @@ fn mla_ws_with(name: &str, dsplit: bool, branchless: u64, pipe: bool) -> Functio
         let lo = b.bind_i32((ev(bidx) * 16 + ev(m)) * 4);
         let pl = b.let_(Op::PtrAdd { base: Opnd::Val(plse), byte_off: Opnd::Val(lo) });
         b.store_global(pl, 0, lse, MemTy::B32, false);
+        flush_stamps(&mut b);
         return b.finish();
     }
     if branchless & (1u64 << 33) != 0 && dg == 2 && !split && !tstamp {
@@ -2369,6 +2411,7 @@ fn mla_ws_with(name: &str, dsplit: bool, branchless: u64, pipe: bool) -> Functio
         // tile, lane l: 8 floats at 32 l) plus its max / half-sums; then combines in registers and stores bf16 straight to R
         b.wait_lds(0);
         b.barrier();
+        pstamp(&mut b, 3);
         let hn = ntw / 2;
         let wsz: i32 = (hn as i32) * 1024 + 256;
         let grp = b.bind_i32(ev(w) >> 1);
@@ -2471,6 +2514,7 @@ fn mla_ws_with(name: &str, dsplit: bool, branchless: u64, pipe: bool) -> Functio
         // (bit 53) the bf16 tiles transposed by LDS: lane (m, g) writes its 8 rows (heads 8 g ..) of dim m as one b128 into a 16 x 16 bf16
         // tile [dim][head] (32-byte rows) of the wave's free slot-1 ring; ds_load_tr16_b128 returns to lane l head (l & 7) + 8 (l >> 4),
         // dims 8 ((l >> 3) & 1) .. + 7: one 16-byte store per lane and tile, no in-register transposes
+        pstamp(&mut b, 4);
         let tr16 = branchless & (1u64 << 53) != 0;
         let trw = kw[1].mine(w);
         let trbase = b.bind_i32(trw.base());
@@ -2576,6 +2620,7 @@ fn mla_ws_with(name: &str, dsplit: bool, branchless: u64, pipe: bool) -> Functio
             let pa = b.let_(Op::PtrAdd { base: Opnd::Val(pr), byte_off: Opnd::Val(ro) });
             b.store_global(pa, 0, Opnd::Var(sinkv), MemTy::B32, false);
             b.wait_tensor(0);
+            flush_stamps(&mut b);
             return b.finish();
         }
         let lg = b.log2_f32(lh);
@@ -2586,6 +2631,7 @@ fn mla_ws_with(name: &str, dsplit: bool, branchless: u64, pipe: bool) -> Functio
         let pl = b.let_(Op::PtrAdd { base: Opnd::Val(plse), byte_off: Opnd::Val(lo) });
         b.store_global(pl, 0, lse, MemTy::B32, false);
         b.wait_tensor(0);
+        flush_stamps(&mut b);
         return b.finish();
     }
     // ---- merge the four partials (the rings are dead: every wave is past its loop at the barrier) ----
@@ -2828,6 +2874,7 @@ fn mla_ws_with(name: &str, dsplit: bool, branchless: u64, pipe: bool) -> Functio
             b.store_global(pl, 0, lse, MemTy::B32, false);
             b.end_if();
         }
+        flush_stamps(&mut b);
         return b.finish();
     }
     let rl = b.rcp_f32(lt);
@@ -2884,6 +2931,7 @@ fn mla_ws_with(name: &str, dsplit: bool, branchless: u64, pipe: bool) -> Functio
             let lo = b.bind_i32((ev(bidx) * 16 + ev(h)) * 4);
             let pl = b.let_(Op::PtrAdd { base: Opnd::Val(plse), byte_off: Opnd::Val(lo) });
             b.store_global(pl, 0, lse, MemTy::B32, false);
+            flush_stamps(&mut b);
             return b.finish();
         }
         // chunk k (dims 4 (8 k + j) ..) lies in dim group k / (16 / dg); its waves: group + kk dg (kk = the page group, scale sc[kk])
@@ -2934,6 +2982,7 @@ fn mla_ws_with(name: &str, dsplit: bool, branchless: u64, pipe: bool) -> Functio
         let lo = b.bind_i32((ev(bidx) * 16 + ev(h)) * 4);
         let pl = b.let_(Op::PtrAdd { base: Opnd::Val(plse), byte_off: Opnd::Val(lo) });
         b.store_global(pl, 0, lse, MemTy::B32, false);
+        flush_stamps(&mut b);
         return b.finish();
     }
     let fb: Vec<ValueId> = (0..nwl).map(|wi| b.bind_i32(ev(h) * 2048 + ev(d0) * 4 + ev(wl[wi]) * 32768 + mo.base as i32)).collect();
@@ -2977,6 +3026,7 @@ fn mla_ws_with(name: &str, dsplit: bool, branchless: u64, pipe: bool) -> Functio
     let pl = b.let_(Op::PtrAdd { base: Opnd::Val(plse), byte_off: Opnd::Val(lo) });
     if tstamp {
         stamp(&mut b);
+        flush_stamps(&mut b);
         return b.finish();
     }
     b.store_global(pl, 0, lse, MemTy::B32, false);
