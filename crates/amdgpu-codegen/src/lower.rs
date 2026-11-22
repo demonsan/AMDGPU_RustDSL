@@ -4194,6 +4194,9 @@ impl Lowerer {
             }
             Op::LoadGlobalN { base, byte_off, ty, cache } if self.exact && self.saddr_base(*base) => {
                 // the SADDR form: `global_load_* vD, vOff, s[b:b+1] offset:k` (no 64-bit add)
+                if *ty == amdgpu_dsl::MemTy::TrB8 && crate::target::cur().name != "gfx1250" {
+                    return Err(format!("global_load_tr8_b64 (MemTy::TrB8) needs --target gfx1250 (compiling for {})", crate::target::cur().name));
+                }
                 let (cls, mop) = global_load_mop(*ty);
                 let (s, off) = self.saddr_parts_impl(*base)?.ok_or("saddr")?;
                 let d = self.new_vreg(cls);
@@ -4202,6 +4205,9 @@ impl Lowerer {
                 self.val.insert(dst, d);
             }
             Op::LoadGlobalN { base, byte_off, ty, cache } => {
+                if *ty == amdgpu_dsl::MemTy::TrB8 && crate::target::cur().name != "gfx1250" {
+                    return Err(format!("global_load_tr8_b64 (MemTy::TrB8) needs --target gfx1250 (compiling for {})", crate::target::cur().name));
+                }
                 let (cls, mop) = global_load_mop(*ty);
                 let d = self.new_vreg(cls);
                 let rb = self.as_v2(*base)?;

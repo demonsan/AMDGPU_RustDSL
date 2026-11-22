@@ -607,6 +607,7 @@ pub const ALL: &[MOp] = &[
     MOp::GlobalLoadI8,
     MOp::GlobalLoadI16,
     MOp::GlobalLoadB64,
+    MOp::GlobalLoadTrB8,
     MOp::GlobalLoadB96,
     MOp::GlobalLoadD16U8,
     MOp::GlobalLoadD16U8Hi,
