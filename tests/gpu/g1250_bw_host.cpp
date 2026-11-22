@@ -43,7 +43,9 @@ int main(int argc, char** argv) {
     hipFunction_t fn;
     CK(hipModuleLoad(&mod, co));
     CK(hipModuleGetFunction(&fn, mod, kn));
-    struct { void* src; void* out; int iters; int pad; } args{d_src, d_out, iters, 0};
+    void* d_junk = nullptr;
+    CK(hipMalloc(&d_junk, (size_t)wgs * wg_size * 4));
+    struct { void* src; void* out; int iters; int pad; void* junk; } args{d_src, d_out, iters, 0, d_junk};
     size_t asz = sizeof(args);
     void* cfg[] = {HIP_LAUNCH_PARAM_BUFFER_POINTER, &args, HIP_LAUNCH_PARAM_BUFFER_SIZE, &asz, HIP_LAUNCH_PARAM_END};
     hipEvent_t e0, e1;

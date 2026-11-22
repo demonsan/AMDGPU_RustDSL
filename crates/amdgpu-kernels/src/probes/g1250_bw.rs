@@ -188,3 +188,126 @@ fn page_with(pad: bool, one_wg: bool) -> Function {
     b.store_global(qo, 0, Opnd::Var(dig), MemTy::B32, false);
     b.finish()
 }
+
+/// `probe_g1250_bw_pagew_<hex mask>` (kernel-opt's interaction question): the page stream at the MLA occupancy (one workgroup of 4 waves
+/// per CU, one page load in flight per wave) with synthetic per-page work on the previous page's slot while the next page streams in, at
+/// the MLA's per-page rate. Each wave has two slots: page p is loaded into slot p & 1 while the work reads slot (p + 1) & 1, then the
+/// wave waits for page p. Mask bits: 1 = `ds_load_b128` of the slot (36 KiB per page: 72 loads per lane), 2 = the same twice (2x),
+/// 4 = 34 register-only fp8 WMMAs per page (8 accumulators), 8 = `ds_load_tr8_b64` of the slot (36 KiB: 144 per lane). The work's
+/// results go to `junk` (never checked: the first read is of unwritten LDS); the digest of the streamed bytes (dword `lane` of every
+/// page) is checked as in `probe_g1250_bw_page`. Kernargs: src @0, out @8 (u32 per work-item), iters @16, junk @24 (u32 per work-item).
+pub fn probe_g1250_bw_pagew(hex: &str) -> Option<Function> {
+    use amdgpu_dsl::WmmaKind;
+    let mask = u32::from_str_radix(hex, 16).ok().filter(|m| *m > 0 && *m < 16)?;
+    const PAGE: i32 = 36864;
+    let layout = amdgpu_stage::attention::mla::PageLayout::plan();
+    let slot = layout.slot_bytes;
+    let mut b = FnBuilder::new(&format!("probe_g1250_bw_pagew_{hex}"), 128);
+    b.arg("src", DType::Ptr, 0, 8);
+    b.arg("out", DType::Ptr, 8, 8);
+    b.arg("iters", DType::I32, 16, 4);
+    b.arg("junk", DType::Ptr, 24, 8);
+    b.sym_range("ITERS", 1, 1 << 12);
+    b.ka_is(16, Ext::sym("ITERS"));
+    b.arg_tensor("src", Ext::grid_x() * Ext::sym("ITERS") * Ext::c(4 * PAGE as i64));
+    b.arg_tensor("out", Ext::grid_x() * Ext::c(512));
+    b.arg_tensor("junk", Ext::grid_x() * Ext::c(512));
+    assert!(8 * slot <= 320 * 1024, "two slots per wave must fit");
+    b.lds((8 * slot) as u32);
+    let ps = b.let_(Op::KernargPtr { offset: 0 });
+    let po = b.let_(Op::KernargPtr { offset: 8 });
+    let pj = b.let_(Op::KernargPtr { offset: 24 });
+    let iters = b.let_(Op::KernargI32 { offset: 16 });
+    let tid = b.let_(Op::WorkitemId);
+    let wg = b.let_(Op::WorkgroupIdX);
+    let wv0 = b.bind_i32(ev(tid) >> 5);
+    let wv = b.read_first_lane(wv0);
+    let lane = b.bind_i32(ev(tid) & 31);
+    let wid = b.bind_i32(ev(wg) * 4 + ev(wv));
+    let wbase = b.let_(Op::MulI32(Opnd::Val(wid), Opnd::Val(iters)));
+    let sbase = b.bind_i32(ev(wv) * (2 * slot));
+    let tile = amdgpu_dsl::TensorTile { data_size: 8, tensor_dim: [Opnd::I32(PAGE / 8), Opnd::I32(1)], stride0: Opnd::I32(PAGE / 8), tile: [(PAGE / 8) as u16, 1], pad: layout.pad, wg_mask: 0 };
+    let fa = b.frag_cat(&[Opnd::I32(0x3838_3838); 8]);
+    let fb = b.frag_cat(&[Opnd::I32(0x3030_3030); 8]);
+    let z = b.c_i32(0);
+    let mut inits: Vec<(DType, Opnd)> = vec![(DType::I32, Opnd::Val(z)), (DType::I32, Opnd::Val(z)), (DType::I32, Opnd::Val(z))];
+    let nacc = if mask & 4 != 0 { 8 } else { 0 };
+    for _ in 0..nacc {
+        let za = b.frag_cat(&[Opnd::I32(0); 8]);
+        inits.push((WmmaKind::Fp8_16x16x64.acc_ty(), Opnd::Val(za)));
+    }
+    let v = b.begin_loop(&inits);
+    let (it, dig, junk) = (v[0], v[1], v[2]);
+    let acc: Vec<_> = v[3..].to_vec();
+    b.assume(it, Ext::c(0), Ext::sym("ITERS") - Ext::c(1));
+    let page = b.bind_i32(ev(wbase) + varx(it));
+    let goff = b.bind_i32(ev(page) * PAGE);
+    let cur = b.bind_i32(varx(it) & 1);
+    let la = b.bind_i32(ev(sbase) + ev(cur) * slot);
+    let prev = b.bind_i32(ev(sbase) + (1 - ev(cur)) * slot);
+    let (g0, g1) = b.tensor_desc_2d(&tile, Opnd::Val(ps), Opnd::Val(goff), Opnd::Val(la));
+    b.tensor_load_to_lds(Opnd::Val(g0), Opnd::Val(g1), None, amdgpu_dsl::TdmCpol::default());
+    // the work, on the previous page's slot while this page streams in
+    let mut j = Opnd::Var(junk);
+    let reps = if mask & 2 != 0 { 2 } else if mask & 1 != 0 { 1 } else { 0 };
+    let lb = b.bind_i32(ev(prev) + ev(lane) * 16);
+    // (batches of 8 loads issued before any is consumed, as the MLA's fragment loads are: the reads are not one latency chain)
+    for _ in 0..reps {
+        for k0 in (0..72i32).step_by(8) {
+            let xs: Vec<_> = (k0..k0 + 8)
+                .map(|k| {
+                    let a = b.bind_i32(ev(lb) + 512 * k);
+                    b.load_lds_b128(a)
+                })
+                .collect();
+            for (i, x) in xs.into_iter().enumerate() {
+                let s = b.frag_slice(Opnd::Val(x), (i % 4) as u8, 1);
+                let y = b.let_(Op::XorI32(j, Opnd::Val(s)));
+                j = Opnd::Val(y);
+            }
+        }
+    }
+    if mask & 8 != 0 {
+        let tb = b.bind_i32(ev(prev) + ev(lane) * 8);
+        for k0 in (0..144i32).step_by(16) {
+            let xs: Vec<_> = (k0..k0 + 16)
+                .map(|k| {
+                    let a = b.bind_i32(ev(tb) + 256 * k);
+                    b.load_lds_tr_b8(a)
+                })
+                .collect();
+            for (i, x) in xs.into_iter().enumerate() {
+                let s = b.frag_slice(Opnd::Val(x), (i % 2) as u8, 1);
+                let y = b.let_(Op::XorI32(j, Opnd::Val(s)));
+                j = Opnd::Val(y);
+            }
+        }
+    }
+    b.set_var(junk, j);
+    for k in 0..(if nacc > 0 { 34 } else { 0 }) {
+        let d = b.wmma(WmmaKind::Fp8_16x16x64, fa, fb, Some(Opnd::Var(acc[k % 8])));
+        b.set_var(acc[k % 8], Opnd::Val(d));
+    }
+    b.wait_tensor(0);
+    let ra = b.bind_i32(ev(la) + ev(lane) * 4);
+    let x = b.load_lds(ra, MemTy::B32);
+    let y = b.let_(Op::XorI32(Opnd::Var(dig), Opnd::Val(x)));
+    b.set_var(dig, Opnd::Val(y));
+    let tn = b.bind_i32(varx(it) + 1);
+    b.set_var(it, Opnd::Val(tn));
+    let fin = b.cmp(CmpPred::Ge, CmpTy::I32, tn, iters);
+    b.break_if(fin);
+    b.end_loop();
+    let o = b.bind_i32(ev(wg) * 512 + ev(tid) * 4);
+    let qo = b.let_(Op::PtrAdd { base: Opnd::Val(po), byte_off: Opnd::Val(o) });
+    b.store_global(qo, 0, Opnd::Var(dig), MemTy::B32, false);
+    let mut jj = Opnd::Var(junk);
+    for a in &acc {
+        let s = b.frag_slice(Opnd::Var(*a), 0, 1);
+        let y = b.let_(Op::XorI32(jj, Opnd::Val(s)));
+        jj = Opnd::Val(y);
+    }
+    let qj = b.let_(Op::PtrAdd { base: Opnd::Val(pj), byte_off: Opnd::Val(o) });
+    b.store_global(qj, 0, jj, MemTy::B32, false);
+    Some(b.finish())
+}

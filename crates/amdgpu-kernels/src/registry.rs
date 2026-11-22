@@ -82,6 +82,9 @@ pub fn kernel_by_name_raw(name: &str) -> Option<amdgpu_dsl::Function> {
     if let Some(m) = name.strip_prefix("mla_g1250_qh16_wsp_") {
         return crate::probes::g1250_ws_pair::by_mask(m);
     }
+    if let Some(m) = name.strip_prefix("probe_g1250_bw_pagew_") {
+        return crate::probes::g1250_bw::probe_g1250_bw_pagew(m);
+    }
     if let Some(m) = name.strip_prefix("probe_g1250_waves_") {
         return crate::probes::g1250_waves::by_mask(m);
     }
