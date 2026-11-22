@@ -284,6 +284,10 @@ struct Sim<'a> {
     loop_decisions: usize,
     /// occurrences of each runtime-if statement met so far on this path (keys the decisions: the same statement in two iterations is two decisions)
     occ: HashMap<usize, usize>,
+    /// the outcome already decided on this path for a runtime-if CONDITION value (the same SSA value tested by several ifs - e.g. the
+    /// carried stages' `if (next tile exists)` in three peeled windows - takes the same arm in all of them; cleared when the value is
+    /// redefined, i.e. in the next iteration)
+    cond_memo: HashMap<ValueId, bool>,
     /// N-way wave roles: the work-item id of the simulated wave's representative lane (`WorkitemId` evaluates to it): the wave-divergent ifs whose
     /// condition is a wave-uniform function of the wave index are then decided by that wave (`role_split`); None = the two-role convention
     lane_tid: Option<i64>,
@@ -398,7 +402,9 @@ impl<'a> Sim<'a> {
                     Stmt::BeginLoop { .. } => j = matching(f, j) + 1,
                     Stmt::BeginIf { .. } => {
                         let (_, endif) = if_span(f, j);
-                        if f.stmts()[j..endif].iter().any(|s| matches!(s, Stmt::TileProduce { .. })) {
+                        // (an `if` producing only PRIVATE regions - e.g. the epilogue's own staging - is no stage `if`)
+                        let shared = |name: &str| f.contract.tiles.iter().find(|t| t.name == name).map_or(true, |t| !t.private);
+                        if f.stmts()[j..endif].iter().any(|s| matches!(s, Stmt::TileProduce { tile, .. } if shared(tile))) {
                             ifs.push((j, endif));
                         }
                         j = endif + 1;
@@ -424,20 +430,22 @@ impl<'a> Sim<'a> {
             let n = s.n;
             s.diag("GV-TILE-CARRY", Severity::Error, begin, format!("stmt {begin}: persistent tile loop with a carried stage: {msg} ({n} pipelined-loop iteration(s) simulated)"))
         };
-        // the number of carried stages (launch fact value; 1 = the original form): the LAST `k` top-level marker `if`s of the body are the
-        // carry `if`s (the peeled last windows, one carried stage each); together they must reproduce the prologue's stages
+        // the number of carried stages (launch fact value; 1 = the original form): the FIRST `k` top-level marker `if`s of the body are the
+        // prologue `if`s (the first tile's stages, one each) and the LAST `k` the carry `if`s (the peeled last windows, the next tile's
+        // stages, one each); together the carry `if`s must reproduce the prologue `if`s' stages
         let k = f.kd.iter().find(|(key, _)| key == "g5:persistent_tile_carry").map_or(1, |(_, v)| (*v).max(1) as usize);
-        if ifs.len() < k + 1 {
-            bad(self, format!("{} top-level `if`(s) with tile markers in the body; the carry form with {k} carried stage(s) needs the prologue `if` (first tile) and {k} carry `if`(s) (next tile)", ifs.len()));
+        if ifs.len() < 2 * k {
+            bad(self, format!("{} top-level `if`(s) with tile markers in the body; the carry form with {k} carried stage(s) needs {k} prologue `if`(s) (first tile) and {k} carry `if`(s) (next tile)", ifs.len()));
             return;
         }
-        let p = ifs[0];
+        let ps: Vec<(usize, usize)> = ifs[..k].to_vec();
+        let p = ps[0];
         let cs: Vec<(usize, usize)> = ifs[ifs.len() - k..].to_vec();
         let c = cs[0];
         let evs: Vec<Ev> = self.evs[first_ev..].to_vec();
         let in_span = |e: &Ev, s: (usize, usize)| e.stmt > s.0 && e.stmt < s.1;
         let in_carry = |e: &Ev| cs.iter().any(|&s| in_span(e, s));
-        let pro: Vec<&Ev> = evs.iter().filter(|e| e.produce && in_span(e, p)).collect();
+        let pro: Vec<&Ev> = evs.iter().filter(|e| e.produce && ps.iter().any(|&s| in_span(e, s))).collect();
         let car: Vec<&Ev> = evs.iter().filter(|e| e.produce && in_carry(e)).collect();
         // the carried events stay live to the end of the body (checked against every later access of their bytes in check_pair)
         for e in self.evs[first_ev..].iter_mut() {
@@ -476,8 +484,14 @@ impl<'a> Sim<'a> {
         let is_carried = |k: usize| carried.iter().any(|&(s, l)| k >= s && k <= l);
         let body = &self.items[first.min(self.items.len())..];
         let at = |k: usize| first + k;
-        let undrained = body.iter().enumerate().rposition(|(k, it)| matches!(it, Item::Tensor) && !is_carried(at(k))).map_or(false, |lt| !body[lt + 1..].iter().any(|it| matches!(it, Item::WaitTensor { count: 0, .. })));
-        let unfenced = body.iter().enumerate().rposition(|(k, it)| matches!(it, Item::Access { .. } | Item::Tensor) && !is_carried(at(k))).map_or(false, |la| !body[la + 1..].iter().any(|it| matches!(it, Item::Barrier { .. })));
+        // (`persistent_tile_overlap_stores`, a TRUSTED fact: the epilogue's tensor stores may stay in flight into the next tile, as in `quiescent_at_end`)
+        let overlap = f.kd.iter().any(|(key, v)| key == "g5:persistent_tile_overlap_stores" && *v != 0);
+        let undrained = !overlap && body.iter().enumerate().rposition(|(k, it)| matches!(it, Item::Tensor) && !is_carried(at(k))).map_or(false, |lt| !body[lt + 1..].iter().any(|it| matches!(it, Item::WaitTensor { count: 0, .. })));
+        // (accesses of PRIVATE regions - one wave's own bytes, e.g. a dedicated output staging area - need no barrier before the next tile:
+        // no other wave reads or writes them; the wave's own program order / waits order its accesses)
+        let private: Vec<(usize, usize)> = evs.iter().filter(|e| f.contract.tiles[e.tile].private).map(|e| (e.start, e.last)).collect();
+        let is_private = |k: usize| private.iter().any(|&(s, l)| k >= s && k <= l);
+        let unfenced = body.iter().enumerate().rposition(|(k, it)| matches!(it, Item::Access { .. } | Item::Tensor) && !is_carried(at(k)) && !is_private(at(k))).map_or(false, |la| !body[la + 1..].iter().any(|it| matches!(it, Item::Barrier { .. })));
         if undrained {
             bad(self, "a tensor operation other than the carried stage can be outstanding at the end of the body (drain it with `wait_tensor(0)` before the carried stage, or count it into the carried state)".to_string());
         }
@@ -679,6 +693,7 @@ impl<'a> Sim<'a> {
                 Stmt::Let { dst, op } => {
                     let v = self.eval(op);
                     self.vals.insert(*dst, v);
+                    self.cond_memo.remove(dst);
                 }
                 Stmt::SetVar { var, value } => {
                     let v = self.cv(value);
@@ -873,7 +888,10 @@ impl<'a> Sim<'a> {
                         match self.cv(cond) {
                             CV::K(c) => run_arm(self, c != 0),
                             CV::U => {
-                                if has_any {
+                                let memo = if let Opnd::Val(v) = cond { self.cond_memo.get(v).copied() } else { None };
+                                if let (true, Some(d)) = (has_any, memo) {
+                                    run_arm(self, d);
+                                } else if has_any {
                                     if self.loop_depth > 0 && !self.exit_body && self.loop_ifs && self.loop_decisions < LOOP_IF_BUDGET {
                                         // declared (`loop_ifs_explored`): each occurrence of the if in each simulated iteration is a decision (keyed by statement and occurrence, so the two roles pair
                                         // occurrence for occurrence)
@@ -883,12 +901,18 @@ impl<'a> Sim<'a> {
                                         *o += 1;
                                         let uniform = !self.div.contains(&i);
                                         let d = self.choose(key, uniform);
+                                        if let Opnd::Val(v) = cond {
+                                            self.cond_memo.insert(*v, d);
+                                        }
                                         run_arm(self, d);
                                     } else if self.loop_depth > 0 && !self.exit_body {
                                         self.unsupported.push((i, format!("stmt {i}: a runtime if INSIDE a loop contains barriers / tile markers / LDS accesses: its two outcomes are not explored per iteration (a 2^iterations path set); hoist it out of the loop, make both arms identical, or restructure")));
                                     } else {
                                         let uniform = !self.div.contains(&i);
                                         let d = self.choose(i, uniform);
+                                        if let Opnd::Val(v) = cond {
+                                            self.cond_memo.insert(*v, d);
+                                        }
                                         run_arm(self, d);
                                     }
                                 }
@@ -1500,7 +1524,7 @@ fn role_split(f: &Function, div: &HashSet<usize>) -> Option<Vec<i64>> {
         let mut diags = Vec::new();
         let mut untagged = BTreeSet::new();
         let mut unsupported = Vec::new();
-        let mut sim = Sim { f, role: 0, n: 1, div, vals: HashMap::default(), vars: HashMap::default(), items: Vec::new(), evs: Vec::new(), ord: 0, sig: 0, open: None, outer: -1, diags: &mut diags, untagged: &mut untagged, steps: 0, break_taken: false, decisions: Vec::new(), dpos: 0, taken: Vec::new(), loop_depth: 0, in_role: false, unsupported: &mut unsupported, brk_ord: 0, exit_body: false, loop_ifs: false, loop_decisions: 0, occ: HashMap::default(), lane_tid: Some(tid), role_sig: Vec::new() };
+        let mut sim = Sim { f, role: 0, n: 1, div, vals: HashMap::default(), vars: HashMap::default(), items: Vec::new(), evs: Vec::new(), ord: 0, sig: 0, open: None, outer: -1, diags: &mut diags, untagged: &mut untagged, steps: 0, break_taken: false, decisions: Vec::new(), dpos: 0, taken: Vec::new(), loop_depth: 0, in_role: false, unsupported: &mut unsupported, brk_ord: 0, exit_body: false, loop_ifs: false, loop_decisions: 0, occ: HashMap::default(), cond_memo: HashMap::default(), lane_tid: Some(tid), role_sig: Vec::new() };
         sim.exec(0, f.stmts().len());
         let mut s = sim.role_sig.clone();
         s.sort();
@@ -1535,7 +1559,7 @@ fn enumerate_traces_at(f: &Function, role: usize, n: usize, div: &HashSet<usize>
             diags.push(("GV-TILE-UNSUPPORTED", Severity::Error, 0, format!("more than 256 control-flow paths through the wave-uniform runtime ifs of role {role}: the tile protocol is not simulated for all of them")));
             break;
         }
-        let mut sim = Sim { f, role, n, div, vals: HashMap::default(), vars: HashMap::default(), items: Vec::new(), evs: Vec::new(), ord: 0, sig: 0, open: None, outer: -1, diags, untagged, steps: 0, break_taken: false, decisions: prefix.clone(), dpos: 0, taken: Vec::new(), loop_depth: 0, in_role: false, unsupported: &mut unsupported, brk_ord: 0, exit_body: false, loop_ifs: f.kd.iter().any(|(k, v)| k == "g5:loop_ifs_explored" && *v != 0), loop_decisions: 0, occ: HashMap::default(), lane_tid, role_sig: Vec::new() };
+        let mut sim = Sim { f, role, n, div, vals: HashMap::default(), vars: HashMap::default(), items: Vec::new(), evs: Vec::new(), ord: 0, sig: 0, open: None, outer: -1, diags, untagged, steps: 0, break_taken: false, decisions: prefix.clone(), dpos: 0, taken: Vec::new(), loop_depth: 0, in_role: false, unsupported: &mut unsupported, brk_ord: 0, exit_body: false, loop_ifs: f.kd.iter().any(|(k, v)| k == "g5:loop_ifs_explored" && *v != 0), loop_decisions: 0, occ: HashMap::default(), cond_memo: HashMap::default(), lane_tid, role_sig: Vec::new() };
         sim.exec(0, f.stmts().len());
         if sim.steps > 2_000_000 {
             sim.diags.push(("GV-TILE-UNSUPPORTED", Severity::Error, 0, "the tile simulation exceeded its step budget (2M statements): it is incomplete, so the protocol is NOT certified".to_string()));
