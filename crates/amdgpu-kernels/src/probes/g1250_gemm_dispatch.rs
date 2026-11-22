@@ -13,6 +13,9 @@ pub struct F4Choice {
     pub cluster: Option<(i32, i32)>,
     /// persistent grid (host `PERSIST` default = min(256, tiles); the carried first stage needs K = an even number of 512-K slots)
     pub persistent: bool,
+    /// the output is bf16 (host `OUT_BF16=1`) and B is pre-shuffled (host `BPRESHUF=<b_preshuffle>`, 0 = natural layout)
+    pub out_bf16: bool,
+    pub b_preshuffle: u8,
 }
 
 const D: &str = "gemm_g1250_tdm_stage_f4_256x256_ks4_s2_epit_roles";
@@ -20,6 +23,24 @@ const M4: &str = "gemm_g1250_tdm_stage_f4_256x256_ks4_s2_epit_roles_c4x4_lock";
 const PCC: &str = "gemm_g1250_tdm_stage_f4_256x256_ks4_s2_epit_roles_c4x4_lock_persist_carry";
 const T128: &str = "gemm_g1250_tdm_stage_f4_128x128_ks4_s2_epit_roles";
 const T256X128: &str = "gemm_g1250_tdm_stage_f4_256x128_ks4_s2_epit_roles_c4x4_lock";
+
+const M4_BF16: &str = "gemm_g1250_tdm_stage_f4_256x256_ks4_s2_epit_roles_c4x4_lock_bf16_cw64";
+
+/// bf16 output (the vendor`s output type; the host passes `OUT_BF16=1` and B pre-shuffled, `BPRESHUF=1`, `CLUSTER=4,4`): where it wins over every f32 kernel. The drain of a tile`s f32 C is HBM-write bound when all
+/// CUs finish together (one tile per CU), so halving the bytes pays for the longer staging: 256 x 256 tiles in 144 .. 256 on a 4 x 4 grid, K <= 2048 (4096^2 x 1024: 6.35 us = 0.97 x the vendor, f32 8.7 - 9.4;
+/// 3072^2 x 2048 8.5 vs 9.2); everything else falls back to the f32 table (`choose`), whose kernels stay faster at more tiles per CU (the drain overlaps the next tile there).
+pub fn choose_bf16(m: i64, n: i64, k: i64) -> Option<F4Choice> {
+    if k % 512 != 0 || m <= 0 || n <= 0 {
+        return None;
+    }
+    if m % 256 == 0 && n % 256 == 0 && (m / 256) % 4 == 0 && (n / 256) % 4 == 0 {
+        let t = (m / 256) * (n / 256);
+        if (144..=256).contains(&t) && k <= 2048 {
+            return Some(F4Choice { kernel: M4_BF16, block: (256, 256, 128), cluster: Some((4, 4)), persistent: false, out_bf16: true, b_preshuffle: 1 });
+        }
+    }
+    choose(m, n, k)
+}
 
 /// The kernel for an M x N x K GEMM, or None when no kernel of the family accepts the shape (M, N multiples of 128 / 256, K a multiple of 512).
 pub fn choose(m: i64, n: i64, k: i64) -> Option<F4Choice> {
@@ -29,10 +50,10 @@ pub fn choose(m: i64, n: i64, k: i64) -> Option<F4Choice> {
     let tiles = |bm: i64, bn: i64| if m % bm == 0 && n % bn == 0 { Some((m / bm) * (n / bn)) } else { None };
     // exactly one tile per CU of a smaller tile shape: the fixed cost (prologue / epilogue) dominates and a tile that fills the 256 CUs wins
     if tiles(128, 128) == Some(256) {
-        return Some(F4Choice { kernel: T128, block: (128, 128, 128), cluster: None, persistent: false });
+        return Some(F4Choice { kernel: T128, block: (128, 128, 128), cluster: None, persistent: false, out_bf16: false, b_preshuffle: 0 });
     }
     if tiles(256, 128) == Some(256) && (m / 256) % 4 == 0 && (n / 128) % 4 == 0 {
-        return Some(F4Choice { kernel: T256X128, block: (256, 128, 128), cluster: Some((4, 4)), persistent: false });
+        return Some(F4Choice { kernel: T256X128, block: (256, 128, 128), cluster: Some((4, 4)), persistent: false, out_bf16: false, b_preshuffle: 0 });
     }
     if let Some(t) = tiles(256, 256) {
         let grid4 = (m / 256) % 4 == 0 && (n / 256) % 4 == 0;
@@ -41,13 +62,13 @@ pub fn choose(m: i64, n: i64, k: i64) -> Option<F4Choice> {
         let tx = n / 256;
         let gys_ok = 256 % tx == 0 && (256 / tx) % 4 == 0 && (m / 256) % (256 / tx) == 0;
         if t >= 256 && grid4 && gys_ok && k % 1024 == 0 && k >= 2048 {
-            return Some(F4Choice { kernel: PCC, block: (256, 256, 128), cluster: Some((4, 4)), persistent: true });
+            return Some(F4Choice { kernel: PCC, block: (256, 256, 128), cluster: Some((4, 4)), persistent: true, out_bf16: false, b_preshuffle: 0 });
         }
         // one 256 x 256 tile per CU with a K the carry does not accept: the multicast kernel without it
         if t == 256 && grid4 && k % 1024 != 0 {
-            return Some(F4Choice { kernel: M4, block: (256, 256, 128), cluster: Some((4, 4)), persistent: false });
+            return Some(F4Choice { kernel: M4, block: (256, 256, 128), cluster: Some((4, 4)), persistent: false, out_bf16: false, b_preshuffle: 0 });
         }
-        return Some(F4Choice { kernel: D, block: (256, 256, 128), cluster: None, persistent: false });
+        return Some(F4Choice { kernel: D, block: (256, 256, 128), cluster: None, persistent: false, out_bf16: false, b_preshuffle: 0 });
     }
     None
 }
@@ -77,6 +98,12 @@ mod tests {
         // everything else
         assert_eq!(choose(3072, 3072, 2048).unwrap().kernel, D);
         assert_eq!(choose(5120, 5120, 2048).unwrap().kernel, D);
+        // bf16 output
+        let b = choose_bf16(4096, 4096, 1024).unwrap();
+        assert_eq!((b.kernel, b.out_bf16, b.b_preshuffle), (M4_BF16, true, 1));
+        assert_eq!(choose_bf16(3072, 3072, 2048).unwrap().kernel, M4_BF16);
+        assert_eq!(choose_bf16(4096, 4096, 4096).unwrap().kernel, PCC);   // many K iterations: the f32 table
+        assert_eq!(choose_bf16(2048, 2048, 2048).unwrap().kernel, T128);
         // contracts: K a multiple of 512, tile divisibility
         assert!(choose(4096, 4096, 1000).is_none());
         assert!(choose(1000, 4096, 2048).is_none());

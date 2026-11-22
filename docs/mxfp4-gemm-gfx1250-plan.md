@@ -15,6 +15,8 @@ shape (the code objects declare cluster dims / K slots / layout and the hosts re
 | 256 tiles of 256 x 256 on a 4 x 4 grid, K not a multiple of 1024 | `..._256x256_ks4_s2_epit_roles_c4x4_lock` | `CLUSTER=4,4` |
 | everything else (M, N multiples of 256) | `..._256x256_ks4_s2_epit_roles` (D) | `256 256 128` |
 
+**bf16 output** (`g1250_gemm_dispatch::choose_bf16`; the vendor's output type, host `OUT_BF16=1 BPRESHUF=1 CLUSTER=4,4`): the one-tile-per-CU shapes lose 2 - 4 us to the f32 drain, which is HBM-write bound when every CU finishes together (stamps / PMC deletion study: removing the stores takes 3.6 us of 18.3 at 4096^3 and 3.96 us of 10.0 at 4096^2 x K1024). With half the bytes `gemm_g1250_tdm_stage_f4_256x256_ks4_s2_epit_roles_c4x4_lock_bf16_cw64` (swapped operands, B pre-shuffled, staged bf16 tile stored as 64-column chunks) wins there: 4096^2 x K512 5.12 us (vendor 5.30), K1024 **6.35 (vendor 6.54; f32 D 9.35, M 8.8)**, K1536 7.99 (7.52), K2048 9.32 (8.59), K4096 15.5 (12.7), K8192 29.0 (21.6); 3072^2 x K1024 6.08 (5.37), K2048 8.54 (6.77), K4096 14.3 (9.95). Rule: 256 x 256 tiles 144 .. 256 on a 4 x 4 grid and K <= 2048 -> this kernel, else the f32 table (more K iterations or more tiles per CU: the f32 PCC / D win again). 2048^2 outputs stay on the 128 x 128 f32 kernel (5.2 - 5.3 us; the bf16 M kernel 8.2).
+
 **Paired against the vendor `f4gemm_bf16_mxfp4_BpreShuffle_256x256_4x4_ps` (node3, alternating, 3 reps, medians; the vendor writes bf16, we write f32; `bad = 0` for every row):**
 
 | M x N x K | kernel | vendor us (PF/s) | ours us (PF/s) | ours / vendor time |
