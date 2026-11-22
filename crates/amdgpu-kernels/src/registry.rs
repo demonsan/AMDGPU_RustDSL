@@ -38,6 +38,13 @@ pub fn kernel_by_name_raw(name: &str) -> Option<amdgpu_dsl::Function> {
         }
     }
     // cluster-shape experiments: exp_..._ks4_s2_epit_roles_c<X>x<Y>_lock (X x Y work-groups per cluster, X * Y <= 16)
+    if let Some(rest) = name.strip_prefix("exp_gemm_g1250_tdm_stage_f4_128x128_ks4_s2_epit_roles_") {
+        // the 128 x 128 tile in a lockstep multicast cluster, optionally persistent and carrying the next tile's first stage
+        if ["c4x4_lock", "c4x4_lock_persist", "c4x4_lock_persist_carry", "c2x2_lock", "c2x2_lock_persist", "c2x2_lock_persist_carry", "c4x2_lock_persist_carry", "c2x4_lock_persist_carry", "c4x4_lock_persist_carry_stamps", "c4x4_lock_stamps"].contains(&rest) {
+            let dims: Vec<i32> = rest[1..4].split('x').filter_map(|v| v.parse().ok()).collect();
+            return Some(crate::probes::g1250_gemm::gemm_tdm_stage_f4_256x256_ks4_s2_cluster(name, dims[0], dims[1]));
+        }
+    }
     if name == "gemm_g1250_tdm_stage_f4_128x128_ks4_s2_epit_roles" || name == "exp_gemm_g1250_tdm_stage_f4_128x128_ks4_s2_epit_roles_stamps" {
         return Some(crate::probes::g1250_gemm::gemm_tdm_stage_f4_128x128_ks4_s2(name));
     }
