@@ -127,6 +127,7 @@ impl FromIr for Op {
             "LoadLdsB128" => { v.expect_struct("LoadLdsB128")?; Ok(Op::LoadLdsB128 { addr: FromIr::from_ir(v.field("addr")?)? }) }
             "LoadLdsB64" => { v.expect_struct("LoadLdsB64")?; Ok(Op::LoadLdsB64 { addr: FromIr::from_ir(v.field("addr")?)? }) }
             "LoadLdsTrB8" => { v.expect_struct("LoadLdsTrB8")?; Ok(Op::LoadLdsTrB8 { addr: FromIr::from_ir(v.field("addr")?)? }) }
+            "LoadLdsTr16B128" => { v.expect_struct("LoadLdsTr16B128")?; Ok(Op::LoadLdsTr16B128 { addr: FromIr::from_ir(v.field("addr")?)? }) }
             "LoadLdsTr4B8" => { v.expect_struct("LoadLdsTr4B8")?; Ok(Op::LoadLdsTr4B8 { addrs: FromIr::from_ir(v.field("addrs")?)? }) }
             "LoadLdsB128x2" => { v.expect_struct("LoadLdsB128x2")?; Ok(Op::LoadLdsB128x2 { lo: FromIr::from_ir(v.field("lo")?)?, hi: FromIr::from_ir(v.field("hi")?)? }) }
             "ReadFirstLane" => { v.expect_tuple("ReadFirstLane", 1)?; Ok(Op::ReadFirstLane(FromIr::from_ir(v.item(0)?)?)) }
@@ -278,6 +279,7 @@ impl IrIds for Op {
             Op::LoadLdsB128 { addr } => { IrIds::ids(&mut (*addr), fv, fr); }
             Op::LoadLdsB64 { addr } => { IrIds::ids(&mut (*addr), fv, fr); }
             Op::LoadLdsTrB8 { addr } => { IrIds::ids(&mut (*addr), fv, fr); }
+            Op::LoadLdsTr16B128 { addr } => { IrIds::ids(&mut (*addr), fv, fr); }
             Op::LoadLdsTr4B8 { addrs } => { IrIds::ids(&mut (*addrs), fv, fr); }
             Op::LoadLdsB128x2 { lo, hi } => { IrIds::ids(&mut (*lo), fv, fr); IrIds::ids(&mut (*hi), fv, fr); }
             Op::ReadFirstLane(x0) => { IrIds::ids(&mut (*x0), fv, fr); }

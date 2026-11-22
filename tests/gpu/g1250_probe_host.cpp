@@ -358,6 +358,33 @@ static int run_tr8(Kernel& k, const char* kn) {
     return 0;
 }
 
+// probe_g1250_tr16: ds_load_tr16_b128 lane mapping. LDS 16-bit element e (byte 2 e) = e (e < 256: a 16 x 16 tile of 32-byte rows); lane l reads
+// at (l % 16) * 32 + (l / 16) * 16. Prints, per lane, the 8 elements it received as (row, col) = (e / 16, e % 16), and checks that the 32 lanes
+// together received every element exactly once (a permutation of the tile).
+static int run_tr16(Kernel& k, const char* kn) {
+    uint32_t* dout;
+    HC(hipMalloc(&dout, 128 * 4));
+    HC(hipMemset(dout, 0xee, 128 * 4));
+    std::vector<uint8_t> args(8, 0);
+    put64(args, 0, dout);
+    k.launch(1, 32, args, kn);
+    std::vector<uint16_t> o(256);
+    HC(hipMemcpy(o.data(), dout, 512, hipMemcpyDeviceToHost));
+    std::vector<int> seen(256, 0);
+    for (int l = 0; l < 32; ++l) {
+        printf("lane %2d:", l);
+        for (int j = 0; j < 8; ++j) {
+            const int e = o[l * 8 + j];
+            printf(" (%2d,%2d)", e / 16, e % 16);
+            if (e < 256) seen[e]++;
+        }
+        printf("\n");
+    }
+    int bad = 0;
+    for (int e = 0; e < 256; ++e) bad += seen[e] != 1;
+    printf("tr16: %s (every tile element exactly once: %s)\n", bad ? "PROBE_FAIL" : "PROBE_OK", bad ? "no" : "yes");
+    return bad ? 1 : 0;
+}
 // probe_g1250_varscale{4,32}[_br]: NV loop-carried WMMA accumulators scaled in place per row each iteration by alpha = in[(i*8+r)*32+lane],
 // then += 128 (a WMMA of fp8 ones x twos). Reference O = O * alpha + 128 per iteration (exact in f32 for the alphas used). env NV (4 / 32), N (iterations).
 static int run_varscale(Kernel& k, const char* kn) {
@@ -769,6 +796,7 @@ int main(int argc, char** argv) {
     if (mode == "named") return run_named(k, kn);
     if (mode == "barriers") return run_barriers(k, kn);
     if (mode == "tr8") return run_tr8(k, kn);
+    if (mode == "tr16") return run_tr16(k, kn);
     if (mode == "wide") return run_wide(k, kn);
     if (mode == "trans") return run_trans(k, kn, atoi(argv[4]), atoi(argv[5]), argv[6]);
     if (mode == "tdm_hi") return run_tdm_hi(k, kn);

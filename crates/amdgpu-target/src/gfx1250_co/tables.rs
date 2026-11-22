@@ -25,6 +25,7 @@ pub static OPS: &[(&str, &str, u16)] = &[
     ("ds_load_b128", "VDS", 255),
     ("ds_load_b32", "VDS", 54),
     ("ds_load_b64", "VDS", 118),
+    ("ds_load_tr16_b128", "VDS", 252),
     ("ds_load_tr8_b64", "VDS", 253),
     ("ds_load_u16", "VDS", 60),
     ("ds_load_u8", "VDS", 58),

@@ -842,6 +842,7 @@ const RENAMES: &[(&str, &str)] = &[
     ("s_subb_u32", "s_sub_co_ci_u32"),
     ("s_addk_i32", "s_addk_co_i32"),
     ("ds_read_b64_tr_b8", "ds_load_tr8_b64"),
+    ("ds_load_tr16_b128", "ds_load_tr16_b128"),
     ("v_max3_f32", "v_max3_num_f32"),
     ("v_min3_f32", "v_min3_num_f32"),
 ];
