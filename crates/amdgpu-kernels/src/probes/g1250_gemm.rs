@@ -1831,7 +1831,9 @@ for q in 0..8i32 {
                 let wl0_s = b.let_(Op::ReadFirstLane(Opnd::Val(wl0)));
                 let (g0, g1) = b.tensor_desc_2d(&tile, Opnd::Val(pc), Opnd::Val(org_s), Opnd::Val(wl0_s));
                 epi_mark(b, 1, 0, None);
-                b.tensor_store_from_lds(Opnd::Val(g0), Opnd::Val(g1), None, amdgpu_dsl::TdmCpol::default());
+                if !name.contains("_nostore") {   // (timing-only experiment)
+                    b.tensor_store_from_lds(Opnd::Val(g0), Opnd::Val(g1), None, amdgpu_dsl::TdmCpol::default());
+                }
                 b.tile_end();
                 let t_e2 = if ring.stamps { let c = b.shader_cycles(); Some(b.let_(Op::PtrLo(Opnd::Val(c)))) } else { None };
                 if let (Some(e1), Some(e2)) = (t_e1, t_e2) {
