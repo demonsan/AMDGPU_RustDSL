@@ -56,6 +56,38 @@ bounded by the cluster barrier / stage landing and the time does not improve (PC
 
 **Vendor structure and the deep-ring study (node4, 2026-11-22):** the vendor kernel has the same wave / VGPR occupancy as ours, uses the whole 320 KiB of LDS (128-K stages of ~34 KiB in a ring of up to 5 plus a bf16 staging region), one split barrier per 32 WMMAs and fragment loads in groups of 20 per 8 WMMAs; its all-in time per 512-K iteration (~2.0 - 2.2 k cycles) is about our loop alone (2.12 k): the gap is the prologue / epilogue it hides. Our deep-ring experiments (`exp_..._ks1_s<N>` / `_ks2_s<N>`, relax + split) show that smaller stages in the present template cost +19 % (ks2 x 3) to +170 % (ks1 x 5) per K because the fragment pipeline restarts at every stage boundary. The full design (cross-stage fragment pipeline, 4-slot 128-K ring, dedicated bf16 staging region, protocol pieces, milestones with stop criteria) is in [`mxfp4-gemm-vendor-structure-design.md`](mxfp4-gemm-vendor-structure-design.md).
 
+**Final dispatch table on node4 (2026-11-22; vendor scale layout `SCALE_SHUF=1`; bf16 rows = `choose_bf16_shuffled`; all `bad = 0`; paired alternating, medians of 3, us; vendor / ours / ours over vendor):**
+
+| M x N x K | kernel | vendor | ours | ratio |
+|---|---|---:|---:|---:|
+| 2048 x 2048 x 1024 | 128 x 128 | 4.37 | 4.02 | 0.92 |
+| 2048 x 2048 x 2048 | 128 x 128 | 5.65 | 5.14 | 0.91 |
+| 2048 x 2048 x 4096 | 128 x 128 | 7.72 | 8.38 | 1.09 |
+| 4096 x 2048 x 2048 | 256 x 128-S | 6.07 | 6.92 | 1.14 |
+| 4096 x 2048 x 4096 | 256 x 128-S | 8.48 | 9.64 | 1.14 |
+| 4096^2 x 512 | bf16-S | 4.97 | 4.83 | 0.97 |
+| 4096^2 x 1024 | bf16-S | 5.93 | 6.03 | 1.02 |
+| 4096^2 x 1536 | bf16-S | 6.69 | 7.11 | 1.06 |
+| 4096^2 x 2048 | bf16-S | 7.53 | 8.67 | 1.15 |
+| 4096^2 x 3072 | bf16-S | 8.99 | 11.31 | 1.26 |
+| 4096^2 x 4096 | bf16-S | 10.41 | 13.35 | 1.28 |
+| 4096^2 x 8192 | bf16-S | 16.68 | 22.46 | 1.35 |
+| 3072^2 x 1024 | bf16-S | 5.07 | 5.76 | 1.14 |
+| 3072^2 x 2048 | bf16-S | 6.49 | 7.94 | 1.22 |
+| 3072^2 x 4096 | bf16-S | 9.05 | 12.06 | 1.33 |
+| 3072^2 x 2048 (f32) | D | 6.46 | 9.12 | 1.41 |
+| 3072^2 x 4096 (f32) | M-S (D 13.6) | 9.07 | 13.1 | 1.45 |
+| 3072^2 x 8192 (f32) | M-S (D 22.1) | 14.05 | 21.5 | 1.53 |
+| 5120^2 x 2048 (f32) | D | 13.82 | 19.48 | 1.41 |
+| 4096^3 (f32) | PCC-S | 10.40 | 14.67 | 1.41 |
+| 8192^2 x 2048 | PCC-S | 29.45 | 37.16 | 1.26 |
+| 8192^2 x 4096 | PCC-S | 42.23 | 54.31 | 1.29 |
+| 8192^3 | PCC-S | 70.90 | 92.22 | 1.30 |
+| 16384^2 x 4096 | PCC-S | 161.5 | 216.2 | 1.34 |
+| 16384^2 x 8192 | PCC-S | 302.1 | 365.2 | 1.21 |
+
+The bf16 kernels write the vendor's output type; the f32 rows write twice the bytes (the one-tile-per-CU rows lose ~2 us to the HBM-bound f32 drain, see the deletion study). Remaining gaps: the f32 mid-range (1.4 - 1.5 x), PCC-S at >= 4096 (1.26 - 1.34 x, cycle-bound: our loop 2.12 k per 512 K plus a ~10 k-cycle exposed prologue / epilogue per tile against the vendor's hidden ones).
+
 **Measured dead ends** (each is a section below with its numbers; all were built and proven, or analysed, before being dropped):
 
 | idea | result | why it failed |

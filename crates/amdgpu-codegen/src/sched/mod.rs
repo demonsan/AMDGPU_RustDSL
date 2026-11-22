@@ -24,6 +24,7 @@ pub mod slotfill;
 pub mod sim;
 pub mod verify;
 pub mod waits;
+pub mod sweave;
 
 use crate::mir::*;
 
@@ -57,11 +58,13 @@ pub struct Options {
     pub region_of: Vec<u16>,
     /// `hzfill` (hzfill.rs): post-RA filling of the hazard `s_nop` windows with independent instructions from below
     pub hzfill: bool,
+    /// `sweave=GL/GW[/LEAD]` (sched/sweave.rs): window blocks (>= 16 WMMAs and 16 LDS loads) woven with load groups of GL between WMMA groups of GW
+    pub sweave: Option<sweave::Params>,
 }
 
 impl Default for Options {
     fn default() -> Self {
-        Options { reorder: true, alu_across_barrier: false, cfg_cleanup: true, max_vgprs: 240, verify: true, stats: false, ldshoist: false, hoist_dist: 64, slotfill: false, ldsink: 0, ldahead32: 0, waitsink: false, regions: Vec::new(), region_of: Vec::new(), hzfill: false }
+        Options { reorder: true, alu_across_barrier: false, cfg_cleanup: true, max_vgprs: 240, verify: true, stats: false, ldshoist: false, hoist_dist: 64, slotfill: false, ldsink: 0, ldahead32: 0, waitsink: false, regions: Vec::new(), region_of: Vec::new(), hzfill: false, sweave: None }
     }
 }
 
@@ -106,6 +109,9 @@ impl Options {
                             if let Ok(n) = v.parse() {
                                 o.ldahead32 = n;
                             }
+                        }
+                        if let Some(v) = t.strip_prefix("sweave=") {
+                            o.sweave = sweave::Params::parse(v);
                         }
                         if let Some(v) = t.strip_prefix("ldsink=") {
                             if let Ok(n) = v.parse() {
@@ -175,7 +181,12 @@ pub(crate) fn schedule_blocks(m: &mut MFunction, o: &Options, stats: &mut Stats)
             let term = m.blocks[bi].term.clone();
             let xb = o.alu_across_barrier;
             let g = depgraph::build(m, &insts, &term, xb);
-            let r = list::schedule_best(m, &insts, &g, &lv.live_in[bi], &lv.live_out[bi], o.max_vgprs as i64, false);
+            let mut r = list::schedule_best(m, &insts, &g, &lv.live_in[bi], &lv.live_out[bi], o.max_vgprs as i64, false);
+            if let (Some(p), true) = (o.sweave, sweave::qualifies(&insts)) {
+                if let Some(perm) = sweave::order(&insts, &g, p) {
+                    r.perm = perm;
+                }
+            }
             if o.verify {
                 verify::check_perm(m, &insts, &r.perm, &term, xb)
                     .map_err(|e| format!("schedule verification failed in block {bi}: {e}"))?;
@@ -226,7 +237,12 @@ fn schedule_block_runs(m: &mut MFunction, bi: usize, o: &Options, lv: &liveness:
         }
         let t_run = if hi == n { term.clone() } else { Term::Endpgm };
         let g = depgraph::build(m, &run, &t_run, xb);
-        let r = list::schedule_best(m, &run, &g, &before[lo], &before[hi], opt.max_vgprs as i64, false);
+        let mut r = list::schedule_best(m, &run, &g, &before[lo], &before[hi], opt.max_vgprs as i64, false);
+        if let (Some(p), true) = (o.sweave, sweave::qualifies(&run)) {
+            if let Some(perm) = sweave::order(&run, &g, p) {
+                r.perm = perm;
+            }
+        }
         if o.verify {
             verify::check_perm(m, &run, &r.perm, &t_run, xb).map_err(|e| format!("schedule verification failed in block {bi} (region {rid}): {e}"))?;
         }
