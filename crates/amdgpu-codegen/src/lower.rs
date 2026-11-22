@@ -2346,6 +2346,23 @@ impl Lowerer {
                     self.walk(f, body)?;
                     self.lower_stmt(f, &Stmt::EndLoop)?;
                 }
+                // `ifskip` (gfx1250): `if (c) { s_barrier_signal id }` stays inside the block: a branch over the one signal to a local label
+                Node::If { cond, then, els: None }
+                    if opt_on("ifskip") && crate::target::cur().name == "gfx1250" && then.len() == 1 && matches!(then[0], Node::S(Stmt::BarrierSignal { .. })) =>
+                {
+                    let id = if let Node::S(Stmt::BarrierSignal { id }) = &then[0] { *id } else { 0 };
+                    let (on, srcs) = self.lower_condition(*cond, false)?;
+                    self.touch(&srcs);
+                    // taken = skip: the negation of the condition's predicate
+                    let br: i64 = match on {
+                        Pred::Scc1 => 0,
+                        Pred::Scc0 => 1,
+                        Pred::Vccnz => 2,
+                        Pred::Vccz => 3,
+                    };
+                    let lab = self.fresh_label() as i64;
+                    self.push(MInst::new(MOp::SBarrierSignalSkip).imm((lab << 32) | (br << 16) | (id as i64 & 0xffff)));
+                }
                 Node::If { cond, then, els } => {
                     self.lower_stmt(f, &Stmt::BeginIf { cond: *cond })?;
                     self.walk(f, then)?;
