@@ -232,6 +232,7 @@ impl TdmF4Body {
             let negk = b.let_(Op::MulI32(Opnd::Val(kk), Opnd::I32(-1)));
             let d = b.add_i32(Opnd::Val(s), Opnd::Val(negk));
             let w = b.let_(Op::Select { ty: DType::I32, cond: Opnd::Val(c), a: Opnd::Val(s), b: Opnd::Val(d) });
+            b.assume_trusted(w, amdgpu_dsl::Ext::c(0), amdgpu_dsl::Ext::ka(40) - amdgpu_dsl::Ext::c(512), "rotated K offset: (key + rot) mod K with key <= K - 512 a multiple of 512 and rot = cid (K / 2048) 512 < K a multiple of 512 (cid <= 3): the sum is < 2 K, one conditional subtraction leaves a multiple of 512 in [0, K - 512]");
             ev(w)
         } else {
             key0.clone()
