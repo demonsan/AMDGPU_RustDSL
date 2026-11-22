@@ -659,6 +659,9 @@ pub enum Op {
     LoadLdsB64 { addr: Opnd },
     /// 8-bit transposing LDS read (ds_read_b64_tr_b8), two dwords per lane.
     LoadLdsTrB8 { addr: Opnd },
+    /// gfx1250 `ds_load_tr16_b128`: the 16-bit-element transposing LDS read, 16 bytes per lane -> `Frag4` (lane mapping measured by
+    /// `probe_g1250_tr16`)
+    LoadLdsTr16B128 { addr: Opnd },
     /// Four `ds_read_b64_tr_b8` reads written straight into the four quarters of one `Frag8`.
     LoadLdsTr4B8 { addrs: [Opnd; 4] },
     /// Two `ds_read_b128` reads written straight into the two halves of one `Frag8`.
@@ -983,6 +986,7 @@ impl Op {
             Op::LoadLdsB32 { .. } => DType::U32,
             Op::LoadLdsB128 { .. } => DType::Frag4,
             Op::LoadLdsTrB8 { .. } | Op::LoadLdsB64 { .. } => DType::Frag2,
+            Op::LoadLdsTr16B128 { .. } => DType::Frag4,
             Op::LoadLdsTr4B8 { .. } | Op::LoadLdsB128x2 { .. } => DType::Frag8,
             Op::LoadGlobalB128 { .. } => DType::Frag4,
             Op::ReadFirstLane(..) => DType::U32,
@@ -1117,7 +1121,7 @@ impl Op {
             Op::LoadLdsB32 { addr } => vec![*addr],
             Op::LoadLdsB128 { addr } => vec![*addr],
             Op::LoadLdsB64 { addr } => vec![*addr],
-            Op::LoadLdsTrB8 { addr } => vec![*addr],
+            Op::LoadLdsTrB8 { addr } | Op::LoadLdsTr16B128 { addr } => vec![*addr],
             Op::LoadLdsTr4B8 { addrs } => addrs.to_vec(),
             Op::LoadGlobalB128 { base, .. } | Op::LoadF32Coherent { base, .. } => vec![*base],
         Op::AtomicAddU32 { base, value, .. } => vec![*base, *value],
@@ -3840,6 +3844,12 @@ impl FnBuilder {
         self.let_(Op::LoadLdsTrB8 { addr: addr.into() })
     }
 
+    /// gfx1250 `ds_load_tr16_b128` (16-bit elements, 16 bytes per lane) -> `Frag4`
+    #[track_caller]
+    pub fn load_lds_tr16_b128(&mut self, addr: impl Into<Opnd>) -> ValueId {
+        self.let_(Op::LoadLdsTr16B128 { addr: addr.into() })
+    }
+
     #[track_caller]
     pub fn store_lds_b128(&mut self, addr: impl Into<Opnd>, value: impl Into<Opnd>) {
         self.push_stmt(Stmt::StoreLdsB128 { addr: addr.into(), value: value.into() });
@@ -5115,8 +5125,8 @@ pub fn verify(f: &Function) -> Vec<String> {
                             }
                         }
                     }
-                    Op::LoadLdsTrB8 { addr } => {
-                        if let Err(e) = expect_int(f, *addr, "lds tr_b8 load address") {
+                    Op::LoadLdsTrB8 { addr } | Op::LoadLdsTr16B128 { addr } => {
+                        if let Err(e) = expect_int(f, *addr, "lds transposing load address") {
                             errs.push(here(e));
                         }
                     }
@@ -5975,7 +5985,7 @@ pub fn uniform_values(f: &Function) -> (std::collections::HashSet<ValueId>, std:
                         | Op::Bpermute { .. } | Op::Permute { .. } | Op::Swizzle { .. } | Op::WriteLane { .. } | Op::PartnerMaxF32(..)
                         | Op::MfmaF16 { .. } | Op::MfmaF16Wide { .. } | Op::MfmaBf16Wide { .. } | Op::MfmaScaleFp8_32x32x64 { .. } | Op::MfmaFp8_32x32x64 { .. }
                         | Op::SmfmacFp8_16x16x128 { .. } | Op::Mfma { .. } | Op::AtomicLds { .. } | Op::AtomicGlobal { .. } | Op::BufferAtomicRet { .. } | Op::AtomicAddU32 { .. }
-                        | Op::Asm { .. } | Op::LoadLdsTrB8 { .. } | Op::LoadLdsTr4B8 { .. } | Op::LoadLdsTrB16 { .. } => false,
+                        | Op::Asm { .. } | Op::LoadLdsTrB8 { .. } | Op::LoadLdsTr4B8 { .. } | Op::LoadLdsTrB16 { .. } | Op::LoadLdsTr16B128 { .. } => false,
                         _ => op.operands().iter().all(|o| is_u(o, &u, &uvars)),
                     };
                     if uni {

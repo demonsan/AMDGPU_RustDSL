@@ -263,7 +263,7 @@ pub fn op_class(op: &Op) -> (ResClass, Effects) {
             e.global_write = true;
             ResClass::VmemLoad
         }
-        Op::LoadLdsB32 { .. } | Op::LoadLdsB128 { .. } | Op::LoadLdsB64 { .. } | Op::LoadLdsTrB8 { .. } | Op::LoadLdsTr4B8 { .. } | Op::LoadLdsB128x2 { .. } => {
+        Op::LoadLdsB32 { .. } | Op::LoadLdsB128 { .. } | Op::LoadLdsB64 { .. } | Op::LoadLdsTrB8 { .. } | Op::LoadLdsTr16B128 { .. } | Op::LoadLdsTr4B8 { .. } | Op::LoadLdsB128x2 { .. } => {
             e.lds_read = true;
             ResClass::LdsRead
         }
