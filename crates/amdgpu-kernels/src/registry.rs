@@ -37,6 +37,15 @@ pub fn kernel_by_name_raw(name: &str) -> Option<amdgpu_dsl::Function> {
             return Some(crate::probes::g1250_gemm::gemm_tdm_stage_f4_256x256_ks4_s2_bf16(name, true));
         }
     }
+    // the 256-K-stage variant (ks 2) of the same experiment
+    if let Some(rest) = name.strip_prefix("exp_gemm_g1250_tdm_stage_f4_256x256_ks2_s") {
+        if rest.len() > 1 && rest[1..].starts_with("_epit_roles_c4x4_lock") && matches!(rest.as_bytes()[0], b'2'..=b'5') {
+            let tail = &rest[1 + "_epit_roles_c4x4_lock".len()..];
+            if ["", "_stamps", "_relax", "_relax_stamps", "_split", "_split_stamps", "_relax_split", "_relax_split_stamps"].contains(&tail) {
+                return Some(crate::probes::g1250_gemm::gemm_tdm_stage_f4_256x256_ks1_cluster(name));
+            }
+        }
+    }
     // the 128-K-stage deep-ring experiment (see gemm_tdm_stage_f4_256x256_ks1_cluster)
     if let Some(rest) = name.strip_prefix("exp_gemm_g1250_tdm_stage_f4_256x256_ks1_s") {
         if rest.len() > 1 && rest[1..].starts_with("_epit_roles_c4x4_lock") && matches!(rest.as_bytes()[0], b'2'..=b'5') {
