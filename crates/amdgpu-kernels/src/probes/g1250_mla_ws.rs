@@ -643,6 +643,10 @@ pub fn mla_g1250_qh16_wsV() -> Function {
     with_mode2(with_vopd(mla_ws_with("mla_g1250_qh16_wsV", false, 64 | 256 | 16384 | 65536 | 131072 | 1073741824 | 2147483648 | (1u64 << 32) | (1u64 << 41) | (1u64 << 48), false)))
 }
 
+pub fn mla_g1250_qh16_wsG() -> Function {
+    with_mode2(with_vopd(mla_ws_with("mla_g1250_qh16_wsG", false, 64 | 256 | 16384 | 65536 | 131072 | 1073741824 | 2147483648 | (1u64 << 32) | (1u64 << 41) | (1u64 << 48) | (1u64 << 49), false)))
+}
+
 pub fn mla_g1250_qh16_wsbm() -> Function {
     mla_ws_with("mla_g1250_qh16_wsbm", false, 1, false)
 }
@@ -1057,7 +1061,32 @@ fn mla_ws_with(name: &str, dsplit: bool, branchless: u64, pipe: bool) -> Functio
     };
     // the pieces of one page (private slot s, generation `local`): S; the softmax (logits, mask, max, P); the O rescale; PV
     let page_of = |b: &mut FnBuilder, local: amdgpu_dsl::I32| b.bind_i32(local * ev(gstride) + ev(gbase));
+    let kglob_pid: std::cell::RefCell<Option<ValueId>> = std::cell::RefCell::new(None);
     let s_part = |b: &mut FnBuilder, s: usize, gen: ValueId| -> Vec<ValueId> {
+        if let Some(pid) = kglob_pid.borrow_mut().take() {
+            // (bit 49) the K fragments straight from global memory (the page the tensor load just brought through L2), not from LDS:
+            // lane (m, g) of tile j, chunk c = token 16 j + m, bytes 64 c + 32 g .. + 32 (rope: 64 B rows after the 64 x 512 nope block)
+            let base = b.bind_i32(ev(pid) * PAGE_BYTES + ev(m) * DV + ev(g) * 32);
+            let pj: Vec<ValueId> = (0..4i32).map(|j| { let o = b.bind_i32(ev(base) + j * 16 * DV); b.let_(Op::PtrAdd { base: Opnd::Val(pkv), byte_off: Opnd::Val(o) }) }).collect();
+            let rbase = b.bind_i32(ev(pid) * PAGE_BYTES + ROPE_OFF + ev(m) * 64 + ev(g) * 32);
+            let pr_: Vec<ValueId> = (0..4i32).map(|j| { let o = b.bind_i32(ev(rbase) + j * 16 * 64); b.let_(Op::PtrAdd { base: Opnd::Val(pkv), byte_off: Opnd::Val(o) }) }).collect();
+            let frag = |b: &mut FnBuilder, j: usize, c: usize| {
+                let (p, o) = if c < 8 { (pj[j], 64 * c as u32) } else { (pr_[j], 0) };
+                let lo = b.load_global(p, o, MemTy::B128);
+                let hi = b.load_global(p, o + 16, MemTy::B128);
+                b.frag_cat(&[Opnd::Val(lo), Opnd::Val(hi)])
+            };
+            let fr: Vec<Vec<ValueId>> = (0..9).map(|c| (0..4).map(|j| frag(b, j, c)).collect()).collect();
+            let _ = (s, gen);
+            let mut acc: Vec<Option<Opnd>> = vec![None; 4];
+            for c in 0..9usize {
+                for j in 0..4 {
+                    let d = b.wmma(WmmaKind::Fp8_16x16x64, fr[c][j], q[c], acc[j]);
+                    acc[j] = Some(Opnd::Val(d));
+                }
+            }
+            return acc.into_iter().map(|a| match a { Some(Opnd::Val(v)) => v, _ => unreachable!() }).collect();
+        }
         let mine = kw[s].mine(w);
         let sb = b.bind_i32(mine.base());
         let nrow = b.bind_i32(ev(sb) + ev(kofs));
@@ -1452,8 +1481,12 @@ fn mla_ws_with(name: &str, dsplit: bool, branchless: u64, pipe: bool) -> Functio
         }
         let gen = b.bind_i32(local.clone());
         let half = (s & 1) as usize;
-        let page = page_of(b, local);
+        let page = page_of(b, local.clone());
         stamp(b);
+        if branchless & (1u64 << 49) != 0 {
+            let pid = ptab_rd(b, local.clone());
+            *kglob_pid.borrow_mut() = Some(pid);
+        }
         let pending = if early45 { early_stage.borrow_mut().take() } else { None };
         if pending.is_some() {
             // (bit 45) every V fragment read first (the page's last use of its slot besides K), then K (in s_part), then the slot is
