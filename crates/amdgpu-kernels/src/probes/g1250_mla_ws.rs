@@ -647,6 +647,14 @@ pub fn mla_g1250_qh16_wsG() -> Function {
     with_mode2(with_vopd(mla_ws_with("mla_g1250_qh16_wsG", false, 64 | 256 | 16384 | 65536 | 131072 | 1073741824 | 2147483648 | (1u64 << 32) | (1u64 << 41) | (1u64 << 48) | (1u64 << 49), false)))
 }
 
+pub fn mla_g1250_qh16_wsK() -> Function {
+    with_mode2(with_vopd(mla_ws_with("mla_g1250_qh16_wsK", false, 64 | 256 | 16384 | 65536 | 131072 | 1073741824 | 2147483648 | (1u64 << 32) | (1u64 << 41) | (1u64 << 48) | (1u64 << 50), false)))
+}
+
+pub fn mla_g1250_qh16_wsQ() -> Function {
+    with_mode2(with_vopd(mla_ws_with("mla_g1250_qh16_wsQ", false, 64 | 256 | 16384 | 65536 | 131072 | 1073741824 | 2147483648 | (1u64 << 32) | (1u64 << 41) | (1u64 << 48) | (1u64 << 51), false)))
+}
+
 pub fn mla_g1250_qh16_wsbm() -> Function {
     mla_ws_with("mla_g1250_qh16_wsbm", false, 1, false)
 }
@@ -1010,9 +1018,17 @@ fn mla_ws_with(name: &str, dsplit: bool, branchless: u64, pipe: bool) -> Functio
         let z = b.frag_cat(&[Opnd::I32(0); 8]);
         inits.push((WmmaKind::Fp8_16x16x64.acc_ty(), Opnd::Val(z)));
     }
+    // bit 50: the next page's K fragments in registers (36 x Frag8: chunk c, tile j at 4 c + j), loaded from global during this page
+    let kpre = branchless & (1u64 << 50) != 0;
+    let nk = if kpre { 36 } else { 0 };
+    for _ in 0..nk {
+        let z = b.frag_cat(&[Opnd::I32(0); 8]);
+        inits.push((WmmaKind::Fp8_16x16x64.acc_ty(), Opnd::Val(z)));
+    }
     let st = b.declare_vars(&inits);
     let (vm, vl) = (st[0], st[1]);
-    let ov: Vec<VarId> = st[2..].to_vec();
+    let ov: Vec<VarId> = st[2..2 + ntw].to_vec();
+    let kv_: Vec<VarId> = st[2 + ntw..].to_vec();
     let ptab_rd = |b: &mut FnBuilder, local: amdgpu_dsl::I32| -> ValueId {
         // past the sequence (the waves run the same trip count): the last page again, all its tokens masked
         let pg = b.bind_i32(local * ev(gstride) + ev(gbase));
@@ -1062,7 +1078,35 @@ fn mla_ws_with(name: &str, dsplit: bool, branchless: u64, pipe: bool) -> Functio
     // the pieces of one page (private slot s, generation `local`): S; the softmax (logits, mask, max, P); the O rescale; PV
     let page_of = |b: &mut FnBuilder, local: amdgpu_dsl::I32| b.bind_i32(local * ev(gstride) + ev(gbase));
     let kglob_pid: std::cell::RefCell<Option<ValueId>> = std::cell::RefCell::new(None);
+    // (bit 50) the K fragments of page `local` from global into the carried K registers
+    let k_issue = |b: &mut FnBuilder, local: amdgpu_dsl::I32| {
+        let pid = ptab_rd(b, local);
+        let base = b.bind_i32(ev(pid) * PAGE_BYTES + ev(m) * DV + ev(g) * 32);
+        let pj: Vec<ValueId> = (0..4i32).map(|j| { let o = b.bind_i32(ev(base) + j * 16 * DV); b.let_(Op::PtrAdd { base: Opnd::Val(pkv), byte_off: Opnd::Val(o) }) }).collect();
+        let rbase = b.bind_i32(ev(pid) * PAGE_BYTES + ROPE_OFF + ev(m) * 64 + ev(g) * 32);
+        let pr_: Vec<ValueId> = (0..4i32).map(|j| { let o = b.bind_i32(ev(rbase) + j * 16 * 64); b.let_(Op::PtrAdd { base: Opnd::Val(pkv), byte_off: Opnd::Val(o) }) }).collect();
+        for c in 0..9usize {
+            for j in 0..4usize {
+                let (p, o) = if c < 8 { (pj[j], 64 * c as u32) } else { (pr_[j], 0) };
+                let lo = b.load_global(p, o, MemTy::B128);
+                let hi = b.load_global(p, o + 16, MemTy::B128);
+                let f = b.frag_cat(&[Opnd::Val(lo), Opnd::Val(hi)]);
+                b.set_var(kv_[4 * c + j], Opnd::Val(f));
+            }
+        }
+    };
     let s_part = |b: &mut FnBuilder, s: usize, gen: ValueId| -> Vec<ValueId> {
+        if kpre {
+            let _ = (s, gen);
+            let mut acc: Vec<Option<Opnd>> = vec![None; 4];
+            for c in 0..9usize {
+                for j in 0..4 {
+                    let d = b.wmma(WmmaKind::Fp8_16x16x64, Opnd::Var(kv_[4 * c + j]), q[c], acc[j]);
+                    acc[j] = Some(Opnd::Val(d));
+                }
+            }
+            return acc.into_iter().map(|a| match a { Some(Opnd::Val(v)) => v, _ => unreachable!() }).collect();
+        }
         if let Some(pid) = kglob_pid.borrow_mut().take() {
             // (bit 49) the K fragments straight from global memory (the page the tensor load just brought through L2), not from LDS:
             // lane (m, g) of tile j, chunk c = token 16 j + m, bytes 64 c + 32 g .. + 32 (rope: 64 B rows after the 64 x 512 nope block)
@@ -1505,6 +1549,10 @@ fn mla_ws_with(name: &str, dsplit: bool, branchless: u64, pipe: bool) -> Functio
             *pre_v.borrow_mut() = Some(vfr);
         }
         let sv = s_part(b, s, gen);
+        if kpre {
+            // the next local page's K (the S WMMAs above have read the current ones)
+            k_issue(b, local.clone() + 1);
+        }
         if let Some(next) = pending {
             b.wait_lds(0);
             stage(b, s, next);
@@ -1550,6 +1598,9 @@ fn mla_ws_with(name: &str, dsplit: bool, branchless: u64, pipe: bool) -> Functio
         b.wait_counter(amdgpu_dsl::WaitCtr::Async, 0);
     } else if !early {
         stage(&mut b, 0, amdgpu_dsl::I32::c(0));
+    }
+    if kpre {
+        k_issue(&mut b, amdgpu_dsl::I32::c(0));
     }
     if exit_tdm {
         b.wait_tensor(0);
@@ -2065,6 +2116,127 @@ fn mla_ws_with(name: &str, dsplit: bool, branchless: u64, pipe: bool) -> Functio
         let ln2 = b.c_f32(std::f32::consts::LN_2);
         let lse = b.mul_f32(s2, ln2);
         let lo = b.bind_i32((ev(bidx) * 16 + ev(h)) * 4);
+        let pl = b.let_(Op::PtrAdd { base: Opnd::Val(plse), byte_off: Opnd::Val(lo) });
+        b.store_global(pl, 0, lse, MemTy::B32, false);
+        return b.finish();
+    }
+    if branchless & (1u64 << 51) != 0 && dg == 1 && !split && !tstamp {
+        // (bit 51) the 4-way direct merge: wave w finalizes dim tiles 8 w .. 8 w + 7. It writes the other 24 tiles lane-native (tile nt,
+        // lane l: 8 floats at w * wstride + 1024 nt + 32 l: b128 pairs instead of 256 ds_store_b32) and its max / half-sums into its own
+        // quarter's (unused) first tile; after the barrier it reads its 8 tiles of the 3 partners, combines in packed math and stores bf16
+        // straight to R (8-byte packed stores; no final pass)
+        b.wait_lds(0);
+        b.barrier();
+        let wbase = b.bind_i32(ev(w) * wstride + ev(lane) * 32 + mo.base as i32);
+        let wml = b.bind_i32(ev(w) * wstride + ev(w) * 8192 + ev(lane) * 4 + mo.base as i32);
+        for q in 0..4i32 {
+            let skip = b.cmp(CmpPred::Ne, CmpTy::I32, w, Opnd::I32(q));
+            b.begin_if(Opnd::Val(skip));
+            mo.at(&t0).write(&mut b, |b| {
+                for k in 0..8usize {
+                    let nt = 8 * q as usize + k;
+                    let lo = b.frag_slice(Opnd::Var(ov[nt]), 0, 4);
+                    let hi = b.frag_slice(Opnd::Var(ov[nt]), 4, 4);
+                    let a0 = b.bind_i32(ev(wbase) + 1024 * nt as i32);
+                    b.store_lds(a0, lo, MemTy::B128, false);
+                    let a1 = b.bind_i32(ev(wbase) + (1024 * nt as i32 + 16));
+                    b.store_lds(a1, hi, MemTy::B128, false);
+                }
+            });
+            b.end_if();
+        }
+        mo.at(&t0).write(&mut b, |b| {
+            b.store_lds(wml, Opnd::Var(vm), MemTy::B32, false);
+            let a = b.bind_i32(ev(wml) + 128);
+            b.store_lds(a, Opnd::Var(vl), MemTy::B32, false);
+        });
+        b.wait_lds(0);
+        b.barrier();
+        // partners p = w ^ 1, w ^ 2, w ^ 3: their max / sums and their copies of this wave's tiles
+        let mut mps = Vec::new();
+        let mut lps = Vec::new();
+        let mut ops: Vec<Vec<ValueId>> = Vec::new();
+        for x in 1..4i32 {
+            let pw = b.bind_i32(ev(w) ^ x);
+            let rml = b.bind_i32(ev(pw) * wstride + ev(pw) * 8192 + ev(lane) * 4 + mo.base as i32);
+            let rd = b.bind_i32(ev(pw) * wstride + ev(w) * 8192 + ev(lane) * 32 + mo.base as i32);
+            let (mp, lp, op) = mo.at(&t0).read(&mut b, |b| {
+                let mv = b.load_lds(rml, MemTy::B32);
+                let a = b.bind_i32(ev(rml) + 128);
+                let lv = b.load_lds(a, MemTy::B32);
+                let o: Vec<ValueId> = (0..8i32)
+                    .map(|k| {
+                        let a0 = b.bind_i32(ev(rd) + 1024 * k);
+                        let a1 = b.bind_i32(ev(a0) + 16);
+                        b.load_lds_b128x2(a0, a1)
+                    })
+                    .collect();
+                (f32_of(b, mv), f32_of(b, lv), o)
+            });
+            mps.push(mp);
+            lps.push(lp);
+            ops.push(op);
+        }
+        let m01 = b.max3_f32(Opnd::Var(vm), mps[0], mps[1]);
+        let mm = b.max_f32(m01, mps[2]);
+        let so = { let d = b.sub_f32(Opnd::Var(vm), mm); b.exp2_f32(d) };
+        let sp: Vec<ValueId> = (0..3).map(|i| { let d = b.sub_f32(mps[i], mm); b.exp2_f32(d) }).collect();
+        let mut lsum = b.mul_f32(Opnd::Var(vl), so);
+        for i in 0..3 {
+            let t_ = b.mul_f32(lps[i], sp[i]);
+            lsum = b.add_f32(lsum, t_);
+        }
+        let sw = b.let_(Op::Permlane16Swap { a: Opnd::Val(lsum), b: Opnd::Val(lsum) });
+        let s0 = b.frag_slice(Opnd::Val(sw), 0, 1);
+        let s1 = b.frag_slice(Opnd::Val(sw), 1, 1);
+        let s0f = f32_of(&mut b, s0);
+        let s1f = f32_of(&mut b, s1);
+        let lh = b.add_f32(s0f, s1f);
+        let rl = b.rcp_f32(lh);
+        let invh = b.mul_f32(rl, ksf);
+        let gbits = b.bind_i32(ev(g) * 0x3F80_0000);
+        let gf = b.let_(Op::BitcastF32(Opnd::Val(gbits)));
+        let one = b.c_f32(1.0);
+        let hf = b.sub_f32(one, gf);
+        let rows = |b: &mut FnBuilder, x: ValueId| -> Vec<ValueId> {
+            let s16: Vec<ValueId> = (0..16u8).map(|hh| { let v = b.read_lane(x, hh); f32_of(b, v) }).collect();
+            (0..8usize).map(|r| { let t0_ = b.mul_f32(s16[r], hf); let t1_ = b.mul_f32(s16[8 + r], gf); b.add_f32(t0_, t1_) }).collect()
+        };
+        let fo = b.mul_f32(so, invh);
+        let fo_r = rows(&mut b, fo);
+        let fp_r: Vec<Vec<ValueId>> = (0..3).map(|i| { let f = b.mul_f32(sp[i], invh); rows(&mut b, f) }).collect();
+        let pairs = |b: &mut FnBuilder, r: &[ValueId]| -> Vec<ValueId> { (0..4).map(|q| b.frag_cat(&[Opnd::Val(r[2 * q]), Opnd::Val(r[2 * q + 1])])).collect() };
+        let fo_p = pairs(&mut b, &fo_r);
+        let fp_p: Vec<Vec<ValueId>> = (0..3).map(|i| pairs(&mut b, &fp_r[i])).collect();
+        let col0 = b.bind_i32(ev(w) * 128);
+        let (odd8, hi2, prs8) = packed8_row_ptrs(&mut b, pr, bidx, g, m, ev(col0));
+        for q in 0..4i32 {
+            let mine_q = b.cmp(CmpPred::Eq, CmpTy::I32, w, Opnd::I32(q));
+            b.begin_if(Opnd::Val(mine_q));
+            for k in 0..8usize {
+                let nt = 8 * q as usize + k;
+                let mut y = Vec::with_capacity(8);
+                for qq in 0..4u8 {
+                    let o2 = b.frag_slice(Opnd::Var(ov[nt]), 2 * qq, 2);
+                    let mut acc = b.pk_mul_f32(o2, fo_p[qq as usize]);
+                    for i in 0..3 {
+                        let p2 = b.frag_slice(Opnd::Val(ops[i][k]), 2 * qq, 2);
+                        acc = b.pk_fma_f32(p2, fp_p[i][qq as usize], acc);
+                    }
+                    for h in 0..2u8 {
+                        let e = b.frag_slice(Opnd::Val(acc), h, 1);
+                        y.push(f32_of(&mut b, e));
+                    }
+                }
+                store_rows_packed8(&mut b, &y, odd8, hi2, &prs8, 32 * k as u32);
+            }
+            b.end_if();
+        }
+        let lg = b.log2_f32(lh);
+        let s2 = b.add_f32(mm, lg);
+        let ln2 = b.c_f32(std::f32::consts::LN_2);
+        let lse = b.mul_f32(s2, ln2);
+        let lo = b.bind_i32((ev(bidx) * 16 + ev(m)) * 4);
         let pl = b.let_(Op::PtrAdd { base: Opnd::Val(plse), byte_off: Opnd::Val(lo) });
         b.store_global(pl, 0, lse, MemTy::B32, false);
         return b.finish();
