@@ -21,7 +21,10 @@ param(
     [int]$GpuTimeoutSec = 120,
     [int]$GpuIdx = -1,
     [switch]$NoGpu,
+    [switch]$DryRun,   # print the node-side bootstrap instead of running it (no connection)
     [string]$Repo = '',
+    [int]$MemGiB = 64,     # address-space limit of -NoGpu payloads / memory cgroup of GPU payloads (GiB)
+    [int]$CargoJobs = 32,  # CARGO_BUILD_JOBS of the payload (the payload may override it)
     [string]$Tag = 'sched'   # session name: the work dir (src, target, logs) is $BASE/ws/<Tag>; the toolchain (cargo, rustup) is shared at $BASE. Two sessions must use two tags (one account on the node).
 )
 $ErrorActionPreference = 'Stop'
@@ -161,10 +164,26 @@ cat > `$PF <<'MI450_PAYLOAD_EOF'
 $Payload
 MI450_PAYLOAD_EOF
 echo @@MI450-BEGIN@@
-timeout -s KILL $TimeoutSec bash `$PF
+# resource bounds (shared nodes): the payload runs niced in its OWN process group (setsid), so the deadline kills the whole group (cargo,
+# amdc, hosts), not only the shell; builds use at most `$CARGO_BUILD_JOBS jobs. Memory: -NoGpu payloads run under `ulimit -v` (`$MemGiB GiB of
+# address space: a runaway compile dies with an allocation error); GPU payloads cannot (the HIP runtime reserves far more address space
+# than it uses), so they get a memory cgroup through `systemd-run --user --scope -p MemoryMax` when the node offers one, else only the deadline.
+export CARGO_BUILD_JOBS=`${CARGO_BUILD_JOBS:-$CargoJobs}
+if [ $noGpuFlag = 1 ]; then RUNNER="bash -c 'ulimit -v $(($MemGiB * 1048576)); exec nice -n 10 bash `$PF'"
+elif systemd-run --user --scope -q -p MemoryMax=1G true >/dev/null 2>&1; then RUNNER="systemd-run --user --scope -q -p MemoryMax=${MemGiB}G nice -n 10 bash `$PF"
+else RUNNER="nice -n 10 bash `$PF"; fi
+setsid bash -c "`$RUNNER" &
+pg=`$!
+( sleep $TimeoutSec; if kill -0 `$pg 2>/dev/null; then echo "@@MI450-DEADLINE: payload exceeded $TimeoutSec s; killing its process group@@" >&2; kill -KILL -- -`$pg 2>/dev/null; fi ) &
+wd=`$!
+wait `$pg
 rc=`$?
+kill `$wd 2>/dev/null
+# stragglers of the group (background children of the payload) never outlive it
+kill -KILL -- -`$pg 2>/dev/null
 rm -f `$PF
 echo "@@MI450-END rc=`$rc@@"
 "@
+if ($DryRun) { $boot; exit 0 }
 $rc = Invoke-Remote $boot
 exit $rc
