@@ -778,6 +778,7 @@ const RENAMES: &[(&str, &str)] = &[
     ("s_load_dwordx16", "s_load_b512"),
     ("global_load_dword", "global_load_b32"),
     ("global_load_dwordx2", "global_load_b64"),
+    ("global_load_tr8_b64", "global_load_tr8_b64"),
     ("global_load_dwordx3", "global_load_b96"),
     ("global_load_dwordx4", "global_load_b128"),
     ("global_load_ushort", "global_load_u16"),

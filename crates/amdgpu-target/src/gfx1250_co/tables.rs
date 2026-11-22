@@ -40,6 +40,7 @@ pub static OPS: &[(&str, &str, u16)] = &[
     ("global_load_b128", "VGLOBAL", 23),
     ("global_load_b32", "VGLOBAL", 20),
     ("global_load_b64", "VGLOBAL", 21),
+    ("global_load_tr8_b64", "VGLOBAL", 88),
     ("global_load_b96", "VGLOBAL", 22),
     ("global_load_i16", "VGLOBAL", 19),
     ("global_load_i8", "VGLOBAL", 17),

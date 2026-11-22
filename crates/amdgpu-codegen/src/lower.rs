@@ -6652,6 +6652,7 @@ fn global_load_mop(t: amdgpu_dsl::MemTy) -> (RClass, MOp) {
         M::I16 => (RClass::V1, MOp::GlobalLoadI16),
         M::B32 => (RClass::V1, MOp::GlobalLoadF32),
         M::B64 => (RClass::V2, MOp::GlobalLoadB64),
+        M::TrB8 => (RClass::V2, MOp::GlobalLoadTrB8),
         M::B96 => (RClass::V4, MOp::GlobalLoadB96),
         M::B128 => (RClass::V4, MOp::GlobalLoadB128),
     }

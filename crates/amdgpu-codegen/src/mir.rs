@@ -498,6 +498,8 @@ pub enum MOp {
     GlobalLoadI8,
     GlobalLoadI16,
     GlobalLoadB64,
+    /// gfx1250 `global_load_tr8_b64` (the transposing global load)
+    GlobalLoadTrB8,
     GlobalLoadB96,
     GlobalLoadD16U8,
     GlobalLoadD16U8Hi,

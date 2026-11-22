@@ -1139,6 +1139,7 @@ const fn attrs_of(op: MOp) -> OpAttrs {
         GlobalLoadI8 => a("global_load_sbyte", ld4).mem(G, false, Src(0), 1).agpr(true, 0).dce(Load),
         GlobalLoadI16 => a("global_load_sshort", ld4).mem(G, false, Src(0), 2).agpr(true, 0).dce(Load),
         GlobalLoadB64 => a("global_load_dwordx2", ld16).mem(G, false, Src(0), 8).agpr(true, 0).dce(Load),
+        GlobalLoadTrB8 => a("global_load_tr8_b64", ld16).mem(G, false, Src(0), 8).dce(Load).backend(Backend::OwnOnly),
         GlobalLoadB96 => a("global_load_dwordx3", ld16).mem(G, false, Src(0), 12).agpr(true, 0).dce(Load),
         GlobalLoadD16U8 => a("global_load_ubyte_d16", ld4).mem(G, false, Src(0), 1).regfx(RegFx::PartialWrite).half(Half::Lo).dce(Load),
         GlobalLoadD16U8Hi => a("global_load_ubyte_d16_hi", ld4).mem(G, false, Src(0), 1).regfx(RegFx::PartialWrite).half(Half::Hi).dce(Load),

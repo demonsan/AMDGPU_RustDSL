@@ -155,7 +155,10 @@ pub enum CmpTy { F32, I32, U32 }
 /// Width / type of a memory access (P1 A3). Loads: `U8` / `I8` / `U16` / `I16` zero- / sign-extend into an `I32`; `B32` -> `I32`; `B64` -> `Frag2`;
 /// `B96` -> `Frag4` (lane 3 unspecified); `B128` -> `Frag4`. Stores write the low 8 / 16 bits (`U8` / `U16`; `I8` / `I16` are the same store).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub enum MemTy { U8, I8, U16, I16, B32, B64, B96, B128 }
+pub enum MemTy { U8, I8, U16, I16, B32, B64, B96, B128,
+    /// gfx1250 `global_load_tr8_b64` (global loads only): 8 bytes per lane, transposed across the wave as `ds_load_tr8_b64` transposes
+    /// (the lane layout is measured by `probe_g1250_gtr8`)
+    TrB8 }
 
 /// The data of a `d16` load: one byte (zero- or sign-extended to 16 bits) or a 16-bit half, placed in the low (`hi: false`) or high half of
 /// the result dword. The other half is ZERO: on gfx950 (SRAM-ECC enabled) the d16 loads do not preserve the unused half (hardware probe).
@@ -518,14 +521,14 @@ impl MemTy {
             MemTy::U8 | MemTy::I8 => 1,
             MemTy::U16 | MemTy::I16 => 2,
             MemTy::B32 => 4,
-            MemTy::B64 => 8,
+            MemTy::B64 | MemTy::TrB8 => 8,
             MemTy::B96 => 12,
             MemTy::B128 => 16,
         }
     }
     pub fn value_ty(self) -> DType {
         match self {
-            MemTy::B64 => DType::Frag2,
+            MemTy::B64 | MemTy::TrB8 => DType::Frag2,
             MemTy::B96 | MemTy::B128 => DType::Frag4,
             _ => DType::I32,
         }
@@ -4246,7 +4249,7 @@ fn check_mem_stmt(f: &Function, st: &Stmt) -> Vec<String> {
     let mut e = Vec::new();
     let data = |e: &mut Vec<String>, value: Opnd, ty: MemTy, hi: bool| {
         let want = match ty {
-            MemTy::B64 => Some(DType::Frag2),
+            MemTy::B64 | MemTy::TrB8 => Some(DType::Frag2),
             MemTy::B96 | MemTy::B128 => Some(DType::Frag4),
             _ => None,
         };

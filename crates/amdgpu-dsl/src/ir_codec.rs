@@ -1437,6 +1437,7 @@ impl FromIr for MemTy {
             "B64" => { v.expect_unit("B64")?; Ok(MemTy::B64) }
             "B96" => { v.expect_unit("B96")?; Ok(MemTy::B96) }
             "B128" => { v.expect_unit("B128")?; Ok(MemTy::B128) }
+            "TrB8" => { v.expect_unit("TrB8")?; Ok(MemTy::TrB8) }
             other => Err(v.err(format!("unknown MemTy variant `{other}`"))),
         }
     }
@@ -1452,6 +1453,7 @@ impl IrIds for MemTy {
             MemTy::B64 => {}
             MemTy::B96 => {}
             MemTy::B128 => {}
+            MemTy::TrB8 => {}
         }
     }
 }

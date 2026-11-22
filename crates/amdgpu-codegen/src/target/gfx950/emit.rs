@@ -849,6 +849,7 @@ fn inst_lines_core(a: &Alloc, inst: &MInst) -> Vec<String> {
         MOp::GlobalLoadI8 => vec![format!("global_load_sbyte {}, {}", d(a), gaddr(a, inst))],
         MOp::GlobalLoadI16 => vec![format!("global_load_sshort {}, {}", d(a), gaddr(a, inst))],
         MOp::GlobalLoadB64 => vec![format!("global_load_dwordx2 {}, {}", tuple(a, inst.dst.expect("dst"), 2), gaddr(a, inst))],
+        MOp::GlobalLoadTrB8 => vec![format!("global_load_tr8_b64 {}, {}", tuple(a, inst.dst.expect("dst"), 2), gaddr(a, inst))],
         MOp::GlobalLoadB96 => vec![format!("global_load_dwordx3 {}, {}", tuple(a, inst.dst.expect("dst"), 3), gaddr(a, inst))],
         MOp::GlobalLoadD16U8 => vec![format!("global_load_ubyte_d16 {}, {}", d(a), gaddr(a, inst))],
         MOp::GlobalLoadD16U8Hi => vec![format!("global_load_ubyte_d16_hi {}, {}", d(a), gaddr(a, inst))],
