@@ -1241,6 +1241,7 @@ pub fn gemm_tdm_stage_f4_ring(name: &str, sh: F4Shape, coop: bool, grouped: bool
     pipe.carry = ring.carry;
     pipe.nobar = name.contains("_nobar") || name.contains("_xpipe");
     pipe.pair = name.contains("_xpipe2");
+    pipe.bound_slot = ring.slots > 5;
     pipe.dov = name.contains("_dov");
     assert!(!ring.carry || ring.rcarry || (persistent && ring.slots == 2 && epi_carry_ok(ring.epilogue_lds) && (ring.epilogue_lds != 0 || (ring.dstore && sh.bf16))), "carry: persistent, 2 slots, the staged f32 (epilogue 2) or swap + bf16 (epilogue 3) epilogue");
     let (pa, pb, psa, psb, a_org, b_org, sa_org, sb_org) = if hoist_base {

@@ -176,6 +176,8 @@ pub struct Pipeline {
     pub lazy_prologue: bool,
     /// `OneWindow`: a persistent tile loop whose tile body starts with its first stage already in flight and ends by issuing the next tile's first stage in the peeled last window (`PipeBody::stage_tile0`, `stage_next_tile`)
     pub carry: bool,
+    /// `OneWindow`: assume `0 <= slot counter < slots` at the loop top (a deep ring: the analyzer's widening does not close the cycle for more than 5 slots); off by default so existing certificates keep their facts
+    pub bound_slot: bool,
     /// deletion profile (WRONG results): no workgroup barrier at the end of a `OneWindow` iteration
     pub nobar: bool,
     /// carry mode with the drain overlap: the epilogue's tensor stores stay in flight into the next tile; window 0 of the tile (the first of the pair loop, `it == 0`) issues the stage of window 1 in its MIDDLE,
@@ -186,7 +188,7 @@ pub struct Pipeline {
 impl Pipeline {
     pub fn new(cadence: Cadence, nkv: ValueId, kv_len: ValueId, tile_rows: i32, nkv_bound: Ext) -> Pipeline {
         assert!(tile_rows > 0 && (tile_rows as u32).is_power_of_two(), "Pipeline: tile rows must be a power of two");
-        Pipeline { cadence, nkv, kv_len, tile_rows, nkv_bound, pair: false, prebind: Vec::new(), vm_inflight: 0, ahead2: false, late_tile1_vm: 0, scalar_exit: false, key_unclamped: false, rs_depth: 2, unroll2: false, slots: 3, lazy_prologue: false, carry: false, nobar: false, dov: false }
+        Pipeline { cadence, nkv, kv_len, tile_rows, nkv_bound, pair: false, bound_slot: false, prebind: Vec::new(), vm_inflight: 0, ahead2: false, late_tile1_vm: 0, scalar_exit: false, key_unclamped: false, rs_depth: 2, unroll2: false, slots: 3, lazy_prologue: false, carry: false, nobar: false, dov: false }
     }
     fn lg(&self) -> i32 {
         self.tile_rows.trailing_zeros() as i32
@@ -321,7 +323,7 @@ b.assume_trusted(
             self.nkv_bound.clone(),
             "tile counter (tile::Pipeline): starts at 0 and the loop exits at it >= nkv - 1, so the body only runs with it <= nkv - 2 <= ceil(rows / tile_rows); the guard compares against a derived value the interval engine cannot relate to the bound",
         );
-        if self.cadence == Cadence::OneWindow && !self.carry {
+        if self.cadence == Cadence::OneWindow && !self.carry && self.bound_slot {
             // the ring slot counter cycles 0 .. slots - 1 (a deep ring: the analyzer's widening does not close the cycle for slots > 5)
             b.assume(Opnd::Var(idx), Ext::c(0), Ext::c(self.slots as i64 - 1));
         }
