@@ -339,6 +339,8 @@ wave roles and the staged f32 epilogue; no cluster, not persistent: output M x N
 It beats the vendor for K <= 2048 (6 - 8 %), matches it at K = 1536 / 3072, trails it by 5 - 15 % for K >= 4096, and is 28 - 35 % faster than D everywhere. It is the wrong kernel for more than 256 tiles (4096 x 2048 x 2048: 9.5 - 9.9 us against
 the vendor's 6.4 and D's 9.05; 3072^2 and 4096^2 x 1024 likewise): with 2 tiles per CU the 128 x 128 tile loses its advantage (one resident workgroup per CU: 144 KiB of LDS and 528 VGPRs).
 
+Persistent / carry / cluster forms of the 128 x 128 tile (exp_..._128x128_ks4_s2_epit_roles_c4x4_lock[_persist_carry], c2x2; strict proof, bit-exact) do not help: 4096 x 4096 x 2048 17.2 us (cluster + carry) and 18.8 (cluster only) against PCC 11.0, D 12.4 and the vendor 8.5; K = 4096 32.8 / 36.2 against 17.4 / 21.7 / 12.7. The small tile reads 1 KiB of LDS fragments per WMMA (a 64 x 64 wave tile: 2 A + 4 B blocks per 8 WMMAs) against 0.5 KiB for the 128 x 128 wave tile of the 256 x 256 kernel, so its steady state is ~2 x slower per FLOP; it wins only where one tile per CU removes the carry / overlap question (256 tiles).
+
 ### Smaller first stage (analysis, not built)
 
 The idea: split the first stage's loads into K halves, wait for the first half only, and run the first two sub-steps while the second half lands (peeling tile 0's window into the prologue). A layout-compatible
