@@ -1402,14 +1402,18 @@ pub fn gemm_tdm_stage_f4_ring(name: &str, sh: F4Shape, coop: bool, grouped: bool
             let pw = b.let_(Op::PtrAdd { base: Opnd::Val(pws), byte_off: Opnd::Val(wso) });
             let nblk = (sh.tm * sh.tn) as usize;
             b.buf_produce("ws", sz);
+            // write-through dword stores (device scope): the release then needs no L2 write-back (`fence_release_lite`)
             for blk in 0..nblk {
                 for q in 0..4u8 {
-                    let v = b.frag_slice(Opnd::Var(body.acc[blk]), 4 * q, 4);
-                    b.store_global(pw, ((blk as u32 * 4 + q as u32) * 512) as u32, v, MemTy::B128, false);
+                    for e in 0..4u8 {
+                        let v = b.frag_slice(Opnd::Var(body.acc[blk]), 4 * q + e, 1);
+                        let v = b.bitcast_f32(v);
+                        b.store_f32_wt(pw, ((blk as u32 * 4 + q as u32) * 512 + 4 * e as u32) as u32, v);
+                    }
                 }
             }
             b.tile_end();
-            b.fence_release();
+            b.fence_release_lite();
             let pctr0 = b.let_(Op::KernargPtr { offset: 88 });
             let co = b.bind_i32((ev(tile_lin) * 4 + ev(wid)) * 4);
             let pctr = b.let_(Op::PtrAdd { base: Opnd::Val(pctr0), byte_off: Opnd::Val(co) });
@@ -1418,7 +1422,7 @@ pub fn gemm_tdm_stage_f4_ring(name: &str, sh: F4Shape, coop: bool, grouped: bool
             let is_last = b.cmp(amdgpu_dsl::CmpPred::Ge, amdgpu_dsl::CmpTy::I32, old, Opnd::I32(splitk * 32 - 1));
             let any = b.any_lane(is_last);
             b.begin_if(Opnd::Val(any));
-            b.fence_acquire();
+            b.fence_acquire_lite();
             let zr = b.c_i32(0);
             b.store_global(pctr, 0, zr, MemTy::B32, false);
             // the sums: S partials of every block (16 dwords per lane each), summed in split order (deterministic)
@@ -1428,15 +1432,15 @@ pub fn gemm_tdm_stage_f4_ring(name: &str, sh: F4Shape, coop: bool, grouped: bool
                 let pw2 = b.let_(Op::PtrAdd { base: Opnd::Val(pws), byte_off: Opnd::Val(wso2) });
                 let sc = b.c_i32(s);
                 b.buf_consume("ws", sc);
+                // coherent (sc1) dword loads: the write-through partials of the other work-groups (the lite acquire has no invalidate)
                 let parts: Vec<Vec<ValueId>> = (0..nblk)
-                    .map(|blk| (0..4u32).map(|q| b.load_global(pw2, (blk as u32 * 4 + q) * 512, MemTy::B128)).collect())
+                    .map(|blk| (0..16u32).map(|v| b.let_(Op::LoadF32Coherent { base: Opnd::Val(pw2), byte_off: (blk as u32 * 4 + v / 4) * 512 + 4 * (v % 4) })).collect())
                     .collect();
                 b.tile_end();
                 for blk in 0..nblk {
                     let mut row: Vec<ValueId> = Vec::with_capacity(16);
                     for v in 0..16u8 {
-                        let x = b.frag_slice(Opnd::Val(parts[blk][(v / 4) as usize]), v % 4, 1);
-                        let f = b.bitcast_f32(x);
+                        let f = parts[blk][v as usize];
                         if s == 0 {
                             row.push(f);
                         } else {
