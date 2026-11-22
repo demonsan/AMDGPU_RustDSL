@@ -133,6 +133,21 @@ fn packed16_row_ptr(b: &mut FnBuilder, pr: ValueId, bidx: ValueId, g: ValueId, m
     (odd, hi2, hi4, p)
 }
 
+/// (bit 52) the per-head value of row 8 g + r for every lane (x: lane m and 16 + m hold head m): two DPP row_share movs per row (row 0 =
+/// lanes 0 .. 15 (g = 0) reads lane r, row 1 (g = 1) reads lane 8 + r of its row), instead of 16 readlanes and a blend
+fn rows_share(b: &mut FnBuilder, x: ValueId) -> Vec<ValueId> {
+    let xb = b.let_(Op::BitcastI32(Opnd::Val(x)));
+    (0..8u8)
+        .map(|r| {
+            let hi = amdgpu_dsl::Dpp { ctrl: amdgpu_dsl::DppCtrl::RowShare(8 + r), row_mask: 0b10, bank_mask: 0xf, bound_zero: false };
+            let lo = amdgpu_dsl::Dpp { ctrl: amdgpu_dsl::DppCtrl::RowShare(r), row_mask: 0b01, bank_mask: 0xf, bound_zero: false };
+            let t1 = b.dpp(hi, xb, xb);
+            let t0 = b.dpp(lo, xb, t1);
+            f32_of(b, t0)
+        })
+        .collect()
+}
+
 fn packed8_row_ptrs(b: &mut FnBuilder, pr: ValueId, bidx: ValueId, g: ValueId, m: ValueId, col0: amdgpu_dsl::I32) -> (ValueId, ValueId, Vec<ValueId>) {
     let par = b.bind_i32(ev(m) & 1);
     let odd = b.cmp(CmpPred::Eq, CmpTy::I32, par, Opnd::I32(1));
@@ -170,7 +185,7 @@ fn with_vopd(mut f: Function) -> Function {
 
 pub fn mla_g1250_qh16_ws() -> Function {
     // the default: scalar loads for the sequence bounds / scales / page ids, full page pairs + an odd tail page
-    with_mode2(with_vopd(mla_ws_with(MLA_WS_NAME, false, 64 | 256 | 16384 | 65536 | 131072 | 1073741824 | 2147483648 | (1u64 << 32) | (1u64 << 41) | (1u64 << 48) | (1u64 << 51), false)))
+    with_mode2(with_vopd(mla_ws_with(MLA_WS_NAME, false, 64 | 256 | 16384 | 65536 | 131072 | 1073741824 | 2147483648 | (1u64 << 32) | (1u64 << 41) | (1u64 << 48) | (1u64 << 51) | (1u64 << 52), false)))
 }
 
 /// `_ws` with the per-page mask and the O rescale branch-free (a select on every page; the rescale on every page).
@@ -367,7 +382,7 @@ pub fn mla_g1250_qh16_ws4() -> Function {
 /// `_ws` with wave pairs sharing a page (256 dims each), scalar loads and the odd tail page.
 pub fn mla_g1250_qh16_ws2() -> Function {
     // (2026-11-21: the pairwise merge with 8-byte packed direct stores: bits 33 .. 35; -1 % vs the merge + final pass)
-    with_mode2(with_vopd(mla_ws_with("mla_g1250_qh16_ws2", true, 64 | 256 | 16384 | 65536 | 1073741824 | 2147483648 | (1u64 << 32) | (1u64 << 33) | (1u64 << 34) | (1u64 << 35) | 1048576 | (1u64 << 47), false)))
+    with_mode2(with_vopd(mla_ws_with("mla_g1250_qh16_ws2", true, 64 | 256 | 16384 | 65536 | 1073741824 | 2147483648 | (1u64 << 32) | (1u64 << 33) | (1u64 << 34) | (1u64 << 35) | 1048576 | (1u64 << 47) | (1u64 << 52), false)))
 }
 
 /// Repro for the back end (not in the registry): `_wsstd` without the `wait_vm(0)` before the loop: the wait self-check rejects the output.
@@ -653,6 +668,14 @@ pub fn mla_g1250_qh16_wsK() -> Function {
 
 pub fn mla_g1250_qh16_wsQ() -> Function {
     with_mode2(with_vopd(mla_ws_with("mla_g1250_qh16_wsQ", false, 64 | 256 | 16384 | 65536 | 131072 | 1073741824 | 2147483648 | (1u64 << 32) | (1u64 << 41) | (1u64 << 48) | (1u64 << 51), false)))
+}
+
+pub fn mla_g1250_qh16_ws2R() -> Function {
+    with_mode2(with_vopd(mla_ws_with("mla_g1250_qh16_ws2R", true, WS2_BITS | (1u64 << 47) | (1u64 << 52), false)))
+}
+
+pub fn mla_g1250_qh16_wsR2() -> Function {
+    with_mode2(with_vopd(mla_ws_with("mla_g1250_qh16_wsR2", false, 64 | 256 | 16384 | 65536 | 131072 | 1073741824 | 2147483648 | (1u64 << 32) | (1u64 << 41) | (1u64 << 48) | (1u64 << 51) | (1u64 << 52), false)))
 }
 
 pub fn mla_g1250_qh16_wsbm() -> Function {
@@ -2199,6 +2222,9 @@ fn mla_ws_with(name: &str, dsplit: bool, branchless: u64, pipe: bool) -> Functio
         let one = b.c_f32(1.0);
         let hf = b.sub_f32(one, gf);
         let rows = |b: &mut FnBuilder, x: ValueId| -> Vec<ValueId> {
+            if branchless & (1u64 << 52) != 0 {
+                return rows_share(b, x);
+            }
             let s16: Vec<ValueId> = (0..16u8).map(|hh| { let v = b.read_lane(x, hh); f32_of(b, v) }).collect();
             (0..8usize).map(|r| { let t0_ = b.mul_f32(s16[r], hf); let t1_ = b.mul_f32(s16[8 + r], gf); b.add_f32(t0_, t1_) }).collect()
         };
@@ -2314,6 +2340,9 @@ fn mla_ws_with(name: &str, dsplit: bool, branchless: u64, pipe: bool) -> Functio
         let one = b.c_f32(1.0);
         let hf = b.sub_f32(one, gf);
         let rows = |b: &mut FnBuilder, x: ValueId| -> Vec<ValueId> {
+            if branchless & (1u64 << 52) != 0 {
+                return rows_share(b, x);
+            }
             let s16: Vec<ValueId> = (0..16u8).map(|hh| { let v = b.read_lane(x, hh); f32_of(b, v) }).collect();
             (0..8usize)
                 .map(|r| {
