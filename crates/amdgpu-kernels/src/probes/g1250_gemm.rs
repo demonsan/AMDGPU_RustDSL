@@ -1425,8 +1425,8 @@ pub fn gemm_tdm_stage_f4_ring(name: &str, sh: F4Shape, coop: bool, grouped: bool
             b.fence_acquire_lite();
             let zr = b.c_i32(0);
             b.store_global(pctr, 0, zr, MemTy::B32, false);
-            // the sums: S partials of every block (16 dwords per lane each), summed in split order (deterministic)
-            let mut sums: Vec<Vec<ValueId>> = Vec::new();
+            // the sums: every split's loads issued first (one memory latency, not S), then summed in split order (deterministic)
+            let mut allp: Vec<Vec<Vec<ValueId>>> = Vec::new();
             for s in 0..splitk {
                 let wso2 = b.bind_i32(((ev(tile_lin) * splitk + s) * 4 + ev(wid)) * wbytes + ev(lane) * 16);
                 let pw2 = b.let_(Op::PtrAdd { base: Opnd::Val(pws), byte_off: Opnd::Val(wso2) });
@@ -1437,21 +1437,13 @@ pub fn gemm_tdm_stage_f4_ring(name: &str, sh: F4Shape, coop: bool, grouped: bool
                     .map(|blk| (0..16u32).map(|v| b.let_(Op::LoadF32Coherent { base: Opnd::Val(pw2), byte_off: (blk as u32 * 4 + v / 4) * 512 + 4 * (v % 4) })).collect())
                     .collect();
                 b.tile_end();
+                allp.push(parts);
+            }
+            let mut sums: Vec<Vec<ValueId>> = allp[0].clone();
+            for s in 1..splitk as usize {
                 for blk in 0..nblk {
-                    let mut row: Vec<ValueId> = Vec::with_capacity(16);
-                    for v in 0..16u8 {
-                        let f = parts[blk][v as usize];
-                        if s == 0 {
-                            row.push(f);
-                        } else {
-                            let y = b.add_f32(sums[blk][v as usize], f);
-                            row.push(y);
-                        }
-                    }
-                    if s == 0 {
-                        sums.push(row);
-                    } else {
-                        sums[blk] = row;
+                    for v in 0..16usize {
+                        sums[blk][v] = b.add_f32(sums[blk][v], allp[s][blk][v]);
                     }
                 }
             }
