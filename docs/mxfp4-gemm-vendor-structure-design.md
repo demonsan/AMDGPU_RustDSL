@@ -31,6 +31,9 @@ which needs the LDS room of a small-stage ring.
 | ks1 x 5, lock | 1,152 | 360 | 269 | 1,857 | 7,430 | 117.9 k |
 | ks1 x 5, relax | 1,154 | 11 | 289 | 1,530 | 6,120 | 97.3 k |
 | ks1 x 5, relax + split | 1,208 | 11 | 121 | 1,416 | 5,660 | 90.0 k |
+| ks1 x 5, relax, **xpipe** (M1, first form: barrier at the window start) | - | - | - | 2,290 | 9,160 | 149 k |
+| ks1 x 5, relax, **xpipe, lagged rendezvous** (signal at the window start, wait after the WMMAs) | - | - | - | 2,250 | 9,000 | 143.8 k |
+| ks1 x 4, relax, **xpipe, lagged rendezvous** | - | - | - | 2,090 | 8,360 | 133.5 k |
 
 Reading: ring depth alone changes nothing (the lock path drains everything); `relax` (depth - 2 stages stay in flight) removes the tensor wait; `split` halves the barrier; but the **window of a one- or two-sub-step stage costs
 1.0 - 1.2 k cycles instead of 0.42 k per sub-step** because the software pipeline of the fragment loads restarts at every stage boundary (loads after the barrier, first WMMA operands exposed). Consequence: smaller stages in the
@@ -113,6 +116,8 @@ epilogue only (~ -1 .. -2 us of 6 - 10).
 | M2 | 4-slot ks1 ring with `pre3` layout, `relax` + `split`, persistent + carry (R - 1 = 3 carried stages) with the protocol pieces 1 - 3 | f32 output PCC-S parity: <= 91 us at 8192^3 on node4 with the epilogue still in the ring (no gain expected, proves the loop) | 4 days (+ backend: pieces 1 - 3) |
 | M3 | dedicated bf16 staging region + overlapped epilogue (pieces 4 - 5) | 8192^3 bf16 <= 84 us on node4 (-8 % vs PCC-S f32 91) | 3 days |
 | M4 | dispatch rows (`choose_bf16_shuffled`: multi-tile shapes), launch contract, docs | paired table vs vendor on node4 and node3 | 1 day |
+
+**M1 result (node4, 2026-11-22): STOP.** The cross-stage fragment pipeline was built on the ks1 experiment kernels (`exp_..._ks1_s<N>_epit_roles_c4x4_lock_relax_xpipe`: the next window's fragments are loop-carried and read while the current window's WMMAs run; the stage landing wait + workgroup barrier + cluster rendezvous are taken at the window start, the lagged form signals at the start and waits after the WMMAs with the stage-1 rendezvous done once in window 0). It is strict-clean (no new protocol errors), 816 VGPRs, bit-exact (stage 0 and 4096^3, `bad = 0`), and **2,090 - 2,290 cycles per 128-K window (8,400 - 9,200 per 512 K) against the target <= 600 and the non-pipelined ks1 x 5 relax + split kernel at 1,416**: the carried fragments are copied at the end of every window (136 `v_mov` + per-load `s_wait_dscnt`, the loop variables cannot be loaded into directly while the WMMAs still read them), and the window then still contains the workgroup barrier, the tensor-count wait and the cluster handshake. Eliminating the copies needs two static fragment sets (a loop pass of two windows) — worth at most the copy cost (~300 - 500 cycles) — which leaves ~1.6 k - 1.8 k per window, nowhere near 600; the vendor's 128-K window is ~500 cycles because its barrier, tensor wait and fragment loads are issued inside the WMMA stream (groups of 8) with no workgroup barrier between the loads and the WMMAs that need them. Reproducing that needs the backend scheduler to interleave the barrier / tensor-count instructions into the WMMA stream (a software-pipelined window with the stage sync as a floating operation), not a template change. **The design stays on paper; M2 / M3 are not started.**
 
 Stop criteria: M1 does not reach <= 800 cycles per window (the pipeline across the barrier does not remove the restart cost) -> stop, the structure cannot reach loop parity and nothing else of the design pays;
 M2 loses more than 3 % against the shipped loop -> stop (the gain of M3 is at most ~12 %).
