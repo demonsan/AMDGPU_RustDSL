@@ -1697,7 +1697,9 @@ for q in 0..8i32 {
                         };
                         let (g0, g1) = b.tensor_desc_2d(&tile, Opnd::Val(pc), Opnd::Val(org_i), Opnd::Val(lds_i));
                         epi_mark(b, 1, if epi_rot_c { i0 } else { i0 / per }, band_key);
-                        b.tensor_store_from_lds(Opnd::Val(g0), Opnd::Val(g1), None, amdgpu_dsl::TdmCpol::default());
+                        if !name.contains("_nostore") {   // (timing-only experiment: the staged tile is never written to C)
+                            b.tensor_store_from_lds(Opnd::Val(g0), Opnd::Val(g1), None, amdgpu_dsl::TdmCpol::default());
+                        }
                         b.tile_end();
                     }
                 }

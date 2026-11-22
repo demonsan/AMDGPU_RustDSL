@@ -25,7 +25,7 @@ pub fn kernel_by_name_raw(name: &str) -> Option<amdgpu_dsl::Function> {
         if ["persist", "persist_stamps", "persist_rot", "persist_tst", "persist_carry", "persist_carry_tst"].contains(&rest) {
             return Some(crate::probes::g1250_gemm::gemm_tdm_stage_f4_256x256_ks4_s2(name, false, true));
         }
-        if ["c4x4_lock_persist", "c4x4_lock_persist_carry", "c4x4_lock_persist_tst", "c4x4_lock_persist_carry_tst", "c4x4_lock_persist_carry_split", "c4x4_lock_split", "c4x4_lock_split_stamps", "c4x4_lock_nowin_stamps", "c4x4_lock_hoist_stamps", "c4x4_lock_ahead2_stamps", "c4x4_lock_persist_carry_ahead2", "c4x4_lock_persist_carry_bf16", "c4x4_lock_bf16_stamps", "c4x4_lock_bf16_cw64_stamps", "c4x4_lock_bf16_cw128_stamps", "c4x4_lock_persist_carry_dst", "c4x4_lock_dst_stamps", "c4x4_lock_persist_carry_static", "c4x4_lock_persist_carry_dov", "c4x4_lock_ord1_stamps", "c4x4_lock_ord2_stamps", "c4x4_lock_persist_carry_ord1", "c4x4_lock_persist_carry_ord2", "c4x4_lock_persist_carry_pre3", "c4x4_lock_pre3_stamps", "c4x4_lock_persist_carry_th2_5", "c4x4_lock_persist_carry_th5_2", "c4x4_lock_persist_carry_th2_2", "c4x4_lock_persist_carry_th5_5", "c4x4_lock_persist_carry_th2_0", "c4x4_lock_persist_carry_th0_5"].contains(&rest) {
+        if ["c4x4_lock_persist", "c4x4_lock_persist_carry", "c4x4_lock_persist_tst", "c4x4_lock_persist_carry_tst", "c4x4_lock_persist_carry_split", "c4x4_lock_split", "c4x4_lock_split_stamps", "c4x4_lock_nowin_stamps", "c4x4_lock_hoist_stamps", "c4x4_lock_ahead2_stamps", "c4x4_lock_persist_carry_ahead2", "c4x4_lock_persist_carry_bf16", "c4x4_lock_bf16_stamps", "c4x4_lock_bf16_cw64_stamps", "c4x4_lock_bf16_cw128_stamps", "c4x4_lock_persist_carry_dst", "c4x4_lock_dst_stamps", "c4x4_lock_persist_carry_static", "c4x4_lock_persist_carry_dov", "c4x4_lock_ord1_stamps", "c4x4_lock_ord2_stamps", "c4x4_lock_persist_carry_ord1", "c4x4_lock_persist_carry_ord2", "c4x4_lock_persist_carry_pre3", "c4x4_lock_pre3_stamps", "c4x4_lock_persist_carry_th2_5", "c4x4_lock_persist_carry_th5_2", "c4x4_lock_persist_carry_th2_2", "c4x4_lock_persist_carry_th5_5", "c4x4_lock_persist_carry_th2_0", "c4x4_lock_persist_carry_th0_5", "c4x4_lock_persist_carry_nostore"].contains(&rest) {
             return Some(crate::probes::g1250_gemm::gemm_tdm_stage_f4_256x256_ks4_s2_cluster(name, 4, 4));
         }
         if ["hoist", "hoist_stamps", "nowin_stamps"].contains(&rest) {
@@ -35,6 +35,15 @@ pub fn kernel_by_name_raw(name: &str) -> Option<amdgpu_dsl::Function> {
     if let Some(rest) = name.strip_prefix("exp_gemm_g1250_tdm_stage_f4_256x256_ks4_s2_") {
         if rest == "bf16_roles" || rest == "bf16_roles_stamps" {
             return Some(crate::probes::g1250_gemm::gemm_tdm_stage_f4_256x256_ks4_s2_bf16(name, true));
+        }
+    }
+    // cluster-shape experiments: exp_..._ks4_s2_epit_roles_c<X>x<Y>_lock (X x Y work-groups per cluster, X * Y <= 16)
+    if let Some(shape) = name.strip_prefix("exp_gemm_g1250_tdm_stage_f4_256x256_ks4_s2_epit_roles_c").and_then(|r| r.strip_suffix("_lock")) {
+        let mut it = shape.split('x');
+        if let (Some(x), Some(y)) = (it.next().and_then(|v| v.parse::<i32>().ok()), it.next().and_then(|v| v.parse::<i32>().ok())) {
+            if x >= 1 && y >= 1 && x * y <= 16 && x * y > 1 {
+                return Some(crate::probes::g1250_gemm::gemm_tdm_stage_f4_256x256_ks4_s2_cluster(name, x, y));
+            }
         }
     }
     if let Some(rest) = name.strip_prefix("exp_gemm_g1250_tdm_stage_f4_256x256_ks2_c4x4_lock_") {
