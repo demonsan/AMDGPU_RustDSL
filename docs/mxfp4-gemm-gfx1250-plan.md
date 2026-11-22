@@ -40,6 +40,16 @@ shape (the code objects declare cluster dims / K slots / layout and the hosts re
 Largest remaining gaps: the tile-count-mismatched mid-range (1.35 - 1.40: one 256 x 256 tile per CU or fewer, where the per-tile fixed cost dominates: ~6.4 us for us against ~2 - 3.3 us for the vendor), K >= 4096 on the
 small-tile kernels (1.29 - 1.34) and PCC at >= 4096 on every axis (1.17 - 1.29: 2.40 k cycles per 512-K iteration against the vendor's ~2.2 k, a clock that sags to 1.5 - 1.7 GHz at the power cap, and a 5.9 - 6.4 k-cycle f32 epilogue per tile).
 
+**Pre-shuffled scales (the vendor's aiter layout) — the biggest loop-level win of the second round (node3, 2026-11-22).** The scale tiles of the row-major layout are 16 bytes per row (256 row-requests per tile and operand, 16 B of every 32 B
+sector, 48 `ds_load_b32` per window per wave): a timing-only bound with NO scales at all (`_noscale`: constant scale registers, no scale loads / tensor ops) cut the multicast window from 1,935 to 1,565 cycles (loop 38.1 k -> 31.3 k, 114.4 -> 104.2 us at
+1.58 GHz). The aiter layout `[rows / 32][K / 128][32 rows][4 bytes]` (host `SCALE_SHUF=1`, the layout the vendor kernel consumes) makes a scale tile 8 contiguous 512-byte runs and one `ds_load_b32` per 32-row block and sub-step, and with the B scales packed two
+fragments per register (ROW1, `matrix_b_scale:MATRIX_SCALE_ROW1`: lanes 0 .. 15 / 16 .. 31 = the two 16-row halves of the 32-row line) the template needs no extra load for the pair. Window 1,935 -> 1,739 (shuffled) -> 1,666 (+ ROW1); the code object declares the layout
+(`.amdc_scale_preshuffle: 1`, a launch with row-major scales or a plain kernel with shuffled ones is refused: `g1250_check_scale_shuf`). Registered kernels: `..._256x256_ks4_s2_epit_roles_c4x4_lock_persist_carry_sshuf_row1` (PCC-S) and
+`..._256x128_ks4_s2_epit_roles_c4x4_lock_sshuf_row1`; `choose_shuffled` selects them. Paired against the vendor (us; row-major PCC / PCC-S / vendor): 4096^3 16.25 / **15.56** / 12.83; 8192 x 8192 x 2048 39.2 / **37.7** / 33.5; x 4096 63.4 / **58.7** / 52.9;
+8192^3 107.5 / **100.9 (10.9 PF/s, 1.14 x the vendor's time)** / 88.3; 16384^2 x 4096 242.6 / **228.9** / 192.6 (long runs at the power cap keep ~ the same time: 16384^2 x 8192 436 both); 256 x 128 tile: 4096 x 2048 x 2048 7.27 / **6.97** / 6.46, x 4096 11.84 / **9.6** / 9.38
+(1.03 x). The non-cluster D kernel gains nothing (3072^2 x 2048 9.2 both). Also measured: wide scale loads (one `ds_load_b128` per row block for all four sub-steps, `_wsc`; 8 - 12 LDS instructions per window instead of 48) shrink the window by 8 % but the iteration is then
+bounded by the cluster barrier / stage landing and the time does not improve (PCC 8192^3 -1.4 %, 16384^2 x 8192 +2 %).
+
 **Measured dead ends** (each is a section below with its numbers; all were built and proven, or analysed, before being dropped):
 
 | idea | result | why it failed |

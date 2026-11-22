@@ -162,6 +162,13 @@ pub struct TdmF4Body {
     pub pre3: bool,
     /// cache-policy `th` of the operand loads and of the scale loads (0 = default; the vendor kernel uses 2 and 5 on its two kinds of loads)
     pub th_data: u8,
+    /// ROW1 scale packing (`matrix_b_scale:MATRIX_SCALE_ROW1`): ONE B-scale VGPR per PAIR of B fragments (lanes 0 .. 15 = the scales of fragment 2 p, lanes 16 .. 31 those of fragment 2 p + 1): half the B-scale loads and registers;
+    /// needs the lane base of the B-scale ring to include the lane group (g x 16 rows) and no preshuffled scales
+    pub row1: bool,
+    /// timing-only bound: no scale tiles are loaded or read (every scale operand is a constant register): wrong results, measures the LDS / L2 cost of the scales
+    pub noscale: bool,
+    /// wide scale loads: ONE `ds_load_b128` per scale row block at the start of the window returns the scales of all four sub-steps (16 bytes per row = K / 32 for 512 K): 8 - 12 LDS instructions per window instead of 48
+    pub wsc: bool,
     /// K rotation (cluster kernels): the tile's K slices are visited from a per-cluster start (physical K offset = (logical + rot) mod K): the clusters of a row / column no longer request the same A / B slice at the same time
     /// (L2 tag stalls of the lockstep requests); (rot in K elements, K) of the workgroup, constant over its tiles and equal in a whole cluster
     pub krot: Option<(ValueId, ValueId)>,
@@ -266,10 +273,10 @@ impl TdmF4Body {
         if do_b {
             rb.write(b, |b| b.tensor_load_to_lds(Opnd::Val(g0b), Opnd::Val(g1b), None, cp));
         }
-        if do_a {
+        if do_a && !self.noscale {
             rsa.write(b, |b| b.tensor_load_to_lds(Opnd::Val(g0sa), Opnd::Val(g1sa), None, cps));
         }
-        if do_b {
+        if do_b && !self.noscale {
             rsb.write(b, |b| b.tensor_load_to_lds(Opnd::Val(g0sb), Opnd::Val(g1sb), None, cps));
         }
         if let Some(t0) = stamp_t0 {
@@ -464,7 +471,7 @@ impl PipeBody for TdmF4Body {
         }
         let (a_s, b_s, sa_s, sb_s) = (self.a.clone(), self.b.clone(), self.sa.clone(), self.sb.clone());
         let (ra, rb, rsa, rsb) = (a_s.at(&t.cur), b_s.at(&t.cur), sa_s.at(&t.cur), sb_s.at(&t.cur));
-        let (perm_c, scale_shuf_c, pre3_c) = (self.perm, self.scale_shuf, self.pre3);
+        let (perm_c, scale_shuf_c, pre3_c, row1_c, noscale_c, wsc_c) = (self.perm, self.scale_shuf, self.pre3, self.row1, self.noscale, self.wsc);
         let sb_static: Option<[ValueId; 4]> = match t.cur.slot {
             Opnd::I32(k) if (k as usize) < self.slot_bases.len() => Some(self.slot_bases[k as usize]),
             _ => None,
@@ -479,6 +486,28 @@ impl PipeBody for TdmF4Body {
             fb: Vec<Opnd>,
             sb: Vec<Opnd>,
         }
+        let wsc_v: Option<(Vec<ValueId>, Vec<ValueId>)> = if wsc_c && !noscale_c {
+            assert!(!scale_shuf_c && sh.ks == 4, "wide scale loads: row-major scales, 512-K slots");
+            let mut sa4: Vec<ValueId> = Vec::new();
+            let mut sb4: Vec<ValueId> = Vec::new();
+            rsa.read(b, |b| {
+                for i in 0..sh.tm {
+                    let addr = b.bind_i32((match sb_static { Some(v) => ev(v[2]), None => rsa.base() + ev(sabase) }) + i * 32 * srow_bytes);
+                    sa4.push(b.load_lds_b128(addr));
+                }
+            });
+            rsb.read(b, |b| {
+                let n = if row1_c { sh.tn / 2 } else { sh.tn };
+                for p in 0..n {
+                    let step = if row1_c { 32 } else { 16 };
+                    let addr = b.bind_i32((match sb_static { Some(v) => ev(v[3]), None => rsb.base() + ev(sbbase) }) + p * step * srow_bytes);
+                    sb4.push(b.load_lds_b128(addr));
+                }
+            });
+            Some((sa4, sb4))
+        } else {
+            None
+        };
         let load = |b: &mut FnBuilder, s: i32| -> Frags {
             let mut f = Frags { fa: Vec::new(), sa: Vec::new(), fb: Vec::new(), sb: Vec::new() };
             ra.read(b, |b| {
@@ -493,6 +522,24 @@ impl PipeBody for TdmF4Body {
                     f.fa.push(Opnd::Val(b.frag_cat(&parts)));
                 }
             });
+            if noscale_c {
+                let c = b.c_i32(0x7f7f_7f7f);
+                for _ in 0..sh.tm {
+                    f.sa.push(Opnd::Val(c));
+                }
+                for _ in 0..sh.tn {
+                    f.sb.push(Opnd::Val(c));
+                }
+            }
+            if let Some((sa4, sb4)) = &wsc_v {
+                for &v in sa4 {
+                    f.sa.push(Opnd::Val(b.frag_slice(Opnd::Val(v), s as u8, 1)));
+                }
+                for &v in sb4 {
+                    f.sb.push(Opnd::Val(b.frag_slice(Opnd::Val(v), s as u8, 1)));
+                }
+            }
+            if !noscale_c && wsc_v.is_none() {
             rsa.read(b, |b| {
                 for i in 0..sh.tm {
                     let st = if scale_shuf_c { 128 * s } else { 4 * s };
@@ -500,6 +547,7 @@ impl PipeBody for TdmF4Body {
                     f.sa.push(Opnd::Val(b.load_lds_b32(addr)));
                 }
             });
+            }
             rb.read(b, |b| {
                 for j in 0..sh.tn {
                     let mut parts: Vec<Opnd> = Vec::new();
@@ -510,14 +558,24 @@ impl PipeBody for TdmF4Body {
                     f.fb.push(Opnd::Val(b.frag_cat(&parts)));
                 }
             });
+            if !noscale_c && wsc_v.is_none() {
             rsb.read(b, |b| {
+                if row1_c {
+                    for p in 0..sh.tn / 2 {
+                        let st = if scale_shuf_c { 128 * s } else { 4 * s };
+                        let addr = b.bind_i32((match sb_static { Some(v) => ev(v[3]), None => rsb.base() + ev(sbbase) }) + p * 32 * srow_bytes + st);
+                        f.sb.push(Opnd::Val(b.load_lds_b32(addr)));
+                    }
+                } else {
                 for j in 0..sh.tn {
                     // preshuffled: B block j covers rows 16 j .. of the 32-row block j / 2 (lanes m at 16 (j % 2) + m)
                     let (jt, st) = if scale_shuf_c { ((j / 2) * 32 * srow_bytes + (j % 2) * 64, 128 * s) } else { (j * 16 * srow_bytes, 4 * s) };
                     let addr = b.bind_i32((match sb_static { Some(v) => ev(v[3]), None => rsb.base() + ev(sbbase) }) + jt + st);
                     f.sb.push(Opnd::Val(b.load_lds_b32(addr)));
                 }
+                }
             });
+            }
             f
         };
         // software pipeline inside the window: the loads of sub-step s + 1 are issued before the WMMAs of s
@@ -569,7 +627,7 @@ impl PipeBody for TdmF4Body {
             }
             for (i, j) in order {
                 let acc = self.acc[(i * sh.tn + j) as usize];
-                let d = b.wmma_scaled(WmmaKind::ScaleF4_32x16x128, cur.fa[i as usize], cur.fb[j as usize], Some(Opnd::Var(acc)), WmmaScale { sa: cur.sa[i as usize], sb: cur.sb[j as usize], b_row1: false });
+                let d = b.wmma_scaled(WmmaKind::ScaleF4_32x16x128, cur.fa[i as usize], cur.fb[j as usize], Some(Opnd::Var(acc)), WmmaScale { sa: cur.sa[i as usize], sb: cur.sb[if row1_c { (j / 2) as usize } else { j as usize }], b_row1: row1_c && j % 2 == 1 });
                 b.set_var(acc, Opnd::Val(d));
             }
             if s == 0 {
