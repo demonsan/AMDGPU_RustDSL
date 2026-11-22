@@ -1269,7 +1269,11 @@ pub fn gemm_tdm_stage_f4_ring(name: &str, sh: F4Shape, coop: bool, grouped: bool
     assert!(sh.ks.count_ones() == 1, "ks a power of two");
     let nkv = b.bind_i32(ev(ksplit).lshr(lgk));
     let kdiv = 128 * sh.ks as i64 * splitk.max(1) as i64;
-    b.assume_trusted(nkv, Ext::c(1), Ext::ka(40).ceil_div(kdiv), "nkv = K / (128 ks S) >= 1 (a K that is a multiple of the slot's K times the split count)");
+    if splitk > 0 {
+        b.assume_trusted(nkv, Ext::c(1), Ext::ka(40).ceil_div(kdiv), "nkv = K / (128 ks S) >= 1 (a K that is a multiple of the slot's K times the split count)");
+    } else {
+        b.assume_trusted(nkv, Ext::c(1), Ext::ka(40).ceil_div(kdiv), "nkv = K / (128 ks) >= 1 (a K that is a multiple of the slot's K)");
+    }
     let mut pipe = Pipeline::new(Cadence::OneWindow, nkv, ksplit, 128 * sh.ks, Ext::ka(40).ceil_div(kdiv));
     pipe.slots = ring.slots;
     pipe.lazy_prologue = ring.lazy;
