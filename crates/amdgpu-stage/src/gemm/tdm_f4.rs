@@ -162,6 +162,9 @@ pub struct TdmF4Body {
     pub pre3: bool,
     /// cache-policy `th` of the operand loads and of the scale loads (0 = default; the vendor kernel uses 2 and 5 on its two kinds of loads)
     pub th_data: u8,
+    /// K rotation (cluster kernels): the tile's K slices are visited from a per-cluster start (physical K offset = (logical + rot) mod K): the clusters of a row / column no longer request the same A / B slice at the same time
+    /// (L2 tag stalls of the lockstep requests); (rot in K elements, K) of the workgroup, constant over its tiles and equal in a whole cluster
+    pub krot: Option<(ValueId, ValueId)>,
     pub th_scale: u8,
     pub dov_stores: i32,
     pub first_win: Option<(ValueId, ValueId)>,
@@ -222,6 +225,17 @@ impl TdmF4Body {
             (true, Role::B) => (false, true),
             _ => (true, true),
         };
+        let key0 = &(if let Some((r, kk)) = self.krot {
+            let kv = b.bind_i32(key0.clone());
+            let s = b.add_i32(Opnd::Val(kv), Opnd::Val(r));
+            let c = b.bind_cond(ev(s).lt(ev(kk)));
+            let negk = b.let_(Op::MulI32(Opnd::Val(kk), Opnd::I32(-1)));
+            let d = b.add_i32(Opnd::Val(s), Opnd::Val(negk));
+            let w = b.let_(Op::Select { ty: DType::I32, cond: Opnd::Val(c), a: Opnd::Val(s), b: Opnd::Val(d) });
+            ev(w)
+        } else {
+            key0.clone()
+        });
         // `key0`: the K element offset of the tile (tile_rows = 128: tile << 7); bytes of an fp4 row: / 2; of a scale row: / 32
         let kb = b.bind_i32(key0.clone().lshr(1));
         // the scales' K byte offset: K / 32 bytes per row, or (preshuffled) K / 128 tiles of 128 bytes = K bytes
