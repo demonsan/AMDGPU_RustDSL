@@ -614,6 +614,11 @@ pub fn mla_g1250_qh16_ws2X() -> Function {
     with_mode2(with_vopd(mla_ws_with("mla_g1250_qh16_ws2X", true, WS2_BITS | (1u64 << 42), false)))
 }
 
+/// the fused KV split on top of the current `_ws` (mode 2, ralru, the lean / last-page-apart form, the padded merge); for B below the CU count
+pub fn mla_g1250_qh16_wskfN() -> Function {
+    with_split_abi(with_mode2(with_vopd(mla_ws_with("mla_g1250_qh16_wskfN", false, 64 | 32 | 524288 | 16384 | 65536 | 256 | 1073741824, false))), 2, 16)
+}
+
 pub fn mla_g1250_qh16_wsbm() -> Function {
     mla_ws_with("mla_g1250_qh16_wsbm", false, 1, false)
 }
