@@ -639,6 +639,10 @@ pub fn mla_g1250_qh16_ws2P2() -> Function {
     with_mode2(with_vopd(mla_ws_with("mla_g1250_qh16_ws2P2", true, WS2_BITS | (1u64 << 47), false)))
 }
 
+pub fn mla_g1250_qh16_wsV() -> Function {
+    with_mode2(with_vopd(mla_ws_with("mla_g1250_qh16_wsV", false, 64 | 256 | 16384 | 65536 | 131072 | 1073741824 | 2147483648 | (1u64 << 32) | (1u64 << 41) | (1u64 << 48), false)))
+}
+
 pub fn mla_g1250_qh16_wsbm() -> Function {
     mla_ws_with("mla_g1250_qh16_wsbm", false, 1, false)
 }
@@ -1088,6 +1092,74 @@ fn mla_ws_with(name: &str, dsplit: bool, branchless: u64, pipe: bool) -> Functio
     let soft = |b: &mut FnBuilder, svals: &[ValueId], page: ValueId| -> (ValueId, ValueId, ValueId, ValueId) {
         // valid tokens of this page (>= 64 except on the sequence's last page)
         let tok_lim = b.bind_i32(ev(ctx) - (ev(page) << 6));
+        if lean && branchless & (1u64 << 48) != 0 {
+            // (bit 48) packed lean softmax: the max on the raw (masked) scores (scale > 0), the exponents as x * scale - m by one
+            // v_pk_fma_f32 per pair, the sums by a v_pk_add_f32 tree
+            let mut x: Vec<ValueId> = Vec::with_capacity(32);
+            for j in 0..4 {
+                for r in 0..8u8 {
+                    let si = b.frag_slice(Opnd::Val(svals[j]), r, 1);
+                    let sf = f32_of(b, si);
+                    if masked_now.get() {
+                        let tk = b.bind_i32(ev(g) * 8 + (16 * j as i32 + r as i32));
+                        let ok = b.cmp(CmpPred::Lt, CmpTy::I32, tk, tok_lim);
+                        x.push(b.let_(Op::Select { ty: DType::F32, cond: Opnd::Val(ok), a: Opnd::Val(sf), b: Opnd::Val(neg) }));
+                    } else {
+                        x.push(sf);
+                    }
+                }
+            }
+            let mut mx = b.max3_f32(x[0], x[1], x[2]);
+            let mut r = 3;
+            while r + 1 < 32 {
+                mx = b.max3_f32(mx, x[r], x[r + 1]);
+                r += 2;
+            }
+            if r < 32 {
+                mx = b.max_f32(mx, x[r]);
+            }
+            let sw = b.let_(Op::Permlane16Swap { a: Opnd::Val(mx), b: Opnd::Val(mx) });
+            let s0 = b.frag_slice(Opnd::Val(sw), 0, 1);
+            let s1 = b.frag_slice(Opnd::Val(sw), 1, 1);
+            let s0f = f32_of(b, s0);
+            let s1f = f32_of(b, s1);
+            let pm_raw = b.max_f32(s0f, s1f);
+            let pm = b.mul_f32(pm_raw, cscale);
+            let m_new = b.max_f32(Opnd::Var(vm), pm);
+            let dm = b.sub_f32(Opnd::Var(vm), m_new);
+            let alpha = b.exp2_f32(dm);
+            let sc2 = b.frag2_dup(cscale);
+            let nm = b.neg_f32(m_new);
+            let nm2 = b.frag2_dup(nm);
+            let dp: Vec<ValueId> = (0..16)
+                .map(|k| {
+                    let pair = b.frag_cat(&[Opnd::Val(x[2 * k]), Opnd::Val(x[2 * k + 1])]);
+                    b.pk_fma_f32(pair, sc2, nm2)
+                })
+                .collect();
+            let mut p: Vec<ValueId> = Vec::with_capacity(32);
+            for k in 0..16 {
+                for h in 0..2u8 {
+                    let e = b.frag_slice(Opnd::Val(dp[k]), h, 1);
+                    let ef = f32_of(b, e);
+                    p.push(b.exp2_f32(ef));
+                }
+            }
+            let mut pairs: Vec<ValueId> = (0..16).map(|k| b.frag_cat(&[Opnd::Val(p[2 * k]), Opnd::Val(p[2 * k + 1])])).collect();
+            while pairs.len() > 1 {
+                pairs = (0..pairs.len() / 2).map(|k| b.pk_add_f32(pairs[2 * k], pairs[2 * k + 1])).collect();
+            }
+            let q0 = b.frag_slice(Opnd::Val(pairs[0]), 0, 1);
+            let q1 = b.frag_slice(Opnd::Val(pairs[0]), 1, 1);
+            let q0f = f32_of(b, q0);
+            let q1f = f32_of(b, q1);
+            let ps = b.add_f32(q0f, q1f);
+            let la = b.mul_f32(Opnd::Var(vl), alpha);
+            let lsum = b.add_f32(la, ps);
+            let parts: Vec<Opnd> = (0..8).map(|k| Opnd::Val(b.cvt_pk_fp8x4_f32(p[4 * k], p[4 * k + 1], p[4 * k + 2], p[4 * k + 3]))).collect();
+            let pa = b.frag_cat(&parts);
+            return (pa, alpha, m_new, lsum);
+        }
         if lean {
             let mut x: Vec<ValueId> = Vec::with_capacity(32);
             for j in 0..4 {
