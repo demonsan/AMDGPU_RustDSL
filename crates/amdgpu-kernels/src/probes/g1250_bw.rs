@@ -4,8 +4,8 @@
 //! * `probe_g1250_bw_load`: 256 work-items, per loop iteration four coalesced `global_load_b128` per work-item (16 KiB per workgroup and
 //!   iteration), the four dwords of every load XOR-folded into a per-lane digest. Kernargs: src @0, out @8 (u32 per work-item), iters @16.
 //! * `probe_g1250_bw_tdm`: one wave, a ring of `SLOTS` LDS slots of one 16 KiB tensor row each; per iteration one `tensor_load_to_lds`
-//!   of the next row into the next slot with up to `SLOTS - 1` loads in flight; the digest XOR-folds one dword per lane of each row
-//!   after it lands. Kernargs: src @0, out @8 (u32 per lane), iters @16.
+//!   of the next row into the next slot with up to `SLOTS - 1` loads in flight; the digest XOR-folds dword lane of every row after it
+//!   lands. Kernargs: src @0, out @8 (u32 per lane), iters @16 (>= SLOTS).
 //!
 //! Workgroup w reads bytes [w * iters * 16 KiB, (w + 1) * iters * 16 KiB) of `src` (the host sizes `src` = grid x iters x 16 KiB).
 
@@ -69,7 +69,7 @@ pub fn probe_g1250_bw_tdm() -> Function {
     b.arg("src", DType::Ptr, 0, 8);
     b.arg("out", DType::Ptr, 8, 8);
     b.arg("iters", DType::I32, 16, 4);
-    b.sym_range("ITERS", 1, 1 << 12);
+    b.sym_range("ITERS", SLOTS as i64, 1 << 12);
     b.ka_is(16, Ext::sym("ITERS"));
     b.arg_tensor("src", Ext::grid_x() * Ext::sym("ITERS") * Ext::c(ROW as i64));
     b.arg_tensor("out", Ext::grid_x() * Ext::c(128));
@@ -97,7 +97,10 @@ pub fn probe_g1250_bw_tdm() -> Function {
     let old = b.bind_i32((varx(it) + 1) & (SLOTS - 1));
     let ra = b.bind_i32(ev(old) * ROW + ev(tid) * 4);
     let x = b.load_lds(ra, MemTy::B32);
-    let y = b.let_(Op::XorI32(Opnd::Var(dig), Opnd::Val(x)));
+    // (the first SLOTS - 1 iterations have no landed row yet)
+    let ready = b.cmp(CmpPred::Ge, CmpTy::I32, Opnd::Var(it), Opnd::I32(SLOTS - 1));
+    let xs = b.let_(Op::Select { ty: DType::I32, cond: Opnd::Val(ready), a: Opnd::Val(x), b: Opnd::I32(0) });
+    let y = b.let_(Op::XorI32(Opnd::Var(dig), Opnd::Val(xs)));
     b.set_var(dig, Opnd::Val(y));
     let tn = b.bind_i32(varx(it) + 1);
     b.set_var(it, Opnd::Val(tn));
@@ -105,8 +108,18 @@ pub fn probe_g1250_bw_tdm() -> Function {
     b.break_if(fin);
     b.end_loop();
     b.wait_tensor(0);
+    // the last SLOTS - 1 rows (iters - 3 .. iters - 1)
+    let mut d = Opnd::Var(dig);
+    for j in 1..SLOTS {
+        let r = b.bind_i32(ev(iters) - j);
+        let s = b.bind_i32(ev(r) & (SLOTS - 1));
+        let a = b.bind_i32(ev(s) * ROW + ev(tid) * 4);
+        let x = b.load_lds(a, MemTy::B32);
+        let y = b.let_(Op::XorI32(d, Opnd::Val(x)));
+        d = Opnd::Val(y);
+    }
     let o = b.bind_i32(ev(wg) * 128 + ev(tid) * 4);
     let qo = b.let_(Op::PtrAdd { base: Opnd::Val(po), byte_off: Opnd::Val(o) });
-    b.store_global(qo, 0, Opnd::Var(dig), MemTy::B32, false);
+    b.store_global(qo, 0, d, MemTy::B32, false);
     b.finish()
 }
