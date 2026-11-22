@@ -261,7 +261,8 @@ pub fn probe_g1250_bw_pagew(hex: &str) -> Option<Function> {
     let nt = if split { 72 } else { 144 };
     // (batches of 8 / 16 loads issued before any is consumed, as the MLA's fragment loads are: the reads are not one latency chain)
     let mut reads = |b: &mut FnBuilder, j: &mut Opnd, global: bool, gbase: Option<ValueId>, tr: bool, n: i32| {
-        let (stride, lanew, batch) = if tr { (256, 8, 16) } else { (512, 16, 8) };
+        // (global reads: the whole set in flight at once - HBM latency needs depth, the VGPRs have room at one wave per SIMD)
+        let (stride, lanew, batch) = if tr { (256, 8, if global { n as usize } else { 16 }) } else { (512, 16, if global { n as usize } else { 8 }) };
         let base = match gbase {
             Some(g) => b.bind_i32(ev(g) + ev(lane) * lanew),
             None => b.bind_i32(ev(prev) + ev(lane) * lanew),
