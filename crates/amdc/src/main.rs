@@ -279,8 +279,30 @@ fn mir_table_report_cmd(args: &[String]) -> ExitCode {
     ExitCode::SUCCESS
 }
 
+/// A wall-clock guard for the single-kernel commands (`emit`, `co`, `check`, `gpu-verify`, `print-ir`): a runaway compile (a
+/// non-terminating analysis, an exploding unroll) on a shared node ends with a clean error instead of holding CPU / memory.
+/// `AMDC_TIME_LIMIT=<seconds>` (default 900; 0 = off). Whole-registry commands (manifests, scans) are not limited.
+fn arm_time_limit(cmd: &str) {
+    if !matches!(cmd, "emit" | "co" | "check" | "gpu-verify" | "print-ir") {
+        return;
+    }
+    let limit: u64 = env::var("AMDC_TIME_LIMIT").ok().and_then(|v| v.parse().ok()).unwrap_or(900);
+    if limit == 0 {
+        return;
+    }
+    let cmd = cmd.to_string();
+    std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_secs(limit));
+        eprintln!("amdc {cmd}: exceeded the time limit of {limit} s (AMDC_TIME_LIMIT): aborting (a runaway compile: report the kernel)");
+        std::process::exit(124);
+    });
+}
+
 fn main() -> ExitCode {
     let args: Vec<String> = env::args().skip(1).collect();
+    if let Some(c) = args.first() {
+        arm_time_limit(c);
+    }
     if args.is_empty() {
         usage();
         return ExitCode::from(2);
