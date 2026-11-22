@@ -108,6 +108,25 @@ counter extents); `g1250_mla_host` refuses a mismatched launch before any alloca
 
 Dispatch rule (2026-11-21, mode 2 + ralru): 1 page per sequence -> `_ws4`; 2 .. 7 -> `_ws2`; 8 and more -> `_ws`.
 
+#### Large shapes: the bandwidth plateau, 2026-11-22 write-up
+
+Achieved KV read bandwidth (590 B / token) of `_ws` on node3: 128 x 8192 12.9 TB/s, 256 x 8192 14.0 .. 14.7, 512 x 8192 14.3 .. 14.7,
+512 x 16384 14.8; the vendor 11.2 / 14.1 / 14.4 / 14.5 (the same plateau; we are 0 .. 14 % faster in time). Roofs on node3: vector loads
+15.1 TB/s, TDM streaming 18.5 TB/s (4 GiB; backend's `probe_g1250_bw_*`, docs/mi450-nodes.md section 7); our exact page op (36 864 B,
+pad, 1 in flight per wave, 1 WG / CU) alone streams at 18.2 .. 18.9.
+- Not the cause (each measured): page order (`SEQ_PAGES=1`: +-1 %), CU count at B < 256 (a fused KV split on today's form, `_wskfN`,
+  loses everywhere), the op shape / pad / occupancy (the page-op probe hits the roof), work-group boundaries (a loads-only deletion of
+  `_ws`, `dlo`: 17.3 .. 18.5 TB/s with the same prologue / merge / rounds), issue timing (the next page staged right after the slot's
+  last V read, `_wsE2`: +-0; before the S WMMAs, `_wsE3`: +0.5 .. +2.9 %), the clock / power (amd-smi: the same ~2.24 GHz gfx clock and
+  ~1.21 kW socket power for `_ws`, the vendor and the pure stream).
+- The cause: LDS-port contention between the TDM's writes of the landing page and the fragment reads of the page being computed
+  (backend's page stream + synthetic work, same occupancy: WMMA alone -2 %, 36 KiB of LDS reads per page -12 %, our b128 + tr8 + WMMA
+  mix -17 % = 15.7 TB/s). Per page per work-group we and the vendor read the same LDS bytes (68 vs 72.8 KB) and issue the same WMMAs
+  (68) and exps (33 / 32); our VALU is 2.6x the vendor's but does not set the plateau.
+- The one structural idea left, re-using the K-nope fragments as V (MLA's V is the first 512 dims of the same KV row: 32 of the 68 KB
+  re-read), needs an in-register byte transpose; backend's probe with 400 permutes per page lands at the same 15.7 TB/s (the permutes
+  cost the stream as much as the tr8 reads), so it is not pursued. Large shapes: done.
+
 #### Short sequences (1 .. 6 pages), 2026-11-21 write-up
 
 The floor on node3: an empty kernel with the MLA ABI runs at 2.7 .. 2.9 us per back-to-back launch; the vendor's 1 .. 2-page MLA is at
