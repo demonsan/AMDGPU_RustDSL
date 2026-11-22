@@ -155,6 +155,10 @@ Did not help (all measured, opt-in or dropped): cluster multicast on the 256-K k
 a 4-slot ring, a tile-order swizzle, a lazy prologue, instruction prefetch, a 256 x 128 tile, tile staggering (+5 % at 4096^3, -2 % at 8192^3), the persistent grid (+0.5 %), and the operand
 swap with a bf16 epilogue (direct stores or a conflict-free staged tile): same or longer epilogue, 12 % slower window. Details: [`mxfp4-gemm-gfx1250-plan.md`](mxfp4-gemm-gfx1250-plan.md).
 
+**MXFP4 GEMM, current (2026-11-22; supersedes the table above):** the persistent 4 x 4 cluster kernel with the carried first stage (PCC) reaches **10.4 PF/s at 8192^3 (1.18 x the vendor's time)**, 10.1 PF/s at 16384^2 x 8192 (1.28 x),
+and 128 x 128 / 256 x 128 tiles for the 256-tile outputs (2048^3: 5.34 us, **0.93 x the vendor's 5.75 us**; 4096 x 2048 x 2048 1.09 x). Selection: `g1250_gemm_dispatch::choose`; paired table, measured dead ends and remaining gaps (mid-range 1.35 - 1.40 x:
+per-tile fixed cost) in [`mxfp4-gemm-gfx1250-plan.md`](mxfp4-gemm-gfx1250-plan.md) "Consolidated state".
+
 ## 5. Optimisation log (MLA; what helped, what did not, and why)
 
 The MXFP4 GEMM's log is in §4 above. A common lesson of both: LDS bank conflicts from row strides that are multiples of the bank width

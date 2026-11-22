@@ -1,0 +1,81 @@
+//! Kernel selection for the gfx1250 MXFP4 GEMM (C[M][N] f32 = A[M][K] x B[N][K]^T, fp4 operands with E8M0 block-32 scales) from the output / K shape.
+//! The rules are the measured dispatch table of docs/mxfp4-gemm-gfx1250-plan.md (node3, 2026-11-20 .. 22, paired against the vendor f4gemm); every choice
+//! names a kernel that satisfies its own launch contract for the shape (tile divisibility, the cluster grid, K slots), so a host following `choose` never
+//! trips a LAUNCH-REFUSED.
+
+/// One dispatch decision: the kernel, its workgroup tile (the host's `BM BN` arguments), the cluster launch shape and the host options it needs.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct F4Choice {
+    pub kernel: &'static str,
+    /// the workgroup tile (rows of A, rows of B) and threads per workgroup: the host arguments `BM BN THREADS`
+    pub block: (i32, i32, i32),
+    /// work-groups per cluster (x, y) the launch must use (`CLUSTER=cx,cy`), None = no cluster
+    pub cluster: Option<(i32, i32)>,
+    /// persistent grid (host `PERSIST` default = min(256, tiles); the carried first stage needs K = an even number of 512-K slots)
+    pub persistent: bool,
+}
+
+const D: &str = "gemm_g1250_tdm_stage_f4_256x256_ks4_s2_epit_roles";
+const M4: &str = "gemm_g1250_tdm_stage_f4_256x256_ks4_s2_epit_roles_c4x4_lock";
+const PCC: &str = "gemm_g1250_tdm_stage_f4_256x256_ks4_s2_epit_roles_c4x4_lock_persist_carry";
+const T128: &str = "gemm_g1250_tdm_stage_f4_128x128_ks4_s2_epit_roles";
+const T256X128: &str = "gemm_g1250_tdm_stage_f4_256x128_ks4_s2_epit_roles_c4x4_lock";
+
+/// The kernel for an M x N x K GEMM, or None when no kernel of the family accepts the shape (M, N multiples of 128 / 256, K a multiple of 512).
+pub fn choose(m: i64, n: i64, k: i64) -> Option<F4Choice> {
+    if m <= 0 || n <= 0 || k <= 0 || k % 512 != 0 {
+        return None;
+    }
+    let tiles = |bm: i64, bn: i64| if m % bm == 0 && n % bn == 0 { Some((m / bm) * (n / bn)) } else { None };
+    // exactly one tile per CU of a smaller tile shape: the fixed cost (prologue / epilogue) dominates and a tile that fills the 256 CUs wins
+    if tiles(128, 128) == Some(256) {
+        return Some(F4Choice { kernel: T128, block: (128, 128, 128), cluster: None, persistent: false });
+    }
+    if tiles(256, 128) == Some(256) && (m / 256) % 4 == 0 && (n / 128) % 4 == 0 {
+        return Some(F4Choice { kernel: T256X128, block: (256, 128, 128), cluster: Some((4, 4)), persistent: false });
+    }
+    if let Some(t) = tiles(256, 256) {
+        let grid4 = (m / 256) % 4 == 0 && (n / 256) % 4 == 0;
+        // many tiles: the persistent 4 x 4 multicast kernel with the carried first stage
+        if t >= 256 && grid4 && k % 1024 == 0 && k >= 2048 {
+            return Some(F4Choice { kernel: PCC, block: (256, 256, 128), cluster: Some((4, 4)), persistent: true });
+        }
+        // one 256 x 256 tile per CU with a K the carry does not accept: the multicast kernel without it
+        if t == 256 && grid4 && k % 1024 != 0 {
+            return Some(F4Choice { kernel: M4, block: (256, 256, 128), cluster: Some((4, 4)), persistent: false });
+        }
+        return Some(F4Choice { kernel: D, block: (256, 256, 128), cluster: None, persistent: false });
+    }
+    None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_dispatch_table() {
+        // 256 tiles of 128 x 128
+        assert_eq!(choose(2048, 2048, 2048).unwrap().kernel, T128);
+        assert_eq!(choose(1024, 4096, 1024).unwrap().kernel, T128);
+        assert_eq!(choose(4096, 1024, 8192).unwrap().kernel, T128);
+        // 256 tiles of 256 x 128
+        let c = choose(4096, 2048, 2048).unwrap();
+        assert_eq!((c.kernel, c.cluster), (T256X128, Some((4, 4))));
+        assert_eq!(choose(2048, 4096, 4096).unwrap().kernel, T256X128);
+        // 256 or more 256 x 256 tiles on a 4 x 4 grid: PCC
+        assert_eq!(choose(4096, 4096, 4096).unwrap().kernel, PCC);
+        assert_eq!(choose(8192, 8192, 8192).unwrap().kernel, PCC);
+        assert_eq!(choose(16384, 16384, 2048).unwrap().kernel, PCC);
+        assert!(choose(8192, 8192, 8192).unwrap().persistent);
+        // one tile per CU, K not a multiple of 1024: the multicast kernel without the carry; K = 1024 / 1536: likewise
+        assert_eq!(choose(4096, 4096, 1536).unwrap().kernel, M4);
+        assert_eq!(choose(4096, 4096, 1024).unwrap().kernel, D);   // (a multiple of 1024 below 2048: the carry needs >= 4 slots)
+        // everything else
+        assert_eq!(choose(3072, 3072, 2048).unwrap().kernel, D);
+        assert_eq!(choose(5120, 5120, 2048).unwrap().kernel, D);
+        // contracts: K a multiple of 512, tile divisibility
+        assert!(choose(4096, 4096, 1000).is_none());
+        assert!(choose(1000, 4096, 2048).is_none());
+    }
+}
