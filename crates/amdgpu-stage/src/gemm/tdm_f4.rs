@@ -172,6 +172,9 @@ pub struct TdmF4Body {
     pub xpipe: bool,
     /// timing-only ablation of `xpipe`: the next window's fragments are loaded but not carried (wrong results): measures the window without the copies
     pub xnocopy: bool,
+    /// timing-only ablations of the xpipe window (wrong results): xnowmma = no WMMAs, xnoload = the next set is the current one (no fragment loads)
+    pub xnowmma: bool,
+    pub xnoload: bool,
     /// `xpipe` with two static fragment sets (`Pipeline::pair`): set 0 = the loop variables, set 1 = values handed from the even window to the odd one: no copies
     pub xpair: bool,
     pub xpar: u8,
@@ -736,7 +739,12 @@ impl PipeBody for TdmF4Body {
                     sb: (nfa + nsa_ + nfb..xvars.len()).map(|k| Opnd::Var(xvars[k])).collect(),
                 }
             };
+            let xnowmma = self.xnowmma;
+            let xnoload = self.xnoload;
             let wm = |b: &mut FnBuilder, i: i32, j: i32| {
+                if xnowmma {
+                    return;
+                }
                 let acc = accs[(i * sh.tn + j) as usize];
                 let d = b.wmma_scaled(WmmaKind::ScaleF4_32x16x128, cur.fa[i as usize], cur.fb[j as usize], Some(Opnd::Var(acc)), WmmaScale { sa: cur.sa[i as usize], sb: cur.sb[if row1_c { (j / 2) as usize } else { j as usize }], b_row1: row1_c && j % 2 == 1 });
                 b.set_var(acc, Opnd::Val(d));
@@ -755,7 +763,13 @@ impl PipeBody for TdmF4Body {
             b.barrier_signal(-3);
             b.end_if();
             b.weave_region("window", |b| {
-                let next = if staged { Some(load_next(b, 0)) } else { None };
+                let next = if !staged {
+                    None
+                } else if xnoload {
+                    Some(Frags { fa: cur.fa.clone(), sa: cur.sa.clone(), fb: cur.fb.clone(), sb: cur.sb.clone() })
+                } else {
+                    Some(load_next(b, 0))
+                };
                 for i in 1..sh.tm {
                     for j in 0..sh.tn {
                         wm(b, i, j);
