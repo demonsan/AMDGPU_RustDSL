@@ -2350,7 +2350,7 @@ impl Lowerer {
                 Node::If { cond, then, els: None }
                     if opt_on("ifskip") && crate::target::cur().name == "gfx1250" && then.len() == 1 && matches!(then[0], Node::S(Stmt::BarrierSignal { .. })) =>
                 {
-                    let Node::S(Stmt::BarrierSignal { id }) = then[0] else { unreachable!() };
+                    let id = if let Node::S(Stmt::BarrierSignal { id }) = &then[0] { *id } else { 0 };
                     let (on, srcs) = self.lower_condition(*cond, false)?;
                     self.touch(&srcs);
                     // taken = skip: the negation of the condition's predicate
