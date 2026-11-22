@@ -167,3 +167,14 @@ work-item counts, SQ / GUI busy cycles, and L2 / memory traffic (read / write se
   - `GL2C_READ_SECTORS` = 33.55 M = 1 GiB / 32 B;
   - `GL2C_EA_RDREQ` = `GL2C_MISS` = 4.20 M = 1 GiB / 256 B, so **DRAM read bytes = `GL2C_EA_RDREQ` x 256**.
   - Applied to the MLA at 128 x 8192, that is 2.374 M x 256 = 608 MB, the KV stream.
+
+**The MLA's page op at the roof (2026-11-22, `tools/mi450/bw_page.sh`).**
+- **The probe:** `probe_g1250_bw_page` is the `_ws` page load exactly:
+  - one 36 864-byte tile per op (data size 8, 4608 x 1), with the `PageLayout` pad;
+  - one op per wave, 4 waves per workgroup, one load in flight per wave (issue, wait, fold, next).
+- **Variants:** `_nopad` (no pad) and `_1wg` (the `_ws` LDS of 308 736 bytes, so one workgroup and 4 pages in flight per CU).
+- **Results (4 GiB, 2 rounds):** 18.2-18.6 TB/s (pad), 18.3-18.5 (no pad), 18.3-18.7 (one workgroup per CU), against 18.2-18.5 for the 16 KiB-row ring.
+- **Reading:** the op shape, the pad and the MLA's occupancy all reach the DRAM roof. The MLA's 69-79 % comes from the time no page load is in flight (the dependence between a page's consume and the next issue), not from the TDM op.
+- **The PMC skill runtime:** `/data/user/profiling-tool`, the rocprofiler-sdk develop build 1.5.0, run inside the pinned image with deps resolved and PME not armed (unknown).
+  - Its `pmc_collect.py` also reads `SQ_INSTS_VALU` / `SALU` / `LDS` / `SQ_WAVE_CYCLES` = 0 on `probe_g1250_add` (`SQ_WAVES` = 32768, exact).
+  - So the SQ instruction counters are not a runtime matter; PME is the remaining suspect.
