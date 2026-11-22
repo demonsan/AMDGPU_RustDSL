@@ -466,7 +466,8 @@ impl PipeBody for TdmF4Body {
                 let nsb = if self.row1 { tn / 2 } else { tn };
                 let mut v: Vec<(DType, Opnd)> = Vec::new();
                 let z16 = b.let_(Op::FragZero { ty: DType::Frag16 });
-                let z8 = b.let_(Op::FragZero { ty: DType::Frag8 });
+                let z4 = b.let_(Op::FragZero { ty: DType::Frag4 });
+                let z8 = b.frag_cat(&[Opnd::Val(z4), Opnd::Val(z4)]);
                 let z1 = b.c_i32(0);
                 for _ in 0..tm {
                     v.push((DType::Frag16, Opnd::Val(z16)));
