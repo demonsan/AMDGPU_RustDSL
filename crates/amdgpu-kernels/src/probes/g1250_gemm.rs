@@ -499,7 +499,9 @@ pub fn gemm_tdm_stage_f4_skinny(name: &str) -> Function {
     let d: u8 = name.split("_ks4_s").nth(1).and_then(|r| r.split('_').next()).and_then(|r| r.parse().ok()).unwrap_or(8);
     // the activation rows: `64x32` (tm 1), `128x32` (tm 2), `256x32` (tm 4)
     let bm: i32 = name.strip_prefix("exp_gemm_g1250_tdm_stage_f4_").and_then(|r| r.split('x').next()).and_then(|r| r.parse().ok()).unwrap_or(64);
-    gemm_tdm_stage_f4_ring(name, F4Shape { wm: 2, wn: 2, tm: bm / 64, tn: 1, ks: 4, relax: true, cx: 1, cy: 1, bf16: false, lock: false, split: false }, true, false, false, true, RingOpts { slots: d, epilogue_lds: 2, roles: true, lazy: name.contains("_lazy"), scale_shuf: name.contains("_sshuf"), pre3: name.contains("_pre3"), stamps: name.ends_with("_stamps"), ..RingOpts::default() })
+    // the weight rows per workgroup: `<BM>x32` (tn 1), `x64` (tn 2), `x128` (tn 4)
+    let bn: i32 = name.strip_prefix("exp_gemm_g1250_tdm_stage_f4_").and_then(|r| r.split('x').nth(1)).and_then(|r| r.split('_').next()).and_then(|r| r.parse().ok()).unwrap_or(32);
+    gemm_tdm_stage_f4_ring(name, F4Shape { wm: 2, wn: 2, tm: bm / 64, tn: bn / 32, ks: 4, relax: true, cx: 1, cy: 1, bf16: false, lock: false, split: false }, true, false, false, true, RingOpts { slots: d, epilogue_lds: 2, roles: true, lazy: name.contains("_lazy"), scale_shuf: name.contains("_sshuf"), pre3: name.contains("_pre3"), stamps: name.ends_with("_stamps"), ..RingOpts::default() })
 }
 
 /// Experiment (the vendor's structure): 128-K stages (ks 1) in a ring of `s<N>` slots, lockstep 4 x 4 multicast cluster, one barrier per 128 K; `_relax`: the stages after the next one stay in flight at the

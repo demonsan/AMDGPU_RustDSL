@@ -38,7 +38,7 @@ pub fn kernel_by_name_raw(name: &str) -> Option<amdgpu_dsl::Function> {
         }
     }
     // skinny-M experiment (64 x 32 tile, deep ring)
-    for bmp in ["64x32", "128x32", "256x32"] {
+    for bmp in ["64x32", "64x64", "64x128", "128x32", "128x64", "256x32", "256x64"] {
         if let Some(rest) = name.strip_prefix(&format!("exp_gemm_g1250_tdm_stage_f4_{bmp}_ks4_s")) {
             let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
             let tail = &rest[digits.len()..];
