@@ -693,8 +693,8 @@ impl PipeBody for TdmF4Body {
             for (k, o) in f0.fa.iter().chain(f0.sa.iter()).chain(f0.fb.iter()).chain(f0.sb.iter()).enumerate() {
                 b.set_var(self.xvars[k], *o);
             }
-            b.end_if();
-            // the stage barrier of the next stage: our landing wait (the later stages stay in flight), every wave has completed its reads (the fragments of this window), the cluster rendezvous
+            // window 0: the stage 1 rendezvous the steady windows find done (a stage-1 landing wait, the workgroup barrier, the cluster signal and wait)
+            b.begin_if(first);
             b.wait_tensor((if self.roles { 2 } else { 4 }) * (self.depth - 2));
             b.wait_lds(0);
             b.barrier();
@@ -702,6 +702,15 @@ impl PipeBody for TdmF4Body {
             b.barrier_signal(-3);
             b.end_if();
             b.barrier_wait(-3);
+            b.end_if();
+            // the rendezvous of stage t + 2 (landed here: the later stages stay in flight): every wave has completed its reads of this window's fragments (the workgroup barrier), the leader signals the cluster; the
+            // wait is after the WMMAs: the loads below read stage t + 1, confirmed by the previous window's rendezvous, and the slot of stage t - 1 is free everywhere
+            b.wait_tensor((if self.roles { 2 } else { 4 }) * (self.depth - 3));
+            b.wait_lds(0);
+            b.barrier();
+            b.begin_if(Opnd::Val(self.leader));
+            b.barrier_signal(-3);
+            b.end_if();
             let cur = Frags {
                 fa: (0..nfa).map(|k| Opnd::Var(self.xvars[k])).collect(),
                 sa: (nfa..nfa + nsa_).map(|k| Opnd::Var(self.xvars[k])).collect(),
@@ -716,6 +725,7 @@ impl PipeBody for TdmF4Body {
                     b.set_var(acc, Opnd::Val(d));
                 }
             }
+            b.barrier_wait(-3);
             if let Some(n) = next {
                 for (k, o) in n.fa.iter().chain(n.sa.iter()).chain(n.fb.iter()).chain(n.sb.iter()).enumerate() {
                     b.set_var(self.xvars[k], *o);
