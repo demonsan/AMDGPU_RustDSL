@@ -37,6 +37,15 @@ pub fn kernel_by_name_raw(name: &str) -> Option<amdgpu_dsl::Function> {
             return Some(crate::probes::g1250_gemm::gemm_tdm_stage_f4_256x256_ks4_s2_bf16(name, true));
         }
     }
+    // cluster-shape experiments: exp_..._ks4_s2_epit_roles_c<X>x<Y>_lock (X x Y work-groups per cluster, X * Y <= 16)
+    if let Some(shape) = name.strip_prefix("exp_gemm_g1250_tdm_stage_f4_256x256_ks4_s2_epit_roles_c").and_then(|r| r.strip_suffix("_lock")) {
+        let mut it = shape.split('x');
+        if let (Some(x), Some(y)) = (it.next().and_then(|v| v.parse::<i32>().ok()), it.next().and_then(|v| v.parse::<i32>().ok())) {
+            if x >= 1 && y >= 1 && x * y <= 16 && x * y > 1 {
+                return Some(crate::probes::g1250_gemm::gemm_tdm_stage_f4_256x256_ks4_s2_cluster(name, x, y));
+            }
+        }
+    }
     if let Some(rest) = name.strip_prefix("exp_gemm_g1250_tdm_stage_f4_256x256_ks2_c4x4_lock_") {
         if rest == "stamps" || rest == "relax_stamps" || rest == "defer_stamps" {
             return Some(crate::probes::g1250_gemm::gemm_tdm_stage_f4_256x256_ks2_cluster_stamps(name, rest.starts_with("relax")));
