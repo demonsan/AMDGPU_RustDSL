@@ -59,7 +59,7 @@ pub fn choose_bf16_shuffled(m: i64, n: i64, k: i64) -> Option<F4Choice> {
 }
 
 /// bf16 output (the vendor`s output type; the host passes `OUT_BF16=1` and B pre-shuffled, `BPRESHUF=1`, `CLUSTER=4,4`): where it wins over every f32 kernel. The drain of a tile`s f32 C is HBM-write bound when all
-/// CUs finish together (one tile per CU), so halving the bytes pays for the longer staging: 256 x 256 tiles in 144 .. 256 on a 4 x 4 grid, K <= 2048 (4096^2 x 1024: 6.35 us = 0.97 x the vendor, f32 8.7 - 9.4;
+/// CUs finish together (one tile per CU), so halving the bytes pays for the longer staging: 256 x 256 tiles in 144 .. 256 on a 4 x 4 grid, K <= 8192 (node3: 4096^2 x 1024 6.35 us = 0.97 x the vendor, f32 8.7 - 9.4; node4: 4096^2 x K4096 13.2 vs f32 PCC-S 14.6 - 15.1, K 8192 22.4 vs 23.6;
 /// 3072^2 x 2048 8.5 vs 9.2); everything else falls back to the f32 table (`choose`), whose kernels stay faster at more tiles per CU (the drain overlaps the next tile there).
 pub fn choose_bf16(m: i64, n: i64, k: i64) -> Option<F4Choice> {
     if k % 512 != 0 || m <= 0 || n <= 0 {
@@ -67,7 +67,7 @@ pub fn choose_bf16(m: i64, n: i64, k: i64) -> Option<F4Choice> {
     }
     if m % 256 == 0 && n % 256 == 0 && (m / 256) % 4 == 0 && (n / 256) % 4 == 0 {
         let t = (m / 256) * (n / 256);
-        if (144..=256).contains(&t) && k <= 2048 {
+        if (144..=256).contains(&t) && k <= 8192 {
             return Some(F4Choice { kernel: M4_BF16, block: (256, 256, 128), cluster: Some((4, 4)), persistent: false, out_bf16: true, b_preshuffle: 1, scale_shuffle: false });
         }
     }
@@ -143,7 +143,8 @@ mod tests {
         let b = choose_bf16(4096, 4096, 1024).unwrap();
         assert_eq!((b.kernel, b.out_bf16, b.b_preshuffle), (M4_BF16, true, 1));
         assert_eq!(choose_bf16(3072, 3072, 2048).unwrap().kernel, M4_BF16);
-        assert_eq!(choose_bf16(4096, 4096, 4096).unwrap().kernel, PCC);   // many K iterations: the f32 table
+        assert_eq!(choose_bf16(4096, 4096, 4096).unwrap().kernel, M4_BF16);   // one tile per CU: bf16 wins up to K 8192 (the f32 drain is HBM bound)
+        assert_eq!(choose_bf16(8192, 8192, 8192).unwrap().kernel, PCC);   // 1,024 tiles: the drain overlaps the next tile, the f32 table
         assert_eq!(choose_bf16(2048, 2048, 2048).unwrap().kernel, T128);
         // contracts: K a multiple of 512, tile divisibility
         assert!(choose(4096, 4096, 1000).is_none());
