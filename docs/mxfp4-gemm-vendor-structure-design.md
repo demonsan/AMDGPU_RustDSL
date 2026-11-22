@@ -1,0 +1,129 @@
+# MXFP4 GEMM (gfx1250): design for the vendor's loop structure (cross-stage fragment pipeline, 128-K ring, dedicated bf16 staging)
+
+Status: design only (2026-11-22). It follows from the measurements in [`mxfp4-gemm-gfx1250-plan.md`](mxfp4-gemm-gfx1250-plan.md) ("Consolidated state", the deep-ring study)
+and from the static structure of the vendor code object (`tools/vendor_struct.py`, counts only). Decision input: the numbers of section 2; the decision itself is open.
+
+## 1. What the vendor kernel does (static counts + timing on node4 / node3)
+
+| property | vendor `f4gemm_bf16_mxfp4_BpreShuffle_256x256_4x4_ps` | ours (PCC-S) |
+|---|---|---|
+| workgroup | 128 threads = 4 waves, 1 WG per CU, 1,024 VGPRs, 106 SGPRs | same |
+| LDS (descriptor) | 327,680 B (the whole CU) | 294,912 B |
+| stage / barrier granularity | one 128-K sub-step: `s_barrier_wait` every **32 WMMAs** | one 512-K window (128 WMMAs) |
+| tensor ops per stage | 1 per wave, `s_wait_tensorcnt 2` (two stages outstanding), issued right after the barrier | 2 per wave, issued at the window start, drained with `wait_tensor(0)` |
+| fragment reads | groups of **20 `ds_load` (16 b128 + 4 b32) between runs of 8 WMMAs**, continuing ACROSS the stage barrier | bursts of 40 - 80 loads at each sub-step start inside a window; the pipeline restarts at every window |
+| barrier | split: `s_barrier_signal` early, `s_barrier_wait` ~25 instructions later | one full workgroup barrier + one cluster lock wait per window (355 cycles measured) |
+| output | bf16, ~150 KiB of LDS left for staging (170 KiB ring of 5 x 34 KiB stages) | f32; slot 1 of the ring is the staging area |
+| per 512-K iteration, all-in (node4, 8192^3) | **70.86 us / 64 = 1.107 us = ~2.0 - 2.2 k cycles** (incl. prologue / epilogue / transitions) | 2,116 cycles loop only + ~12 k cycles per tile outside the loop |
+
+Per 8192-K tile at the same clock the vendor needs ~32 - 35 k cycles, we need 41 - 46 k: **the vendor's loop is not faster than ours (2.0 - 2.2 k against 2.12 k per 512 K); it hides the prologue and the epilogue (7 - 14 k cycles per tile)**,
+which needs the LDS room of a small-stage ring.
+
+## 2. Measurements that bound the design (node4, stamped, cycles per window)
+
+| variant (M kernel, 4 x 4 cluster) | window | wait | barrier | total per window | per 512 K | loop of an 8192^3 tile |
+|---|---:|---:|---:|---:|---:|---:|
+| ks4 x 2 slots (shipped) | 1,673 | 11 | 355 | 2,116 | 2,116 | 33.7 k |
+| ks2 x 3, lock | 970 | 610 | 269 | 1,925 | 3,850 | 60.9 k |
+| ks2 x 3, relax | 972 | 11 | 261 | 1,320 | 2,640 | 42.1 k |
+| ks2 x 3, relax + split | 1,034 | 11 - 27 | 133 - 192 | 1,254 - 1,328 | 2,510 - 2,660 | 39.9 - 42.2 k |
+| ks2 x 4, relax + split | 1,042 | 11 | 133 | 1,262 | 2,520 | 40.2 k |
+| ks1 x 5, lock | 1,152 | 360 | 269 | 1,857 | 7,430 | 117.9 k |
+| ks1 x 5, relax | 1,154 | 11 | 289 | 1,530 | 6,120 | 97.3 k |
+| ks1 x 5, relax + split | 1,208 | 11 | 121 | 1,416 | 5,660 | 90.0 k |
+| ks1 x 5, relax, **xpipe** (M1, first form: barrier at the window start) | - | - | - | 2,290 | 9,160 | 149 k |
+| ks1 x 5, relax, **xpipe, lagged rendezvous** (signal at the window start, wait after the WMMAs) | - | - | - | 2,250 | 9,000 | 143.8 k |
+| ks1 x 4, relax, **xpipe, lagged rendezvous** | - | - | - | 2,090 | 8,360 | 133.5 k |
+
+Reading: ring depth alone changes nothing (the lock path drains everything); `relax` (depth - 2 stages stay in flight) removes the tensor wait; `split` halves the barrier; but the **window of a one- or two-sub-step stage costs
+1.0 - 1.2 k cycles instead of 0.42 k per sub-step** because the software pipeline of the fragment loads restarts at every stage boundary (loads after the barrier, first WMMA operands exposed). Consequence: smaller stages in the
+present template are 20 % (ks2) to 170 % (ks1) slower per K. A smaller-stage ring is only worth building together with the cross-stage fragment pipeline of section 3.
+
+## 3. Target structure
+
+### 3.1 Loop (per wave, 4 x 8 WMMA blocks per sub-step of 128 K, 32 WMMAs)
+
+```
+state: fragments of sub-step s in registers (A 4 x 16 + B 8 x 8 VGPRs = 128), the loads of sub-step s + 1 partly issued
+for s = 0 .. nsteps-1:                       # one iteration = one 128-K sub-step = one stage
+    group g = 0..3 (8 WMMAs each):
+        issue the 20 ds_loads of group g of sub-step s+1   # 16 b128 fragment pieces + 4 b32 scales (into the second fragment set)
+        8 WMMAs of group g of sub-step s
+    at group 1:  s_wait_tensorcnt(2); s_barrier_signal         # stage s+1 landed (own); every wave of the WG has issued its reads of sub-step s - 1
+    at group 3:  s_barrier_wait; tensor_load stage s + R       # the slot of stage s - 1 is free in every peer once the cluster wait returns
+```
+
+* Register budget: 512 accumulators + 2 fragment sets x (128 + ~12 scales) = ~800 of 1,024. The second set is the "next sub-step" set: the template's `Frags` already has one prefetched set (`load(b, s + 1)`); the new part is that it
+  is carried across the window boundary (the loop state of the pipeline gains two `Frags`).
+* WMMA operand order: A reused across the 8 j blocks (i outer) as today; groups = one i block (8 WMMAs) so a group needs the 4 A fragments of one i and all 8 B fragments: loads of group g of s + 1 interleave with the WMMAs of group g of s.
+* No `s_wait_dscnt` inside a group; one before the group whose fragments it feeds (mode 2 places it).
+
+### 3.2 LDS map (327,680 B)
+
+| region | bytes | |
+|---|---:|---|
+| ring: R = 4 stages x (A 256 x 64 + B 256 x 64 + scales 2 x 1,024) | 4 x 34,816 = 139,264 | pre-shuffled A / B (`pre3`): no padding, conflict-free fragment reads; shuffled scales |
+| bf16 staging: 4 waves x 128 x 128 x 2 B | 131,072 | one region, written once per tile, drained by the tensor stores while the next tile runs |
+| free | ~57 k | |
+
+(R = 5 stages = 174 k leaves 126 k for staging: just short of 128 KiB; R = 4 is the design point, which keeps `wait_tensorcnt 2` + 1 issue slack.)
+
+### 3.3 Barrier / cluster protocol per stage
+
+* Stage s + R is issued after the barrier that follows the last read of the slot of stage s + R - 4... i.e. `slots - 2` stages stay in flight (the `relax` of the experiment).
+* Cluster rendezvous: one `s_barrier_signal -3` per stage by the leader wave after the workgroup barrier; the wait (`-3`) is placed ~25 instructions later (split). Peers drift by at most `slots - 2` stages: the multicast of stage s + R
+  into a peer's slot is safe once the peer's signal for stage s - 1 has been seen (needs the proof of section 5).
+* Tile start: the first R - 1 stages of the next tile are issued during the last R - 1 sub-steps of the current tile (carry of R - 1 stages, today 1).
+
+### 3.4 Epilogue (bf16)
+
+* 256 `v_cvt_pk_bf16_f32` + 64 `ds_store_b128` per wave into the staging region (swap + pre-shuffled B give 16 contiguous columns per lane; the measured 64-column chunk layout, 4 x 4 B bank groups), ~1.2 - 2.3 k cycles;
+* 2 tensor stores per wave from the staging region (`wait_tensor` is NOT issued before the next tile's first stage: the stores only read the staging region and write global memory);
+* the staging region is reused only after the previous tile's stores have read it (one `wait_tensor(2 loads in flight)` per tile, a full tile later).
+
+For f32 output the region would have to be 256 KiB: not supported by this design (the f32 kernel keeps the shipped structure).
+
+## 4. Estimate (cycles per 8192-K tile, node4 clock 1.8 GHz)
+
+| part | today (PCC-S) | design |
+|---|---:|---:|
+| loop (16 x 4 sub-steps) | 33.7 k | 31 - 34 k (barrier 4 x ~100 + pipeline across stages; parity is the target, a loss is the risk) |
+| prologue | 2.1 k (carried: ~0.3 k) | ~0.3 k (R - 1 stages carried) |
+| epilogue exposed | 6 - 10 k | ~1.5 - 2.5 k (staging only) |
+| tile transition | ~1 k | ~0.5 k |
+| **total** | **41 - 46 k** | **34 - 38 k** (vendor 32 - 35 k) |
+
+= PCC-S bf16 8192^3: ~91 us -> ~78 - 84 us on node4 (vendor 71 us), 1.28 x -> 1.1 - 1.18 x. The same shape on node3: 100.9 -> ~88 us. One-tile-per-CU shapes: the prologue is not carried (it is the first tile): gain from the shorter
+epilogue only (~ -1 .. -2 us of 6 - 10).
+
+## 5. Protocol / backend pieces (`amdgpu-tile` GV-TILE-*, `amdgpu-stage::Pipeline`, check.rs)
+
+1. **R-slot ring with static slots in a carried loop:** `Pipeline::iter_static` runs pairs (slots 0 / 1); generalise to R static slots per loop pass (R windows peeled per pass; K a multiple of R sub-steps x 128).
+2. **GV-TILE-CARRY with R - 1 carried stages:** today one carried stage (`persistent_tile_carry`); the verifier must treat the first R - 1 stages of the next tile as in flight at the loop's back edge, with their ring slots owned by the carry,
+   and require the loop's consumer events of the previous tile to be complete for those slots.
+3. **Per-stage cluster rendezvous proof:** GV-1250 multicast rules assume one barrier generation per window; with a split barrier and `slots - 2` stages in flight the rule "a multicast writes a slot only after every peer's signal for the
+   previous reader generation" needs generation counters per slot (or a bound on drift derived from the signal / wait counts).
+4. **Staging region as a private region over a dedicated LDS range** (`LdsPlan::private`) with produce / consume markers per tile and a cross-iteration obligation: the consume (tensor store reading the region) of tile t must complete before
+   the produce of tile t + 1 (one `wait_tensor` of exactly the stores): a new "carried store" notion next to the carried loads (also needed for the `dov` drain overlap that was measured slower for other reasons).
+5. **`wait_tensor(n)` count model:** stages (1 op per wave) and stores (2 per wave) interleave in one in-order counter: the verifier must derive `n` from the issue order (today hand counted).
+6. **Mode 2 (`s_wait_alu` / `s_wait_dscnt` placement) in the new schedule** (backend): no `v_add` between a WMMA and the loads of the next group (the precomputed static slot bases of `_static` already remove them).
+
+## 6. Milestones (each with an exit criterion; all measured on node4 with stamps, 1 WG / 1 cluster first)
+
+| # | milestone | exit criterion | est. |
+|---|---|---|---|
+| M1 | cross-stage fragment pipeline on the existing ks1 experiment kernel (`exp_..._ks1_s5_..._relax_split`): the loads of the next sub-step`s first group are issued before the stage barrier and the group-of-8 schedule continues across it (the second fragment set is carried in the window loop state) | per-window cycles of ks1 x 5 relax + split fall from 1,416 to <= 600 (the 418 + barrier target); loop of an 8192^3 tile <= 38 k | 3 days |
+| M2 | 4-slot ks1 ring with `pre3` layout, `relax` + `split`, persistent + carry (R - 1 = 3 carried stages) with the protocol pieces 1 - 3 | f32 output PCC-S parity: <= 91 us at 8192^3 on node4 with the epilogue still in the ring (no gain expected, proves the loop) | 4 days (+ backend: pieces 1 - 3) |
+| M3 | dedicated bf16 staging region + overlapped epilogue (pieces 4 - 5) | 8192^3 bf16 <= 84 us on node4 (-8 % vs PCC-S f32 91) | 3 days |
+| M4 | dispatch rows (`choose_bf16_shuffled`: multi-tile shapes), launch contract, docs | paired table vs vendor on node4 and node3 | 1 day |
+
+**M1 result (node4, 2026-11-22): STOP.** The cross-stage fragment pipeline was built on the ks1 experiment kernels (`exp_..._ks1_s<N>_epit_roles_c4x4_lock_relax_xpipe`: the next window's fragments are loop-carried and read while the current window's WMMAs run; the stage landing wait + workgroup barrier + cluster rendezvous are taken at the window start, the lagged form signals at the start and waits after the WMMAs with the stage-1 rendezvous done once in window 0). It is strict-clean (no new protocol errors), 816 VGPRs, bit-exact (stage 0 and 4096^3, `bad = 0`), and **2,090 - 2,290 cycles per 128-K window (8,400 - 9,200 per 512 K) against the target <= 600 and the non-pipelined ks1 x 5 relax + split kernel at 1,416**: the carried fragments are copied at the end of every window (136 `v_mov` + per-load `s_wait_dscnt`, the loop variables cannot be loaded into directly while the WMMAs still read them), and the window then still contains the workgroup barrier, the tensor-count wait and the cluster handshake. Eliminating the copies needs two static fragment sets (a loop pass of two windows) — worth at most the copy cost (~300 - 500 cycles) — which leaves ~1.6 k - 1.8 k per window, nowhere near 600; the vendor's 128-K window is ~500 cycles because its barrier, tensor wait and fragment loads are issued inside the WMMA stream (groups of 8) with no workgroup barrier between the loads and the WMMAs that need them. Reproducing that needs the backend scheduler to interleave the barrier / tensor-count instructions into the WMMA stream (a software-pipelined window with the stage sync as a floating operation), not a template change. **The design stays on paper; M2 / M3 are not started.**
+
+Stop criteria: M1 does not reach <= 800 cycles per window (the pipeline across the barrier does not remove the restart cost) -> stop, the structure cannot reach loop parity and nothing else of the design pays;
+M2 loses more than 3 % against the shipped loop -> stop (the gain of M3 is at most ~12 %).
+
+## 7. Cheaper alternatives already measured (do not repeat)
+
+* ks2 x 3 slots + half-tile bf16 staging rounds: the ks2 loop is +19 - 25 % (section 2), more than the epilogue it could hide (2 - 4 k cycles).
+* Drain overlap without a staging region (`dov`): +3.5 %; separate staging with the 512-K ring: no room (32 KiB free).
+* bf16 output with the shipped ring: staging bank-conflict bound (7.3 - 8.9 k cycles), the bf16 kernel only wins with one tile per CU.
