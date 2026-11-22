@@ -693,6 +693,7 @@ impl PipeBody for TdmF4Body {
             for (k, o) in f0.fa.iter().chain(f0.sa.iter()).chain(f0.fb.iter()).chain(f0.sb.iter()).enumerate() {
                 b.set_var(self.xvars[k], *o);
             }
+            b.end_if();
             // window 0: the stage 1 rendezvous the steady windows find done (a stage-1 landing wait, the workgroup barrier, the cluster signal and wait)
             b.begin_if(first);
             b.wait_tensor((if self.roles { 2 } else { 4 }) * (self.depth - 2));
