@@ -1979,6 +1979,10 @@ for q in 0..8i32 {
     if ring.racompact {
         f.lower_opts.push("racompact".to_string());
     }
+    if persistent {
+        // the launch-grid contract (tests/gpu/g1250_launch_grid.h): 1 = persistent cluster (grid (TX, GYS)), 2 = persistent without cluster
+        f.kd.push(("persistent_grid".into(), if sh.cx * sh.cy > 1 { 1 } else { 2 }));
+    }
     if ring.scale_shuf {
         f.kd.push(("scale_preshuffle".into(), 1));   // the E8M0 scales of A and B in the aiter layout [rows / 32][K / 128][32 rows][4 bytes] (host SCALE_SHUF=1): a launch with row-major scales is refused
     }
