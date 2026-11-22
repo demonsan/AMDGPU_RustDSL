@@ -9,7 +9,7 @@
 //!
 //! Workgroup w reads bytes [w * iters * 16 KiB, (w + 1) * iters * 16 KiB) of `src` (the host sizes `src` = grid x iters x 16 KiB).
 
-use amdgpu_dsl::{ev, varx, CmpPred, CmpTy, DType, Ext, FnBuilder, Function, MemTy, Op, Opnd};
+use amdgpu_dsl::{ev, varx, CmpPred, CmpTy, DType, Ext, FnBuilder, Function, MemTy, Op, Opnd, ValueId};
 
 const ROW: i32 = 16384;
 
@@ -198,7 +198,7 @@ fn page_with(pad: bool, one_wg: bool) -> Function {
 /// page) is checked as in `probe_g1250_bw_page`. Kernargs: src @0, out @8 (u32 per work-item), iters @16, junk @24 (u32 per work-item).
 pub fn probe_g1250_bw_pagew(hex: &str) -> Option<Function> {
     use amdgpu_dsl::WmmaKind;
-    let mask = u32::from_str_radix(hex, 16).ok().filter(|m| *m > 0 && *m < 32)?;
+    let mask = u32::from_str_radix(hex, 16).ok().filter(|m| *m > 0 && *m < 128)?;
     const PAGE: i32 = 36864;
     let layout = amdgpu_stage::attention::mla::PageLayout::plan();
     let slot = layout.slot_bytes;
@@ -226,7 +226,9 @@ pub fn probe_g1250_bw_pagew(hex: &str) -> Option<Function> {
     let wid = b.bind_i32(ev(wg) * 4 + ev(wv));
     let wbase = b.let_(Op::MulI32(Opnd::Val(wid), Opnd::Val(iters)));
     let sbase = b.bind_i32(ev(wv) * (2 * slot));
-    let tile = amdgpu_dsl::TensorTile { data_size: 8, tensor_dim: [Opnd::I32(PAGE / 8), Opnd::I32(1)], stride0: Opnd::I32(PAGE / 8), tile: [(PAGE / 8) as u16, 1], pad: layout.pad, wg_mask: 0 };
+    // (0x40: only the first half of the page goes through the tensor load)
+    let tdm_bytes = if mask & 0x40 != 0 { PAGE / 2 } else { PAGE };
+    let tile = amdgpu_dsl::TensorTile { data_size: 8, tensor_dim: [Opnd::I32(tdm_bytes / 8), Opnd::I32(1)], stride0: Opnd::I32(PAGE / 8), tile: [(tdm_bytes / 8) as u16, 1], pad: layout.pad, wg_mask: 0 };
     let fa = b.frag_cat(&[Opnd::I32(0x3838_3838); 8]);
     let fb = b.frag_cat(&[Opnd::I32(0x3030_3030); 8]);
     let z = b.c_i32(0);
@@ -247,61 +249,57 @@ pub fn probe_g1250_bw_pagew(hex: &str) -> Option<Function> {
     let prev = b.bind_i32(ev(sbase) + (1 - ev(cur)) * slot);
     let (g0, g1) = b.tensor_desc_2d(&tile, Opnd::Val(ps), Opnd::Val(goff), Opnd::Val(la));
     b.tensor_load_to_lds(Opnd::Val(g0), Opnd::Val(g1), None, amdgpu_dsl::TdmCpol::default());
-    // the work, on the previous page's slot while this page streams in
+    // the work, on the previous page's slot while this page streams in. 0x20: the reads come from global memory (the page's own bytes,
+    // `global_load_b128` / `global_load_tr8_b64` into VGPRs) instead of the LDS slot; 0x40 (split): the tensor load brings only the
+    // first half of the page, the LDS reads cover that half (of the previous page), and the second half of THIS page is read straight
+    // from global memory (b128 / tr8 into VGPRs: half the page stream bypasses LDS)
+    let gwork = mask & 0x20 != 0;
+    let split = mask & 0x40 != 0;
     let mut j = Opnd::Var(junk);
     let reps = if mask & 2 != 0 { 2 } else if mask & 1 != 0 { 1 } else { 0 };
-    let lb = b.bind_i32(ev(prev) + ev(lane) * 16);
-    // (batches of 8 loads issued before any is consumed, as the MLA's fragment loads are: the reads are not one latency chain)
-    for _ in 0..reps {
-        for k0 in (0..72i32).step_by(8) {
-            let xs: Vec<_> = (k0..k0 + 8)
+    let nb = if split { 36 } else { 72 };
+    let nt = if split { 72 } else { 144 };
+    // (batches of 8 / 16 loads issued before any is consumed, as the MLA's fragment loads are: the reads are not one latency chain)
+    let mut reads = |b: &mut FnBuilder, j: &mut Opnd, global: bool, gbase: Option<ValueId>, tr: bool, n: i32| {
+        let (stride, lanew, batch) = if tr { (256, 8, 16) } else { (512, 16, 8) };
+        let base = match gbase {
+            Some(g) => b.bind_i32(ev(g) + ev(lane) * lanew),
+            None => b.bind_i32(ev(prev) + ev(lane) * lanew),
+        };
+        for k0 in (0..n).step_by(batch) {
+            let xs: Vec<_> = (k0..(k0 + batch as i32).min(n))
                 .map(|k| {
-                    let a = b.bind_i32(ev(lb) + 512 * k);
-                    b.load_lds_b128(a)
+                    let a = b.bind_i32(ev(base) + stride * k);
+                    if global {
+                        let q = b.let_(Op::PtrAdd { base: Opnd::Val(ps), byte_off: Opnd::Val(a) });
+                        b.load_global(q, 0, if tr { MemTy::TrB8 } else { MemTy::B128 })
+                    } else if tr {
+                        b.load_lds_tr_b8(a)
+                    } else {
+                        b.load_lds_b128(a)
+                    }
                 })
                 .collect();
             for (i, x) in xs.into_iter().enumerate() {
-                let s = b.frag_slice(Opnd::Val(x), (i % 4) as u8, 1);
-                let y = b.let_(Op::XorI32(j, Opnd::Val(s)));
-                j = Opnd::Val(y);
+                let s = b.frag_slice(Opnd::Val(x), (i % if tr { 2 } else { 4 }) as u8, 1);
+                let y = b.let_(Op::XorI32(*j, Opnd::Val(s)));
+                *j = Opnd::Val(y);
             }
+        }
+    };
+    let gb = if split { Some(b.bind_i32(ev(goff) + PAGE / 2)) } else { Some(goff) };
+    for _ in 0..reps {
+        reads(&mut b, &mut j, gwork, if gwork { gb } else { None }, false, nb);
+        if split {
+            reads(&mut b, &mut j, true, gb, false, nb);
         }
     }
     if mask & 8 != 0 {
-        let tb = b.bind_i32(ev(prev) + ev(lane) * 8);
-        for k0 in (0..144i32).step_by(16) {
-            let xs: Vec<_> = (k0..k0 + 16)
-                .map(|k| {
-                    let a = b.bind_i32(ev(tb) + 256 * k);
-                    b.load_lds_tr_b8(a)
-                })
-                .collect();
-            for (i, x) in xs.into_iter().enumerate() {
-                let s = b.frag_slice(Opnd::Val(x), (i % 2) as u8, 1);
-                let y = b.let_(Op::XorI32(j, Opnd::Val(s)));
-                j = Opnd::Val(y);
-            }
+        reads(&mut b, &mut j, gwork, if gwork { gb } else { None }, true, nt);
+        if split {
+            reads(&mut b, &mut j, true, gb, true, nt);
         }
-    }
-    if mask & 16 != 0 {
-        // 4 independent permute chains seeded from the lane and the page (independent of the LDS reads)
-        let seed = b.bind_i32(ev(lane) * 0x0101_0101 + varx(it));
-        let mut ch: Vec<Opnd> = (0..4i32).map(|c| Opnd::Val(b.bind_i32(ev(seed) + c * 0x1357_9bdf))).collect();
-        for k in 0..100usize {
-            let c = k % 4;
-            let x = ch[c];
-            let p1 = b.perm_b32(x, Opnd::I32(0x0f1e_2d3c), Opnd::I32(0x0504_0706));
-            let p2 = b.let_(Op::DppQuadPerm { x: Opnd::Val(p1), perm: [1, 0, 3, 2] });
-            let p3 = b.perm_b32(Opnd::Val(p2), Opnd::Val(p1), Opnd::I32(0x0602_0400));
-            let p4 = b.permlane(amdgpu_dsl::PermlaneKind::P16, Opnd::Val(p3), Opnd::I32(0x7654_3210), Opnd::I32(0xfedc_ba98u32 as i32), Opnd::Val(p3), false, false);
-            ch[c] = Opnd::Val(p4);
-        }
-        for c in ch {
-            let y = b.let_(Op::XorI32(j, c));
-            j = Opnd::Val(y);
-        }
-    }
-    b.set_var(junk, j);
+    }    b.set_var(junk, j);
     for k in 0..(if nacc > 0 { 34 } else { 0 }) {
         let d = b.wmma(WmmaKind::Fp8_16x16x64, fa, fb, Some(Opnd::Var(acc[k % 8])));
         b.set_var(acc[k % 8], Opnd::Val(d));
