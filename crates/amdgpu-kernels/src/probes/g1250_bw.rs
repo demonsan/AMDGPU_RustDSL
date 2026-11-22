@@ -193,12 +193,12 @@ fn page_with(pad: bool, one_wg: bool) -> Function {
 /// per CU, one page load in flight per wave) with synthetic per-page work on the previous page's slot while the next page streams in, at
 /// the MLA's per-page rate. Each wave has two slots: page p is loaded into slot p & 1 while the work reads slot (p + 1) & 1, then the
 /// wave waits for page p. Mask bits: 1 = `ds_load_b128` of the slot (36 KiB per page: 72 loads per lane), 2 = the same twice (2x),
-/// 4 = 34 register-only fp8 WMMAs per page (8 accumulators), 8 = `ds_load_tr8_b64` of the slot (36 KiB: 144 per lane). The work's
+/// 4 = 34 register-only fp8 WMMAs per page (8 accumulators), 8 = `ds_load_tr8_b64` of the slot (36 KiB: 144 per lane), 0x10 = 400 VALU\n/// permutes per page independent of the reads (4 chains: 200 `v_perm_b32`, 100 DPP quad-perm moves, 100 `v_permlane16_b32`). The work's
 /// results go to `junk` (never checked: the first read is of unwritten LDS); the digest of the streamed bytes (dword `lane` of every
 /// page) is checked as in `probe_g1250_bw_page`. Kernargs: src @0, out @8 (u32 per work-item), iters @16, junk @24 (u32 per work-item).
 pub fn probe_g1250_bw_pagew(hex: &str) -> Option<Function> {
     use amdgpu_dsl::WmmaKind;
-    let mask = u32::from_str_radix(hex, 16).ok().filter(|m| *m > 0 && *m < 16)?;
+    let mask = u32::from_str_radix(hex, 16).ok().filter(|m| *m > 0 && *m < 32)?;
     const PAGE: i32 = 36864;
     let layout = amdgpu_stage::attention::mla::PageLayout::plan();
     let slot = layout.slot_bytes;
@@ -281,6 +281,24 @@ pub fn probe_g1250_bw_pagew(hex: &str) -> Option<Function> {
                 let y = b.let_(Op::XorI32(j, Opnd::Val(s)));
                 j = Opnd::Val(y);
             }
+        }
+    }
+    if mask & 16 != 0 {
+        // 4 independent permute chains seeded from the lane and the page (independent of the LDS reads)
+        let seed = b.bind_i32(ev(lane) * 0x0101_0101 + varx(it));
+        let mut ch: Vec<Opnd> = (0..4i32).map(|c| Opnd::Val(b.bind_i32(ev(seed) + c * 0x1357_9bdf))).collect();
+        for k in 0..100usize {
+            let c = k % 4;
+            let x = ch[c];
+            let p1 = b.perm_b32(x, Opnd::I32(0x0f1e_2d3c), Opnd::I32(0x0504_0706));
+            let p2 = b.let_(Op::DppQuadPerm { x: Opnd::Val(p1), perm: [1, 0, 3, 2] });
+            let p3 = b.perm_b32(Opnd::Val(p2), Opnd::Val(p1), Opnd::I32(0x0602_0400));
+            let p4 = b.permlane(amdgpu_dsl::PermlaneKind::P16, Opnd::Val(p3), Opnd::I32(0x7654_3210), Opnd::I32(0xfedc_ba98u32 as i32), Opnd::Val(p3), false, false);
+            ch[c] = Opnd::Val(p4);
+        }
+        for c in ch {
+            let y = b.let_(Op::XorI32(j, c));
+            j = Opnd::Val(y);
         }
     }
     b.set_var(junk, j);

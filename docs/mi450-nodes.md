@@ -178,3 +178,16 @@ work-item counts, SQ / GUI busy cycles, and L2 / memory traffic (read / write se
 - **The PMC skill runtime:** `/data/user/profiling-tool`, the rocprofiler-sdk develop build 1.5.0, run inside the pinned image with deps resolved and PME not armed (unknown).
   - Its `pmc_collect.py` also reads `SQ_INSTS_VALU` / `SALU` / `LDS` / `SQ_WAVE_CYCLES` = 0 on `probe_g1250_add` (`SQ_WAVES` = 32768, exact).
   - So the SQ instruction counters are not a runtime matter; PME is the remaining suspect.
+
+**PME armed, SQ counters working (2026-11-22, user-authorised).**
+- **umr:** built under `/data/user/umr-build` from `/data/user/umr-src` (freedesktop umr @3c978ab, `UMR_NO_LLVM`). No system-wide install was needed.
+- **Arming:** `tools/mi450/pm_enable.sh` ran the skill's `pm_enable.sh` under the whole-node `gpu-lock`, with all 4 GPUs at 0 % GFX activity. Log: `/data/user/amdrustdsl/pmc/pm_enable_20261122_025928.log`.
+  - **What changed:** on **GPU 0 only** (card1, 0001:01:00.0), the 8 per-XCD PME registers 0x3b120 + XCD x 0x40000 went from 0x0 to 0x400. The check afterwards reports 8/8 armed.
+  - GPUs 1-3 are untouched (`pmc_run.sh` reports them `not-armed`).
+  - The state is persistent until a reboot or reset.
+- **`pmc_run.sh`:** checks the PME state of the card of the GPU it is given (default tool and umr under `/data/user`). Use **GPU 0** with `PMC_REQUIRE_PME=1`.
+- **Plausibility on `probe_g1250_add` (static: 17 VALU, 12 s_* lines per wave, of which 10 are SALU):**
+  - `SQ_INSTS_VALU` = 136 for 8 waves and 557 056 for 32 768 waves: exactly 17 per wave;
+  - `SQ_INSTS_SALU` = 10 per wave;
+  - `SQ_INSTS_SMEM` = 0 (the kernargs are preloaded).
+- **Now counting:** `SQ_INSTS_LDS`, `SQ_INSTS_VEC32_VALU_WMMA`, `SQ_INST_CYCLES_VALU_WMMA`, `SQ_INST_CYCLES_LDS`, `SQ_WAIT_ANY`, `SQ_WAIT_INST_ANY` and `SQ_WAVE_CYCLES` (MLA `_ws2` values in `tools/mi450/pmc_sq_retry.sh` output).
