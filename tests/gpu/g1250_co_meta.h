@@ -11,7 +11,7 @@
 #include <vector>
 #include <unistd.h>
 
-struct CoMeta { long kernarg = -1; long max_flat = -1; long cluster = 0; long abi = 0; long ws_bytes = 0; long ctr_bytes = 0; long bpre = 0; };   // cluster: work-groups per cluster the kernel was built for (0 = not a cluster kernel)
+struct CoMeta { long kernarg = -1; long max_flat = -1; long cluster = 0; long abi = 0; long ws_bytes = 0; long ctr_bytes = 0; long bpre = 0; long sshuf = 0; };   // cluster: work-groups per cluster the kernel was built for (0 = not a cluster kernel)
 
 static inline bool co_msgpack_int(const std::vector<unsigned char>& d, size_t p, long* v) {
     if (p >= d.size()) return false;
@@ -82,6 +82,7 @@ static inline CoMeta co_meta(const char* path, const char* kname) {
         last_int(std::string(1, (char)(0xa0 | 20)) + ".amdc_split_ws_bytes", &m.ws_bytes);
         last_int(std::string(1, (char)(0xa0 | 21)) + ".amdc_split_ctr_bytes", &m.ctr_bytes);
         last_int(std::string(1, (char)(0xa0 | 18)) + ".amdc_b_preshuffle", &m.bpre);
+        last_int(std::string(1, (char)(0xa0 | 22)) + ".amdc_scale_preshuffle", &m.sshuf);
         break;
     }
     return m;
@@ -110,6 +111,15 @@ static inline void g1250_check_bpreshuf(const char* path, const char* kname, int
     if (m.kernarg < 0) return;
     if (m.bpre != host_mode) {
         fprintf(stderr, "LAUNCH-REFUSED: kernel %s needs B pre-shuffle mode %ld (0 = none, 1 = rows 3 / 4 bits exchanged per 32-row block, 2 = also the block / lane-group order per 128 rows), the host passes mode %d (BPRESHUF=%ld)\n", kname, m.bpre, host_mode, m.bpre);
+        _exit(2);
+    }
+}
+// the scale layout: a kernel built for the aiter pre-shuffled E8M0 scales (`.amdc_scale_preshuffle: 1`) needs SCALE_SHUF=1 and a plain kernel must not get it
+static inline void g1250_check_scale_shuf(const char* path, const char* kname, bool host_shuf) {
+    const CoMeta m = co_meta(path, kname);
+    if (m.kernarg < 0) return;
+    if ((m.sshuf != 0) != host_shuf) {
+        fprintf(stderr, "LAUNCH-REFUSED: kernel %s %s pre-shuffled scales (aiter layout [rows / 32][K / 128][32][4]), the host %s them (SCALE_SHUF=1)\n", kname, m.sshuf ? "needs" : "does not take", host_shuf ? "passes" : "passes no");
         _exit(2);
     }
 }

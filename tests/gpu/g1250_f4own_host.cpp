@@ -111,6 +111,7 @@ int main(int argc, char** argv) {
     const int bpremode = getenv("BPRESHUF") ? atoi(getenv("BPRESHUF")) : 0;   // 1: rows 3 / 4 exchanged per 32-row block; 2: + the (block, lane group) order exchanged per 128-row group (direct bf16 stores)
     const bool bpreshuf = bpremode != 0;
     g1250_check_bpreshuf(argv[1], kn, bpremode);
+    g1250_check_scale_shuf(argv[1], kn, getenv("SCALE_SHUF") != nullptr);
     auto bpre_rows = [&](const std::vector<uint8_t>& s, int rows, size_t rowbytes) {
         std::vector<uint8_t> out(s.size());
         for (int r = 0; r < rows; r++) {
