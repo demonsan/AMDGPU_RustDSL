@@ -27,8 +27,9 @@ static double g_limit = 15.0;
 static int g_cx = 1, g_cy = 1;   // CLUSTER=cx,cy: launch with the cluster attribute (a multicast kernel); the grid must divide by it
 
 // one launch: plain, or with the cluster dimension attribute (hipDrvLaunchKernelEx)
+static unsigned g_gz = 1;   // SPLITS=S: grid z = S (a split-K kernel, launch ABI 4)
 static hipError_t launch(hipFunction_t fn, unsigned gx, unsigned gy, unsigned thr, void** cfg) {
-    if (g_cx * g_cy <= 1) return hipModuleLaunchKernel(fn, gx, gy, 1, thr, 1, 1, 0, nullptr, nullptr, cfg);
+    if (g_cx * g_cy <= 1) return hipModuleLaunchKernel(fn, gx, gy, g_gz, thr, 1, 1, 0, nullptr, nullptr, cfg);
     HIP_LAUNCH_CONFIG lc{};
     lc.gridDimX = gx; lc.gridDimY = gy; lc.gridDimZ = 1;
     lc.blockDimX = thr; lc.blockDimY = 1; lc.blockDimZ = 1;
@@ -173,11 +174,26 @@ int main(int argc, char** argv) {
     void* dDbg = nullptr;
     const size_t dbg_bytes = (size_t)ty * 64 * 4 * 64;
     if (stamps) { if (tx > 64) { fprintf(stderr, "STAMPS: N / BN = %d must be at most 64\n", tx); return 1; } HC(hipMalloc(&dDbg, dbg_bytes)); HC(hipMemset(dDbg, 0, dbg_bytes)); }
-    struct { void *a, *b, *sa, *sb, *c; int k, n, ty, lgx, ystep; int pad_; void* dbg; unsigned lda; } ka{dA, dB, dSA, dSB, dC, K, N, ty, lgx, 1, 0, dDbg, (unsigned)(KB + lda_pad)};
+    struct { void *a, *b, *sa, *sb, *c; int k, n, ty, lgx, ystep; int pad_; void* dbg; unsigned lda; unsigned pad2_; void *ws, *ctr; } ka{dA, dB, dSA, dSB, dC, K, N, ty, lgx, 1, 0, dDbg, (unsigned)(KB + lda_pad), 0u, nullptr, nullptr};
+    // SPLITS=S: a split-K kernel (launch ABI 4, `.amdc_split_k` = S): grid z = S, the f32 workspace (S x M x N) @80 and the zeroed per-(tile, wave) counters @88
+    const int splits = getenv("SPLITS") ? atoi(getenv("SPLITS")) : 0;
+    {
+        const CoMeta cm = co_meta(argv[1], kn);
+        if ((cm.abi == 4) != (splits > 0) || (cm.abi == 4 && cm.splitk != splits)) {
+            fprintf(stderr, "LAUNCH-REFUSED: kernel %s split-K %ld (launch ABI %ld), host SPLITS=%d\n", kn, cm.splitk, cm.abi, splits);
+            return 2;
+        }
+        if (splits > 0) {
+            g_gz = (unsigned)splits;
+            HC(hipMalloc(&ka.ws, (size_t)splits * M * N * 4));
+            HC(hipMalloc(&ka.ctr, (size_t)(M / BM) * (N / BN) * 16));
+            HC(hipMemset(ka.ctr, 0, (size_t)(M / BM) * (N / BN) * 16));
+        }
+    }
     // SWIZZLE=G: the kernel remaps the tile order (rows grouped by G); it needs the log2 of the tile columns (kernarg @52)
     const int swizzle = getenv("SWIZZLE") ? atoi(getenv("SWIZZLE")) : 0;
     if (swizzle && (((1 << lgx) != tx) || ty % swizzle)) { fprintf(stderr, "SWIZZLE=%d: N / BN = %d must be a power of two and the tile rows %d a multiple of it\n", swizzle, tx, ty); return 1; }
-    size_t ksz = (persist || swizzle || stamps || lda_pad) ? sizeof(ka) : 48;
+    size_t ksz = (persist || swizzle || stamps || lda_pad || splits) ? sizeof(ka) : 48;
     // the launch contract of the kernel, checked BEFORE any launch: the kernarg bytes it reads (a persistent / swizzled / stamped kernel reads more than the plain 48) and its work-group size
     g1250_check_launch(argv[1], kn, ksz, THR);
     g1250_check_cluster(argv[1], kn, (long)g_cx * g_cy);

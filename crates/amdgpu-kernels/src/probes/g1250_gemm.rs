@@ -774,11 +774,19 @@ pub fn gemm_tdm_stage_f4_ring(name: &str, sh: F4Shape, coop: bool, grouped: bool
     let splitk = ring.splitk as i32;
     if splitk > 0 {
         assert!((splitk as u32).is_power_of_two() && splitk <= 32, "split-K: S a power of two <= 32");
-        assert!(ring.swap && sh.bf16 && ring.epilogue_lds == 0 && !ring.persistent && sh.cx * sh.cy == 1 && !ring.scale_shuf && !ring.pre3 && !ring.preshuf && !ring.pitch,
-            "split-K: the swap + bf16 direct epilogue, plain layouts, no cluster / persistent grid");
+        assert!(!ring.swap && !sh.bf16 && !ring.persistent && sh.cx * sh.cy == 1 && !ring.scale_shuf && !ring.preshuf && !ring.pitch && !ring.carry && ring.ovl == 0 && !ring.stamps,
+            "split-K: f32 output without the operand swap, plain scales, no cluster / persistent grid");
         b.arg("ws", DType::Ptr, 80, 8);
         b.arg("ctr", DType::Ptr, 88, 8);
         b.grid_is(2, Ext::c(splitk as i64));
+        // the workspace: per (tile, split, wave) tm tn accumulator blocks of 16 dwords per lane (lane-native, 2 KiB per block); the counters: one
+        // dword per (tile, wave), zero between launches (the last arriver resets it)
+        let wbytes = (sh.tm * sh.tn * 2048) as i64;
+        let wsz = Ext::grid_y() * Ext::grid_x() * Ext::c(splitk as i64 * 4 * wbytes);
+        b.arg_tensor("ws", wsz.clone());
+        b.arg_tensor("ctr", Ext::grid_y() * Ext::grid_x() * Ext::c(16));
+        b.buf_region("ws", "ws", Ext::c(0), wsz);
+        b.buf_last_arriver("ws", "ctr", Ext::c(splitk as i64));
     }
     if ring.stamps || ring.tstamps {
         b.arg("dbg", DType::Ptr, 64, 8);
@@ -1381,7 +1389,86 @@ pub fn gemm_tdm_stage_f4_ring(name: &str, sh: F4Shape, coop: bool, grouped: bool
             b.wait_lds(0);
             b.barrier();
         }
-        if let Some(ovl) = ovl_ctx.clone() {
+        if splitk > 0 {
+            // split-K: publish this wave's partial block, take a ticket; the wave holding the last of the S tickets sums the partials and
+            // stores C (f32, lane (m, g): column m of the 16-column block, rows 8 g + v / 16 + 8 g + v - 8 of the 32-row block)
+            let wbytes = sh.tm * sh.tn * 2048;
+            let lgtn = (tile_n as u32).trailing_zeros() as i32;
+            let txs = b.let_(Op::LshrI32(Opnd::Val(nn), Opnd::I32(lgtn)));
+            let tile_lin = b.bind_i32(ev(wgy) * ev(txs) + ev(wgx));
+            let sz = b.let_(Op::WorkgroupIdZ);
+            let pws = b.let_(Op::KernargPtr { offset: 80 });
+            let wso = b.bind_i32(((ev(tile_lin) * splitk + ev(sz)) * 4 + ev(wid)) * wbytes + ev(lane) * 16);
+            let pw = b.let_(Op::PtrAdd { base: Opnd::Val(pws), byte_off: Opnd::Val(wso) });
+            let nblk = (sh.tm * sh.tn) as usize;
+            b.buf_produce("ws", sz);
+            for blk in 0..nblk {
+                for q in 0..4u8 {
+                    let v = b.frag_slice(Opnd::Var(body.acc[blk]), 4 * q, 4);
+                    b.store_global(pw, ((blk as u32 * 4 + q as u32) * 512) as u32, v, MemTy::B128, false);
+                }
+            }
+            b.tile_end();
+            b.fence_release();
+            let pctr0 = b.let_(Op::KernargPtr { offset: 88 });
+            let co = b.bind_i32((ev(tile_lin) * 4 + ev(wid)) * 4);
+            let pctr = b.let_(Op::PtrAdd { base: Opnd::Val(pctr0), byte_off: Opnd::Val(co) });
+            let one = b.c_i32(1);
+            let old = b.atomic_add_u32(pctr, 0, Opnd::Val(one));
+            let is_last = b.cmp(amdgpu_dsl::CmpPred::Ge, amdgpu_dsl::CmpTy::I32, old, Opnd::I32(splitk * 32 - 1));
+            let any = b.any_lane(is_last);
+            b.begin_if(Opnd::Val(any));
+            b.fence_acquire();
+            let zr = b.c_i32(0);
+            b.store_global(pctr, 0, zr, MemTy::B32, false);
+            // the sums: S partials of every block (16 dwords per lane each), summed in split order (deterministic)
+            let mut sums: Vec<Vec<ValueId>> = Vec::new();
+            for s in 0..splitk {
+                let wso2 = b.bind_i32(((ev(tile_lin) * splitk + s) * 4 + ev(wid)) * wbytes + ev(lane) * 16);
+                let pw2 = b.let_(Op::PtrAdd { base: Opnd::Val(pws), byte_off: Opnd::Val(wso2) });
+                let sc = b.c_i32(s);
+                b.buf_consume("ws", sc);
+                let parts: Vec<Vec<ValueId>> = (0..nblk)
+                    .map(|blk| (0..4u32).map(|q| b.load_global(pw2, (blk as u32 * 4 + q) * 512, MemTy::B128)).collect())
+                    .collect();
+                b.tile_end();
+                for blk in 0..nblk {
+                    let mut row: Vec<ValueId> = Vec::with_capacity(16);
+                    for v in 0..16u8 {
+                        let x = b.frag_slice(Opnd::Val(parts[blk][(v / 4) as usize]), v % 4, 1);
+                        let f = b.bitcast_f32(x);
+                        if s == 0 {
+                            row.push(f);
+                        } else {
+                            let y = b.add_f32(sums[blk][v as usize], f);
+                            row.push(y);
+                        }
+                    }
+                    if s == 0 {
+                        sums.push(row);
+                    } else {
+                        sums[blk] = row;
+                    }
+                }
+            }
+            let row_bytes = b.let_(Op::ShlI32(Opnd::Val(nn), Opnd::I32(2)));
+            for i in 0..sh.tm {
+                for j in 0..sh.tn {
+                    let blk = (i * sh.tn + j) as usize;
+                    let r0 = b.bind_i32(ev(row0) + ev(wi) * (sh.tm * 32) + i * 32 + ev(g) * 8);
+                    let c0 = b.bind_i32(ev(col0) + ev(wj) * (sh.tn * 16) + j * 16 + ev(m));
+                    let off = b.bind_i32(ev(r0) * ev(row_bytes) + ev(c0) * 4);
+                    let p = b.let_(Op::PtrAdd { base: Opnd::Val(pc), byte_off: Opnd::Val(off) });
+                    for v in 0..16i32 {
+                        let rr = if v < 8 { v } else { v + 8 };
+                        let o = b.bind_i32(ev(row_bytes) * rr);
+                        let pv = b.let_(Op::PtrAdd { base: Opnd::Val(p), byte_off: Opnd::Val(o) });
+                        b.store_global(pv, 0, sums[blk][v as usize], MemTy::B32, false);
+                    }
+                }
+            }
+            b.end_if();
+        } else         if let Some(ovl) = ovl_ctx.clone() {
             // the groups of the previous tile this tile's K loop did not store (its iteration count is nkv - 1), then this tile's accumulators, packed, become the new previous tile
             let nit = b.bind_i32(ev(nkv) - 1);
             let lim = b.bind_i32(amdgpu_dsl::varx(ovl.hp).eq(1).select_i32(ev(nit), 1000));

@@ -55,3 +55,24 @@ pub fn exp_gemm_g1250_tdm_stage_f4_64x256_ks4_s2_skinny_np() -> Function {
         RingOpts { slots: 2, roles: true, swap: true, ..RingOpts::default() },
     )
 }
+/// sched's skinny family (BM activation rows x 32 weight rows, D-slot ring, f32 output) with split-K: `..._sk<S>` = the K range over S
+/// work-groups (grid z = S), the last-arriver reduce (`RingOpts::splitk`). Name: `exp_gemm_g1250_tdm_stage_f4_<BM>x32_ks4_s<D>_epit_roles[_lazy]_sk<S>`.
+pub fn gemm_skinny_splitk(name: &str) -> Function {
+    let d: u8 = name.split("_ks4_s").nth(1).and_then(|r| r.split('_').next()).and_then(|r| r.parse().ok()).unwrap_or(4);
+    let bm: i32 = name.strip_prefix("exp_gemm_g1250_tdm_stage_f4_").and_then(|r| r.split('x').next()).and_then(|r| r.parse().ok()).unwrap_or(64);
+    let s: u8 = name.split("_sk").last().and_then(|r| r.parse().ok()).unwrap_or(2);
+    let mut f = gemm_tdm_stage_f4_ring(
+        name,
+        F4Shape { wm: 2, wn: 2, tm: bm / 64, tn: 1, ks: 4, relax: true, cx: 1, cy: 1, bf16: false, lock: false, split: false },
+        true,
+        false,
+        false,
+        true,
+        RingOpts { slots: d, epilogue_lds: 2, roles: true, lazy: name.contains("_lazy"), splitk: s, ..RingOpts::default() },
+    );
+    // the launch contract (host SPLITS=S): ABI class 4 = GEMM split-K (grid z = S, the workspace @80 of S M N f32, the zeroed counters @88 of
+    // 16 bytes per output tile); a launch with another split count, or without the buffers, is refused
+    f.kd.push(("launch_abi".into(), 4));
+    f.kd.push(("split_k".into(), s as i64));
+    f
+}
