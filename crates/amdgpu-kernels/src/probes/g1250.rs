@@ -99,6 +99,16 @@ pub fn probe_g1250_tdm() -> Function {
 /// (`a[lane * na + j]`, the host arranges the operand tiles by the atom layouts), runs the WMMA and stores D the same way. The scaled kind also
 /// loads one scale dword per lane for A and for B. `with_c: false`: the zero-accumulator form.
 pub fn probe_g1250_wmma_with(name: &str, kind: amdgpu_dsl::WmmaKind, with_c: bool) -> Function {
+    probe_g1250_wmma_row(name, kind, with_c, false)
+}
+
+/// `probe_g1250_wmma_f4_row1`: the scaled f4 WMMA with B's scales taken from lanes 16..31 of the scale VGPR (`matrix_b_scale:MATRIX_SCALE_ROW1`;
+/// the host puts B's scales there and a decoy in lanes 0..15), the evidence for packing two B fragments' scales in one VGPR.
+pub fn probe_g1250_wmma_f4_row1() -> Function {
+    probe_g1250_wmma_row("probe_g1250_wmma_f4_row1", amdgpu_dsl::WmmaKind::ScaleF4_32x16x128, true, true)
+}
+
+fn probe_g1250_wmma_row(name: &str, kind: amdgpu_dsl::WmmaKind, with_c: bool, b_row1: bool) -> Function {
     let mut b = FnBuilder::new(name, 32);
     let (na, nb, nc) = (kind.a_dwords(), kind.b_dwords(), kind.c_dwords());
     let names = ["a", "b", "c", "d", "sa", "sb"];
@@ -127,7 +137,7 @@ pub fn probe_g1250_wmma_with(name: &str, kind: amdgpu_dsl::WmmaKind, with_c: boo
         let qb = ptr(&mut b, 5, 1);
         let sa = b.load_global(qa, 0, MemTy::B32);
         let sb = b.load_global(qb, 0, MemTy::B32);
-        b.wmma_scaled(kind, fa, fb, fc, amdgpu_dsl::WmmaScale { sa: Opnd::Val(sa), sb: Opnd::Val(sb), b_row1: false })
+        b.wmma_scaled(kind, fa, fb, fc, amdgpu_dsl::WmmaScale { sa: Opnd::Val(sa), sb: Opnd::Val(sb), b_row1 })
     } else {
         b.wmma(kind, fa, fb, fc)
     };
