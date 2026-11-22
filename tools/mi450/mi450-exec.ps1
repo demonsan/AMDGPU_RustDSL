@@ -32,7 +32,7 @@ $here = Split-Path -Parent $MyInvocation.MyCommand.Path
 if (-not $Repo) { $Repo = (Get-Location).Path }
 $cfg = @{
     node1 = @{ host = '192.0.2.1'; work = '/data/user/amdrustdsl'; lock = $false }
-    node2 = @{ host = 'gpu-node.example.invalid'; work = '$HOME/amdrustdsl'; lock = $true }
+    node2 = @{ host = 'gpu-node.example.invalid'; work = '$HOME/amdrustdsl'; lock = $true; pergpu = $true }   # the per-GPU gpu-lock (-g) since 2026-11-22
     # node4 (gpu-node.example.invalid): key login as user; shared node (other users): the node's gpu-lock is the old whole-node one (no -g)
     node4 = @{ host = 'gpu-node.example.invalid'; work = '/data/user/amdrustdsl'; lock = $true }
     node3 = @{ host = '192.0.2.3'; user = 'amd'; work = '/data/user/amdrustdsl'; lock = $true; pergpu = $true; password = $true; extra = 'export HIPCC_COMPILE_FLAGS_APPEND=--gcc-install-dir=/usr/lib/gcc/x86_64-linux-gnu/15 CCC_OVERRIDE_OPTIONS=+--gcc-install-dir=/usr/lib/gcc/x86_64-linux-gnu/15' }   # Ubuntu 26.04: gcc 16 has no libstdc++ headers; clang must use gcc 15
