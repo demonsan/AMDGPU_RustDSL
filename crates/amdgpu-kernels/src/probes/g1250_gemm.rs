@@ -710,6 +710,10 @@ pub struct RingOpts {
     pub epi_rot: bool,
     /// persistent only: per tile and wave three shader-clock stamps (tile top, after the K loop, after the epilogue) into the debug buffer (`dbg` @64: dwords 4 t .. 4 t + 2 of the wave's 64-byte record; host STAMPS=1, at most 4 tiles per workgroup)
     pub tstamps: bool,
+    /// split-K (kernel-opt, skinny-M): 0 = off; S (a power of two) = the K range split over S work-groups (grid z = S, split s takes K elements
+    /// s K / S .. (s + 1) K / S); every wave publishes its f32 partial block to the workspace (kernarg `ws` @80), takes a ticket on its
+    /// per-(tile, wave) counter (`ctr` @88), and the wave holding the last ticket sums the S partials and stores bf16 (swap + bf16 only)
+    pub splitk: u8,
 }
 
 impl RingOpts {
@@ -721,7 +725,7 @@ impl RingOpts {
 
 impl Default for RingOpts {
     fn default() -> Self {
-        RingOpts { slots: SLOTS as u8, roles: false, persistent: false, scale_shuf: false, rcarry: false, epilogue_lds: 0, swizzle: 0, lazy: false, iprefetch: 0, stamps: false, swap: false, preshuf: false, row1: false, pre3: false, dstore: false, stagger: 0, wave_order: 0, ovl: 0, ovl_burst: false, epi_bands: 0, nopf: false, hoist: false, nowin: false, ahead2: false, pitch: false, racompact: false, lds_pad: 0, carry: false, epi_rot: false, tstamps: false }
+        RingOpts { slots: SLOTS as u8, roles: false, persistent: false, scale_shuf: false, rcarry: false, epilogue_lds: 0, swizzle: 0, lazy: false, iprefetch: 0, stamps: false, swap: false, preshuf: false, row1: false, pre3: false, dstore: false, stagger: 0, wave_order: 0, ovl: 0, ovl_burst: false, epi_bands: 0, nopf: false, hoist: false, nowin: false, ahead2: false, pitch: false, racompact: false, lds_pad: 0, carry: false, epi_rot: false, tstamps: false, splitk: 0 }
     }
 }
 
@@ -769,6 +773,23 @@ pub fn gemm_tdm_stage_f4_ring(name: &str, sh: F4Shape, coop: bool, grouped: bool
     }
     b.arg("k", DType::I32, 40, 4);
     b.arg("n", DType::I32, 44, 4);
+    let splitk = ring.splitk as i32;
+    if splitk > 0 {
+        assert!((splitk as u32).is_power_of_two() && splitk <= 32, "split-K: S a power of two <= 32");
+        assert!(!ring.swap && !sh.bf16 && !ring.persistent && sh.cx * sh.cy == 1 && !ring.scale_shuf && !ring.preshuf && !ring.pitch && !ring.carry && ring.ovl == 0 && !ring.stamps,
+            "split-K: f32 output without the operand swap, plain scales, no cluster / persistent grid");
+        b.arg("ws", DType::Ptr, 80, 8);
+        b.arg("ctr", DType::Ptr, 88, 8);
+        b.grid_is(2, Ext::c(splitk as i64));
+        // the workspace: per (tile, split, wave) tm tn accumulator blocks of 16 dwords per lane (lane-native, 2 KiB per block); the counters: one
+        // dword per (tile, wave), zero between launches (the last arriver resets it)
+        let wbytes = (sh.tm * sh.tn * 2048) as i64;
+        let wsz = Ext::grid_y() * Ext::grid_x() * Ext::c(splitk as i64 * 4 * wbytes);
+        b.arg_tensor("ws", wsz.clone());
+        b.arg_tensor("ctr", Ext::grid_y() * Ext::grid_x() * Ext::c(16));
+        b.buf_region("ws", "ws", Ext::c(0), wsz);
+        b.buf_last_arriver("ws", "ctr", Ext::c(splitk as i64));
+    }
     if ring.stamps || ring.tstamps {
         b.arg("dbg", DType::Ptr, 64, 8);
         b.arg_tensor("dbg", (if ring.persistent && sh.cx * sh.cy > 1 { Ext::sym("GYS") * Ext::sym("NR") } else if ring.persistent { Ext::sym("TY") } else { Ext::grid_y() }) * Ext::c(64 * 4 * 64));
@@ -806,6 +827,10 @@ pub fn gemm_tdm_stage_f4_ring(name: &str, sh: F4Shape, coop: bool, grouped: bool
     let k128e: Ext = if ring.carry {
         b.sym_range("KQ", 2, 1 << 12);   // K >= 4 slots: the loop runs (nkv - 2) / 2 >= 1 pairs of windows
         Ext::sym("KQ") * Ext::c((if ring.rcarry { ring.slots as i64 } else { 2 }) * sh.ks as i64)
+    } else if splitk > 0 {
+        // split-K: K = S x KS128 x 128, every split at least `slots - 1` K slots
+        b.sym_range("KS128", (ring.slots as i64 - 1) * sh.ks as i64, 1 << 13);
+        Ext::sym("KS128") * Ext::c(splitk as i64)
     } else {
         Ext::sym("K128")
     };
@@ -1100,6 +1125,17 @@ pub fn gemm_tdm_stage_f4_ring(name: &str, sh: F4Shape, coop: bool, grouped: bool
     let b_org = b.mul_i32(col0w, pitch);
     let sa_org = b.mul_i32(row0w, ks);
     let sb_org = b.mul_i32(col0w, ks);
+    // split-K: split s (grid z) starts at K element s K / S: + s K / 2S bytes of every fp4 row, + s K / 32 S bytes of every scale row
+    let lgs = (splitk.max(1) as u32).trailing_zeros() as i32;
+    let ksplit = if splitk > 0 { b.let_(Op::LshrI32(Opnd::Val(kk), Opnd::I32(lgs))) } else { kk };
+    let (a_org, b_org, sa_org, sb_org) = if splitk > 0 {
+        let sz = b.let_(Op::WorkgroupIdZ);
+        let kb0 = b.bind_i32(ev(sz) * (ev(ksplit) >> 1));
+        let ks0 = b.bind_i32(ev(sz) * (ev(ksplit) >> 5));
+        (b.add_i32(a_org, kb0), b.add_i32(b_org, kb0), b.add_i32(sa_org, ks0), b.add_i32(sb_org, ks0))
+    } else {
+        (a_org, b_org, sa_org, sb_org)
+    };
     let wl = [
         b.mul_i32(rowa_w, Opnd::I32(row_l)),
         b.mul_i32(rowb_w, Opnd::I32(row_l)),
@@ -1233,9 +1269,14 @@ pub fn gemm_tdm_stage_f4_ring(name: &str, sh: F4Shape, coop: bool, grouped: bool
     };
     let lgk = 7 + sh.ks.trailing_zeros() as i32;   // K elements per slot: 128 ks
     assert!(sh.ks.count_ones() == 1, "ks a power of two");
-    let nkv = b.bind_i32(ev(kk).lshr(lgk));
-    b.assume_trusted(nkv, Ext::c(1), Ext::ka(40).ceil_div(128 * sh.ks as i64), "nkv = K / (128 ks) >= 1 (a K that is a multiple of the slot's K)");
-    let mut pipe = Pipeline::new(Cadence::OneWindow, nkv, kk, 128 * sh.ks, Ext::ka(40).ceil_div(128 * sh.ks as i64));
+    let nkv = b.bind_i32(ev(ksplit).lshr(lgk));
+    let kdiv = 128 * sh.ks as i64 * splitk.max(1) as i64;
+    if splitk > 0 {
+        b.assume_trusted(nkv, Ext::c(1), Ext::ka(40).ceil_div(kdiv), "nkv = K / (128 ks S) >= 1 (a K that is a multiple of the slot's K times the split count)");
+    } else {
+        b.assume_trusted(nkv, Ext::c(1), Ext::ka(40).ceil_div(kdiv), "nkv = K / (128 ks) >= 1 (a K that is a multiple of the slot's K)");
+    }
+    let mut pipe = Pipeline::new(Cadence::OneWindow, nkv, ksplit, 128 * sh.ks, Ext::ka(40).ceil_div(kdiv));
     pipe.slots = ring.slots;
     pipe.lazy_prologue = ring.lazy;
     pipe.carry = ring.carry;
@@ -1355,7 +1396,82 @@ pub fn gemm_tdm_stage_f4_ring(name: &str, sh: F4Shape, coop: bool, grouped: bool
             b.wait_lds(0);
             b.barrier();
         }
-        if let Some(ovl) = ovl_ctx.clone() {
+        if splitk > 0 {
+            // split-K: publish this wave's partial block, take a ticket; the wave holding the last of the S tickets sums the partials and
+            // stores C (f32, lane (m, g): column m of the 16-column block, rows 8 g + v / 16 + 8 g + v - 8 of the 32-row block)
+            let wbytes = sh.tm * sh.tn * 2048;
+            let lgtn = (tile_n as u32).trailing_zeros() as i32;
+            let txs = b.let_(Op::LshrI32(Opnd::Val(nn), Opnd::I32(lgtn)));
+            let tile_lin = b.bind_i32(ev(wgy) * ev(txs) + ev(wgx));
+            let sz = b.let_(Op::WorkgroupIdZ);
+            let pws = b.let_(Op::KernargPtr { offset: 80 });
+            let wso = b.bind_i32(((ev(tile_lin) * splitk + ev(sz)) * 4 + ev(wid)) * wbytes + ev(lane) * 16);
+            let pw = b.let_(Op::PtrAdd { base: Opnd::Val(pws), byte_off: Opnd::Val(wso) });
+            let nblk = (sh.tm * sh.tn) as usize;
+            b.buf_produce("ws", sz);
+            // write-through dword stores (device scope): the release then needs no L2 write-back (`fence_release_lite`)
+            for blk in 0..nblk {
+                for q in 0..4u8 {
+                    for e in 0..4u8 {
+                        let v = b.frag_slice(Opnd::Var(body.acc[blk]), 4 * q + e, 1);
+                        let v = b.bitcast_f32(v);
+                        b.store_f32_wt(pw, ((blk as u32 * 4 + q as u32) * 512 + 4 * e as u32) as u32, v);
+                    }
+                }
+            }
+            b.tile_end();
+            b.fence_release_lite();
+            let pctr0 = b.let_(Op::KernargPtr { offset: 88 });
+            let co = b.bind_i32((ev(tile_lin) * 4 + ev(wid)) * 4);
+            let pctr = b.let_(Op::PtrAdd { base: Opnd::Val(pctr0), byte_off: Opnd::Val(co) });
+            let one = b.c_i32(1);
+            let old = b.atomic_add_u32(pctr, 0, Opnd::Val(one));
+            let is_last = b.cmp(amdgpu_dsl::CmpPred::Ge, amdgpu_dsl::CmpTy::I32, old, Opnd::I32(splitk * 32 - 1));
+            let any = b.any_lane(is_last);
+            b.begin_if(Opnd::Val(any));
+            b.fence_acquire_lite();
+            let zr = b.c_i32(0);
+            b.store_global(pctr, 0, zr, MemTy::B32, false);
+            // the sums: every split's loads issued first (one memory latency, not S), then summed in split order (deterministic)
+            let mut allp: Vec<Vec<Vec<ValueId>>> = Vec::new();
+            for s in 0..splitk {
+                let wso2 = b.bind_i32(((ev(tile_lin) * splitk + s) * 4 + ev(wid)) * wbytes + ev(lane) * 16);
+                let pw2 = b.let_(Op::PtrAdd { base: Opnd::Val(pws), byte_off: Opnd::Val(wso2) });
+                let sc = b.c_i32(s);
+                b.buf_consume("ws", sc);
+                // coherent (sc1) dword loads: the write-through partials of the other work-groups (the lite acquire has no invalidate)
+                let parts: Vec<Vec<ValueId>> = (0..nblk)
+                    .map(|blk| (0..16u32).map(|v| b.let_(Op::LoadF32Coherent { base: Opnd::Val(pw2), byte_off: (blk as u32 * 4 + v / 4) * 512 + 4 * (v % 4) })).collect())
+                    .collect();
+                b.tile_end();
+                allp.push(parts);
+            }
+            let mut sums: Vec<Vec<ValueId>> = allp[0].clone();
+            for s in 1..splitk as usize {
+                for blk in 0..nblk {
+                    for v in 0..16usize {
+                        sums[blk][v] = b.add_f32(sums[blk][v], allp[s][blk][v]);
+                    }
+                }
+            }
+            let row_bytes = b.let_(Op::ShlI32(Opnd::Val(nn), Opnd::I32(2)));
+            for i in 0..sh.tm {
+                for j in 0..sh.tn {
+                    let blk = (i * sh.tn + j) as usize;
+                    let r0 = b.bind_i32(ev(row0) + ev(wi) * (sh.tm * 32) + i * 32 + ev(g) * 8);
+                    let c0 = b.bind_i32(ev(col0) + ev(wj) * (sh.tn * 16) + j * 16 + ev(m));
+                    let off = b.bind_i32(ev(r0) * ev(row_bytes) + ev(c0) * 4);
+                    let p = b.let_(Op::PtrAdd { base: Opnd::Val(pc), byte_off: Opnd::Val(off) });
+                    for v in 0..16i32 {
+                        let rr = if v < 8 { v } else { v + 8 };
+                        let o = b.bind_i32(ev(row_bytes) * rr);
+                        let pv = b.let_(Op::PtrAdd { base: Opnd::Val(p), byte_off: Opnd::Val(o) });
+                        b.store_global(pv, 0, sums[blk][v as usize], MemTy::B32, false);
+                    }
+                }
+            }
+            b.end_if();
+        } else         if let Some(ovl) = ovl_ctx.clone() {
             // the groups of the previous tile this tile's K loop did not store (its iteration count is nkv - 1), then this tile's accumulators, packed, become the new previous tile
             let nit = b.bind_i32(ev(nkv) - 1);
             let lim = b.bind_i32(amdgpu_dsl::varx(ovl.hp).eq(1).select_i32(ev(nit), 1000));
