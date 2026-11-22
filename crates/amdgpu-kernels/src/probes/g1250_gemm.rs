@@ -498,7 +498,7 @@ pub fn gemm_tdm_stage_f4_256x256_ks4_s2(name: &str, relax: bool, roles: bool) ->
 pub fn gemm_tdm_stage_f4_256x256_ks1_cluster(name: &str) -> Function {
     let ks: i32 = if name.contains("_ks2_s") { 2 } else { 1 };
     let slots: u8 = name.split(if ks == 2 { "_ks2_s" } else { "_ks1_s" }).nth(1).and_then(|r| r.chars().next()).and_then(|c| c.to_digit(10)).unwrap_or(5) as u8;
-    gemm_tdm_stage_f4_ring(name, F4Shape { wm: 2, wn: 2, tm: 4, tn: 8, ks, relax: name.contains("_relax"), cx: 4, cy: 4, bf16: false, lock: true, split: name.contains("_split") }, true, false, false, true, RingOpts { slots, epilogue_lds: 2, roles: true, persistent: name.contains("_persist"), scale_shuf: name.contains("_sshuf"), pre3: name.contains("_pre3"), stamps: name.ends_with("_stamps"), ..RingOpts::default() })
+    gemm_tdm_stage_f4_ring(name, F4Shape { wm: 2, wn: 2, tm: 4, tn: 8, ks, relax: name.contains("_relax"), cx: 4, cy: 4, bf16: name.contains("_bf16"), lock: true, split: name.contains("_split") }, true, false, false, true, RingOpts { slots, epilogue_lds: if name.contains("_bf16") { 3 } else { 2 }, swap: name.contains("_bf16"), preshuf: name.contains("_bf16"), roles: true, persistent: name.contains("_persist") || name.contains("_rcarry"), carry: name.contains("_rcarry"), rcarry: name.contains("_rcarry"), lazy: name.contains("_rcarry"), scale_shuf: name.contains("_sshuf"), pre3: name.contains("_pre3"), stamps: name.ends_with("_stamps"), ..RingOpts::default() })
 }
 
 /// The ks 4 two-slot tile in a lockstep multicast cluster of `cx` x `cy` workgroups (one cluster barrier per 512 K).
@@ -662,6 +662,8 @@ pub struct RingOpts {
     pub row1: bool,
     /// A and B pre-shuffled in 16 x 16-byte tiles (host `BPRESHUF=3`; metadata `.amdc_b_preshuffle: 3`): see `TdmF4Body::pre3`
     pub pre3: bool,
+    /// the multi-stage carry of the R-slot cross-stage kernels (`slots - 1` stages of the next tile in flight at the back edge, dedicated bf16 staging region, stores drained behind the next tile): see `Pipeline::carry`
+    pub rcarry: bool,
     /// direct bf16 stores from the registers (no LDS staging, no tensor store) with the column-contiguous pre-shuffle (`BPRESHUF=2`): within every 128-row group of B the (block, lane-group) order is exchanged so that
     /// a lane's four 16-column pieces are 64 contiguous columns (128 bytes per row): 64 `global_store_b128` per wave
     pub dstore: bool,
@@ -708,7 +710,7 @@ impl RingOpts {
 
 impl Default for RingOpts {
     fn default() -> Self {
-        RingOpts { slots: SLOTS as u8, roles: false, persistent: false, scale_shuf: false, epilogue_lds: 0, swizzle: 0, lazy: false, iprefetch: 0, stamps: false, swap: false, preshuf: false, row1: false, pre3: false, dstore: false, stagger: 0, wave_order: 0, ovl: 0, ovl_burst: false, epi_bands: 0, nopf: false, hoist: false, nowin: false, ahead2: false, pitch: false, racompact: false, lds_pad: 0, carry: false, epi_rot: false, tstamps: false }
+        RingOpts { slots: SLOTS as u8, roles: false, persistent: false, scale_shuf: false, rcarry: false, epilogue_lds: 0, swizzle: 0, lazy: false, iprefetch: 0, stamps: false, swap: false, preshuf: false, row1: false, pre3: false, dstore: false, stagger: 0, wave_order: 0, ovl: 0, ovl_burst: false, epi_bands: 0, nopf: false, hoist: false, nowin: false, ahead2: false, pitch: false, racompact: false, lds_pad: 0, carry: false, epi_rot: false, tstamps: false }
     }
 }
 
@@ -771,10 +773,12 @@ pub fn gemm_tdm_stage_f4_ring(name: &str, sh: F4Shape, coop: bool, grouped: bool
     if persistent {
         // the outermost loop is the persistent tile loop (G5 verifies one tile body ending quiescent)
         b.persistent_tile_loop();
-        if ring.carry {
+        if ring.rcarry {
+            b.persistent_tile_carry_stages(ring.slots as u32 - 1);   // slots - 1 carried stages, one top-level marker `if` each (GV-TILE-CARRY, prototype)
+        } else if ring.carry {
             b.persistent_tile_carry();   // the body issues the next tile's first stage late; the verifier checks it equals the prologue's (GV-TILE-CARRY)
         }
-        if ring.epilogue_lds == 4 {
+        if ring.epilogue_lds == 4 || ring.rcarry {
             b.persistent_tile_overlap_stores();
         }
         b.arg("tiles_y", DType::I32, 48, 4);
@@ -787,7 +791,7 @@ pub fn gemm_tdm_stage_f4_ring(name: &str, sh: F4Shape, coop: bool, grouped: bool
     // carry: K = 2 ks KQ x 128 (an even number of K slots: the carried stage lands in the static slot 0, the epilogue stages in the consumed slot 1)
     let k128e: Ext = if ring.carry {
         b.sym_range("KQ", 2, 1 << 12);   // K >= 4 slots: the loop runs (nkv - 2) / 2 >= 1 pairs of windows
-        Ext::sym("KQ") * Ext::c(2 * sh.ks as i64)
+        Ext::sym("KQ") * Ext::c((if ring.rcarry { ring.slots as i64 } else { 2 }) * sh.ks as i64)
     } else {
         Ext::sym("K128")
     };
@@ -842,7 +846,7 @@ pub fn gemm_tdm_stage_f4_ring(name: &str, sh: F4Shape, coop: bool, grouped: bool
     };
     // the LDS-staged epilogue aliases the (dead) ring from offset 0: the plan must cover waves x (wave rows) x (wave columns x 4 + 16) bytes
     let epi = ring.epilogue_lds;
-    let epi_rot_c = ring.carry || ring.epi_rot;
+    let epi_rot_c = (ring.carry && !ring.rcarry) || ring.epi_rot;
     let mut epi_extra: Option<amdgpu_tile::shared::Shared> = None;
     let (mut epi_a, mut epi_b, mut epi_w): (Option<amdgpu_tile::shared::Shared>, Option<amdgpu_tile::shared::Shared>, Option<amdgpu_tile::shared::Shared>) = (None, None, None);
     assert!(epi == 0 || epi == 3 || epi == 4 || epi == 5 || epi == 6 || epi == 7 || !sh.bf16, "the LDS epilogue: f32 output (bf16: epilogue_lds 3 / 4 with the swap, 5 without)");
@@ -862,7 +866,7 @@ pub fn gemm_tdm_stage_f4_ring(name: &str, sh: F4Shape, coop: bool, grouped: bool
         if epi == 4 {
             // a separate staging region behind the ring: the next tile's stages load into the ring while the tensor stores still read the staging
             let _ = lds.ring("EPI", need, 1, Layout::Linear);
-        } else if need > ring_bytes {
+        } else if need > ring_bytes && !ring.rcarry {
             epi_extra = Some(lds.ring("EPI", need - ring_bytes, 1, Layout::Linear));
         }
         // the staging as DECLARED regions of the tile protocol (GV-TILE-UNTAGGED-OVERLAP: an unmarked access must avoid every declared buffer). One private slice per (wave, band):
@@ -876,7 +880,8 @@ pub fn gemm_tdm_stage_f4_ring(name: &str, sh: F4Shape, coop: bool, grouped: bool
                 epi_a = Some(lds.private_over_slots("EPIA", pw, nsl, &[(&ra, 1)]));
                 epi_b = Some(lds.private_over_slots("EPIB", pw, nsl, &[(&rb, 1)]));
             } else {
-                let mut ov: Vec<&amdgpu_tile::shared::Shared> = vec![&ra, &rb, &rsa, &rsb];
+                // rcarry: a DEDICATED staging region (no overlay: the ring holds the carried stages)
+                let mut ov: Vec<&amdgpu_tile::shared::Shared> = if ring.rcarry { Vec::new() } else { vec![&ra, &rb, &rsa, &rsb] };
                 if let Some(e) = &epi_extra {
                     ov.push(e);
                 }
@@ -1223,7 +1228,7 @@ pub fn gemm_tdm_stage_f4_ring(name: &str, sh: F4Shape, coop: bool, grouped: bool
     pipe.nobar = name.contains("_nobar") || name.contains("_xpipe");
     pipe.pair = name.contains("_xpipe2");
     pipe.dov = name.contains("_dov");
-    assert!(!ring.carry || (persistent && ring.slots == 2 && epi_carry_ok(ring.epilogue_lds) && (ring.epilogue_lds != 0 || (ring.dstore && sh.bf16))), "carry: persistent, 2 slots, the staged f32 (epilogue 2) or swap + bf16 (epilogue 3) epilogue");
+    assert!(!ring.carry || ring.rcarry || (persistent && ring.slots == 2 && epi_carry_ok(ring.epilogue_lds) && (ring.epilogue_lds != 0 || (ring.dstore && sh.bf16))), "carry: persistent, 2 slots, the staged f32 (epilogue 2) or swap + bf16 (epilogue 3) epilogue");
     let (pa, pb, psa, psb, a_org, b_org, sa_org, sb_org) = if hoist_base {
         let base = |b: &mut FnBuilder, p: ValueId, o: ValueId| b.let_(Op::PtrAdd { base: Opnd::Val(p), byte_off: Opnd::Val(o) });
         let z = b.let_(Op::ConstI32(0));
@@ -1287,7 +1292,7 @@ pub fn gemm_tdm_stage_f4_ring(name: &str, sh: F4Shape, coop: bool, grouped: bool
 
     let ovl_ctx = ovl_vars.as_ref().map(|(hp, ptrs, prev)| amdgpu_stage::gemm::tdm_f4::Ovl { ptrs: ptrs.clone(), hp: *hp, prev: prev.clone(), groups: ring.ovl as i32 / 2, burst: ring.ovl_burst });
     let mut emit = |b: &mut FnBuilder, role: Role| {
-        let mut body = TdmF4Body { sh, a: ra.clone(), b: rb.clone(), sa: rsa.clone(), sb: rsb.clone(), pa, pb, psa, psb, a_org, b_org, sa_org, sb_org, g1a, g1b, g1sa, g1sb, abase, bbase, sabase, sbbase, wl, acc: Vec::new(), steady: false, leader, depth: 3, roles: ring.roles, stamps: ring.stamps, nopf: ring.nopf, hoist: ring.hoist, nowin: ring.nowin, ahead2: ring.ahead2, defer: name.contains("_defer"), pending: None, dov: name.contains("_dov"), pre3: ring.pre3, row1: ring.row1, xpipe: name.contains("_xpipe"), xnocopy: name.contains("_xnocopy"), xnowmma: name.contains("_xnowmma"), xnoload: name.contains("_xnoload"), xpair: name.contains("_xpipe2"), xpar: 2, xnext: Vec::new(), xvars: Vec::new(), noscale: name.contains("_noscale"), wsc: name.contains("_wsc"), krot: None, th_data: name_th(name).0, th_scale: name_th(name).1, wmma_order: if name.contains("_ord1") { 1 } else if name.contains("_ord2") { 2 } else { 0 }, dov_stores: sh.tm, first_win: None, slot_bases: Vec::new(), ovl: ovl_ctx.clone(), pc_c: pc, perm: ring.perm(), stamp_vars: Vec::new(), st_t1: None, st_t2: None, carry: ring.carry, first_tile: first_cond, next_orgs: carry_next, next_live: next_live_c, row_pad, scale_shuf: ring.scale_shuf };
+        let mut body = TdmF4Body { sh, a: ra.clone(), b: rb.clone(), sa: rsa.clone(), sb: rsb.clone(), pa, pb, psa, psb, a_org, b_org, sa_org, sb_org, g1a, g1b, g1sa, g1sb, abase, bbase, sabase, sbbase, wl, acc: Vec::new(), steady: false, leader, depth: 3, roles: ring.roles, stamps: ring.stamps, nopf: ring.nopf, hoist: ring.hoist, nowin: ring.nowin, ahead2: ring.ahead2, defer: name.contains("_defer"), pending: None, dov: name.contains("_dov"), pre3: ring.pre3, row1: ring.row1, xpipe: name.contains("_xpipe"), rcarry: ring.rcarry, xnocopy: name.contains("_xnocopy"), xnowmma: name.contains("_xnowmma"), xnoload: name.contains("_xnoload"), xpair: name.contains("_xpipe2"), xpar: 2, xnext: Vec::new(), xvars: Vec::new(), noscale: name.contains("_noscale"), wsc: name.contains("_wsc"), krot: None, th_data: name_th(name).0, th_scale: name_th(name).1, wmma_order: if name.contains("_ord1") { 1 } else if name.contains("_ord2") { 2 } else { 0 }, dov_stores: sh.tm, first_win: None, slot_bases: Vec::new(), ovl: ovl_ctx.clone(), pc_c: pc, perm: ring.perm(), stamp_vars: Vec::new(), st_t1: None, st_t2: None, carry: ring.carry, first_tile: first_cond, next_orgs: carry_next, next_live: next_live_c, row_pad, scale_shuf: ring.scale_shuf };
         if name.contains("_krot") && clustered {
             // per-cluster K start: cid = (3 x cluster column + cluster row) & 3, rot = cid x (K / 2048) x 512 K elements (a whole number of 512-K slots below K)
             let (cxid, cyid) = cl_ids.expect("cluster ids");
@@ -1469,9 +1474,15 @@ pub fn gemm_tdm_stage_f4_ring(name: &str, sh: F4Shape, coop: bool, grouped: bool
                     _ => epi_b.as_ref().expect("EPIB"),
                 };
                 b.bind_i32(epr.mine(e3_key).base())
+            } else if ring.rcarry {
+                b.bind_i32(epi_w.as_ref().expect("EPIW").mine(e3_key).base())
             } else {
                 b.mul_i32(wid, Opnd::I32(32768))
             };
+            if ring.rcarry {
+                // the previous tile's tensor stores (older than every stage of this tile) have read the staging: at most the carried stages (2 ops per wave each) stay outstanding
+                b.wait_tensor(2 * (ring.slots as u8 - 1));
+            }
             b.tile_produce(e3_name, Opnd::Val(e3_key), Opnd::I32(0));
             // the staging layout: chunks of `cw` columns (a store tile of cw x 128 rows each), rows of 2 cw bytes: wider chunks = fewer, longer global write segments but more LDS bank conflicts in the 16-byte stores
             let cw: i32 = if name.contains("_cw128") { 128 } else if name.contains("_cw64") { 64 } else { 32 };
@@ -1528,10 +1539,12 @@ pub fn gemm_tdm_stage_f4_ring(name: &str, sh: F4Shape, coop: bool, grouped: bool
                 b.stamp_store(Opnd::Val(pdbg), Opnd::Val(rec), 9, e1);
                 b.stamp_store(Opnd::Val(pdbg), Opnd::Val(rec), 10, e2);
             }
-            b.wait_tensor(0);
-            if persistent {
-                b.wait_lds(0);
-                b.barrier();
+            if !ring.rcarry {
+                b.wait_tensor(0);
+                if persistent {
+                    b.wait_lds(0);
+                    b.barrier();
+                }
             }
         } else if ring.swap && sh.bf16 {
             // D[n][m]: the lane holds, for its column m (a row of C), 8 consecutive n at v = 0..7 (+ 16 more at v = 8..15): bf16 pairs packed into 4 dwords, one 16-byte store each

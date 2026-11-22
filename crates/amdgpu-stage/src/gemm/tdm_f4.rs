@@ -170,6 +170,8 @@ pub struct TdmF4Body {
     /// cross-stage fragment pipeline (ks 1, lock cluster kernels): the fragments of window t + 1 are read while the WMMAs of window t run, and the stage barrier of window t + 1 is taken at the START of window t
     /// (after the relaxed landing wait), so the fragment pipeline does not restart at the stage boundary; the fragments are loop-carried (`xvars`: A, A scales, B, B scales)
     pub xpipe: bool,
+    /// the multi-stage carry (`slots - 1` stages of the next tile in flight at the back edge): see `Pipeline::carry` + `pair`
+    pub rcarry: bool,
     /// timing-only ablation of `xpipe`: the next window's fragments are loaded but not carried (wrong results): measures the window without the copies
     pub xnocopy: bool,
     /// timing-only ablations of the xpipe window (wrong results): xnowmma = no WMMAs, xnoload = the next set is the current one (no fragment loads)
@@ -352,10 +354,49 @@ impl PipeBody for TdmF4Body {
         (self.a_org, self.b_org, self.sa_org, self.sb_org) = saved;
     }
 
+    fn stage_prologue_k(&mut self, b: &mut FnBuilder, role: Role, key: &amdgpu_dsl::I32, slot: &SlotIdx) {
+        // multi-stage carry: only the first tile of the loop stages its own prologue, the others find stages 1 .. slots - 2 carried
+        if self.carry && self.rcarry {
+            if let Some(first) = self.first_tile {
+                b.begin_if(Opnd::Val(first));
+                self.stage(b, role, key, slot);
+                b.end_if();
+                return;
+            }
+        }
+        self.stage(b, role, key, slot)
+    }
+
+    fn stage_next_tile_j(&mut self, b: &mut FnBuilder, role: Role, slot: &SlotIdx, j: u8) {
+        let n = self.next_orgs.expect("carry: the next tile's origins");
+        let saved = (self.a_org, self.b_org, self.sa_org, self.sb_org);
+        (self.a_org, self.b_org, self.sa_org, self.sb_org) = (n[0], n[1], n[2], n[3]);
+        // the carried stage j goes to the STATIC slot j (the prologue's slot j: nkv is a multiple of the slot count, the carried stages of the previous tile occupy slots 0 .. slots - 2)
+        let sj = SlotIdx::new(Opnd::I32(j as i32), slot.gen.clone());
+        let key = amdgpu_dsl::I32::c(j as i32 * 128 * self.sh.ks);
+        if let Some(live) = self.next_live {
+            b.begin_if(Opnd::Val(live));
+            self.stage(b, role, &key, &sj);
+            b.end_if();
+        } else {
+            self.stage(b, role, &key, &sj);
+        }
+        (self.a_org, self.b_org, self.sa_org, self.sb_org) = saved;
+    }
+
     fn stage_complete_keep(&mut self, b: &mut FnBuilder, _role: Role, _slot: &SlotIdx, keep: u8) {
         // tile 0 done, the `keep` later stages (this wave's tensor loads per stage each) still in flight
         let per_stage = if self.roles { 2 } else { 4 };
         b.wait_tensor(per_stage * keep);
+        if self.xpipe {
+            // the cluster rendezvous of stage 0 (every workgroup's copy has landed): the fragments of window 0 are read from it
+            b.wait_lds(0);
+            b.barrier();
+            b.begin_if(Opnd::Val(self.leader));
+            b.barrier_signal(-3);
+            b.end_if();
+            b.barrier_wait(-3);
+        }
     }
 
     fn set_ring_depth(&mut self, slots: u8) {
@@ -711,7 +752,8 @@ impl PipeBody for TdmF4Body {
                 b.end_if();
                 // window 0: the stage 1 rendezvous the steady windows find done (a stage-1 landing wait, the workgroup barrier, the cluster signal and wait)
                 b.begin_if(first);
-                b.wait_tensor((if self.roles { 2 } else { 4 }) * (self.depth - 2));
+                // (stages 1 .. slots - 2 of the tile are in flight behind stage 0: stage 1 has landed when at most slots - 3 stages remain)
+                b.wait_tensor((if self.roles { 2 } else { 4 }) * (self.depth - 3));
                 b.wait_lds(0);
                 b.barrier();
                 b.begin_if(Opnd::Val(self.leader));

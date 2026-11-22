@@ -115,6 +115,15 @@ pub trait PipeBody {
     }
     /// Carry mode, `OneWindow`: at the start of the peeled last window, the free slot receives the first stage of the NEXT output tile (the tile loop's back edge then equals the state after its prologue).
     fn stage_next_tile(&mut self, _b: &mut FnBuilder, _role: Role, _slot: &SlotIdx) {}
+    /// Carry with `slots - 1` carried stages (`Pipeline::carry` + `pair`): the prologue's stage `k` (1 .. slots - 2) of the FIRST tile (the other tiles find it carried); default = `stage`.
+    fn stage_prologue_k(&mut self, b: &mut FnBuilder, role: Role, key: &I32, slot: &SlotIdx) {
+        self.stage(b, role, key, slot)
+    }
+    /// Carry with `slots - 1` carried stages: the next output tile's stage `j` (its K slice `j`), issued in the tile's window `nkv - slots + 1 + j` into the STATIC slot `j`; default: the single-stage hook for j = 0.
+    fn stage_next_tile_j(&mut self, b: &mut FnBuilder, role: Role, slot: &SlotIdx, j: u8) {
+        assert!(j == 0, "stage_next_tile_j: a body with more than one carried stage must implement it");
+        self.stage_next_tile(b, role, slot)
+    }
     /// After the pipeline's last window: drain what the stages left in flight (the last steady iteration stages a clamped tile nothing waits for). A body whose stages are asynchronous writes
     /// into LDS (tensor loads) must wait for them here: a wave must not end with a copy into LDS outstanding (`GV-1250-TDM-DRAIN`).
     fn finish(&mut self, _b: &mut FnBuilder, _role: Role) {}
@@ -221,7 +230,7 @@ impl Pipeline {
             // tiles 1 .. slots - 2 issued back to back behind tile 0; only tile 0 is waited for here
             for k in 1..(self.slots as i32 - 1) {
                 let key = b.let_i32(ev(self.nkv).gt(k).select_i32(k, ev(self.nkv) - 1) << self.lg());
-                body.stage(b, role, &key, &SlotIdx::new(k, k));
+                body.stage_prologue_k(b, role, &key, &SlotIdx::new(k, k));
             }
             b.wait_vm(0);
             body.stage_complete_keep(b, role, &s0, self.slots - 2);
@@ -313,7 +322,7 @@ b.assume_trusted(
             "tile counter (tile::Pipeline): starts at 0 and the loop exits at it >= nkv - 1, so the body only runs with it <= nkv - 2 <= ceil(rows / tile_rows); the guard compares against a derived value the interval engine cannot relate to the bound",
         );
         // wave-uniform: read_first_lane keeps the loop-exit compare scalar (s_cmp + s_cbranch_scc instead of v_cmp -> vcc + hazard nops)
-        let lim = if self.pair { 2 } else { 1 };
+        let lim = if self.pair { if self.carry { self.slots as i32 } else { 2 } } else { 1 };
         let nkv_m1 = if self.scalar_exit {
             let v = b.bind_i32(ev(self.nkv) - lim);
             let s = b.read_first_lane(v);
@@ -425,7 +434,7 @@ b.assume_trusted(
             b.tile_trust_periodic("the ring slot of a window is (window mod slots) by construction: one cycling counter advanced by +1 (mod slots) twice per pass; the protocol repeats with the period lcm(slots, 2) windows, fully covered by the simulated iterations");
             for p in 0..2u8 {
                 body.set_window_parity(p);
-                let i_x = self.iter(b, role, body, it, idx, false, true, true);
+                let i_x = self.iter(b, role, body, it, idx, false, true, true, None);
                 b.set_var(idx, i_x);
                 let it_x = b.bind_i32(varx(it) + 1);
                 b.set_var(it, it_x);
@@ -433,8 +442,22 @@ b.assume_trusted(
             let stop_p = b.bind_cond(!varx(it).lt(&nkv_m1));
             b.break_if(stop_p);
             b.end_loop();
+            if self.carry {
+                // carry with slots - 1 carried stages: the last `slots` windows are peeled (static parity 0, 1, 0, 1 ..); window nkv - slots issues the tile's last stage (nkv - 1), the next slots - 1 windows issue the
+                // NEXT tile's stages 0 .. slots - 2 (static slots 0 .. slots - 2; the host contract: nkv a multiple of slots); the last window loads no next fragment set
+                let r = self.slots as i32;
+                for w in 0..r {
+                    body.set_window_parity((w % 2) as u8);
+                    let cj = if w == 0 { None } else { Some((w - 1) as u8) };
+                    let i_w = self.iter(b, role, body, it, idx, false, w < r - 1, true, cj);
+                    b.set_var(idx, i_w);
+                    let it_w = b.bind_i32(varx(it) + 1);
+                    b.set_var(it, it_w);
+                }
+                return;
+            }
             body.set_window_parity(0);
-            let i_c = self.iter(b, role, body, it, idx, false, true, true);
+            let i_c = self.iter(b, role, body, it, idx, false, true, true, None);
             b.set_var(idx, i_c);
             let it_c = b.bind_i32(varx(it) + 1);
             b.set_var(it, it_c);
@@ -442,13 +465,13 @@ b.assume_trusted(
             let last_barrier = role != Role::B;
             let is_tail = b.bind_cond(ev(self.kv_len).lt((varx(it) << self.lg()) + self.tile_rows));
             b.begin_if(is_tail);
-            self.iter(b, role, body, it, idx, true, false, last_barrier);
+            self.iter(b, role, body, it, idx, true, false, last_barrier, None);
             b.else_();
-            self.iter(b, role, body, it, idx, false, false, last_barrier);
+            self.iter(b, role, body, it, idx, false, false, last_barrier, None);
             b.end_if();
             return;
         }
-        let i_next = self.iter(b, role, body, it, idx, false, true, true);
+        let i_next = self.iter(b, role, body, it, idx, false, true, true, None);
         b.set_var(idx, i_next);
         let it_next = b.bind_i32(varx(it) + 1);
         b.set_var(it, it_next);
@@ -459,9 +482,9 @@ b.assume_trusted(
         let is_tail = b.bind_cond(ev(self.kv_len).lt((varx(it) << self.lg()) + self.tile_rows));
         let last_barrier = role != Role::B;
         b.begin_if(is_tail);
-        self.iter(b, role, body, it, idx, true, false, last_barrier);
+        self.iter(b, role, body, it, idx, true, false, last_barrier, None);
         b.else_();
-        self.iter(b, role, body, it, idx, false, false, last_barrier);
+        self.iter(b, role, body, it, idx, false, false, last_barrier, None);
         b.end_if();
     }
 
@@ -605,7 +628,7 @@ b.assume_trusted(
 
     /// One iteration; returns the next ring index.
     #[allow(clippy::too_many_arguments)]
-    fn iter(&self, b: &mut FnBuilder, role: Role, body: &mut dyn PipeBody, it: VarId, idx: VarId, masked: bool, staged: bool, last_barrier: bool) -> ValueId {
+    fn iter(&self, b: &mut FnBuilder, role: Role, body: &mut dyn PipeBody, it: VarId, idx: VarId, masked: bool, staged: bool, last_barrier: bool, carry_j: Option<u8>) -> ValueId {
         let nkv = ev(self.nkv);
         match self.cadence {
             Cadence::TwoPhaseOffset => {
@@ -670,9 +693,13 @@ b.assume_trusted(
                     tile_rows: self.tile_rows,
                 };
                 self.prebind(b, &t);
-                if !staged && self.carry {
+                if !staged && self.carry && carry_j.is_none() {
                     // the peeled last window: the free slot (the one the previous window read) takes the first stage of the next output tile
                     body.stage_next_tile(b, role, &t.next);
+                }
+                if let (Some(j), false) = (carry_j, staged) {
+                    // the last window of a multi-stage carry: stage `j` of the next tile (the window loads no fragments, so the stage part of the rotated weave is skipped)
+                    body.stage_next_tile_j(b, role, t.n2.as_ref().expect("n2"), j);
                 }
                 let n2 = t.n2.clone().expect("n2");
                 // rotated weave: the staging of tile t+2 and its completion run two iterations ahead (`iter` +2)
@@ -681,12 +708,17 @@ b.assume_trusted(
                 let body_wants_live = body.wants_stage_live();
                 rotate(b, &ONE_WINDOW_PARTS, stage_sel, None, &mut |b, i| match i {
                     0 => {
-                        let key_n2 = b.let_i32(it_p2.lt(&nkv).select_i32(&it_p2, &nkv - 1) << lg);
-                        if body_wants_live {
-                            let live = b.bind_cond(it_p2.lt(&nkv));
-                            body.stage_live(b, live);
+                        if let Some(j) = carry_j {
+                            // a window of the multi-stage carry: the next tile's stage j instead of this tile's clamped stage
+                            body.stage_next_tile_j(b, role, &n2, j);
+                        } else {
+                            let key_n2 = b.let_i32(it_p2.lt(&nkv).select_i32(&it_p2, &nkv - 1) << lg);
+                            if body_wants_live {
+                                let live = b.bind_cond(it_p2.lt(&nkv));
+                                body.stage_live(b, live);
+                            }
+                            body.stage(b, role, &key_n2, &n2);
                         }
-                        body.stage(b, role, &key_n2, &n2);
                     }
                     1 => body.window(b, role, &t),
                     2 => {
