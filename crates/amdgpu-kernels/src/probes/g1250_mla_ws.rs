@@ -170,7 +170,7 @@ fn with_vopd(mut f: Function) -> Function {
 
 pub fn mla_g1250_qh16_ws() -> Function {
     // the default: scalar loads for the sequence bounds / scales / page ids, full page pairs + an odd tail page
-    with_mode2(with_vopd(mla_ws_with(MLA_WS_NAME, false, 64 | 256 | 16384 | 65536 | 131072 | 1073741824 | 2147483648 | (1u64 << 32) | (1u64 << 41), false)))
+    with_mode2(with_vopd(mla_ws_with(MLA_WS_NAME, false, 64 | 256 | 16384 | 65536 | 131072 | 1073741824 | 2147483648 | (1u64 << 32) | (1u64 << 41) | (1u64 << 48), false)))
 }
 
 /// `_ws` with the per-page mask and the O rescale branch-free (a select on every page; the rescale on every page).
@@ -367,7 +367,7 @@ pub fn mla_g1250_qh16_ws4() -> Function {
 /// `_ws` with wave pairs sharing a page (256 dims each), scalar loads and the odd tail page.
 pub fn mla_g1250_qh16_ws2() -> Function {
     // (2026-11-21: the pairwise merge with 8-byte packed direct stores: bits 33 .. 35; -1 % vs the merge + final pass)
-    with_mode2(with_vopd(mla_ws_with("mla_g1250_qh16_ws2", true, 64 | 256 | 16384 | 65536 | 1073741824 | 2147483648 | (1u64 << 32) | (1u64 << 33) | (1u64 << 34) | (1u64 << 35) | 1048576, false)))
+    with_mode2(with_vopd(mla_ws_with("mla_g1250_qh16_ws2", true, 64 | 256 | 16384 | 65536 | 1073741824 | 2147483648 | (1u64 << 32) | (1u64 << 33) | (1u64 << 34) | (1u64 << 35) | 1048576 | (1u64 << 47), false)))
 }
 
 /// Repro for the back end (not in the registry): `_wsstd` without the `wait_vm(0)` before the loop: the wait self-check rejects the output.
@@ -633,6 +633,14 @@ pub fn mla_g1250_qh16_wsE3() -> Function {
 
 pub fn mla_g1250_qh16_dco() -> Function {
     mla_ws_with("mla_g1250_qh16_dco", false, 64 | 256 | 16384 | 65536 | 131072 | 1073741824 | 2147483648 | (1u64 << 32) | (1u64 << 41) | (1u64 << 46), false)
+}
+
+pub fn mla_g1250_qh16_ws2P2() -> Function {
+    with_mode2(with_vopd(mla_ws_with("mla_g1250_qh16_ws2P2", true, WS2_BITS | (1u64 << 47), false)))
+}
+
+pub fn mla_g1250_qh16_wsV() -> Function {
+    with_mode2(with_vopd(mla_ws_with("mla_g1250_qh16_wsV", false, 64 | 256 | 16384 | 65536 | 131072 | 1073741824 | 2147483648 | (1u64 << 32) | (1u64 << 41) | (1u64 << 48), false)))
 }
 
 pub fn mla_g1250_qh16_wsbm() -> Function {
@@ -1084,6 +1092,74 @@ fn mla_ws_with(name: &str, dsplit: bool, branchless: u64, pipe: bool) -> Functio
     let soft = |b: &mut FnBuilder, svals: &[ValueId], page: ValueId| -> (ValueId, ValueId, ValueId, ValueId) {
         // valid tokens of this page (>= 64 except on the sequence's last page)
         let tok_lim = b.bind_i32(ev(ctx) - (ev(page) << 6));
+        if lean && branchless & (1u64 << 48) != 0 {
+            // (bit 48) packed lean softmax: the max on the raw (masked) scores (scale > 0), the exponents as x * scale - m by one
+            // v_pk_fma_f32 per pair, the sums by a v_pk_add_f32 tree
+            let mut x: Vec<ValueId> = Vec::with_capacity(32);
+            for j in 0..4 {
+                for r in 0..8u8 {
+                    let si = b.frag_slice(Opnd::Val(svals[j]), r, 1);
+                    let sf = f32_of(b, si);
+                    if masked_now.get() {
+                        let tk = b.bind_i32(ev(g) * 8 + (16 * j as i32 + r as i32));
+                        let ok = b.cmp(CmpPred::Lt, CmpTy::I32, tk, tok_lim);
+                        x.push(b.let_(Op::Select { ty: DType::F32, cond: Opnd::Val(ok), a: Opnd::Val(sf), b: Opnd::Val(neg) }));
+                    } else {
+                        x.push(sf);
+                    }
+                }
+            }
+            let mut mx = b.max3_f32(x[0], x[1], x[2]);
+            let mut r = 3;
+            while r + 1 < 32 {
+                mx = b.max3_f32(mx, x[r], x[r + 1]);
+                r += 2;
+            }
+            if r < 32 {
+                mx = b.max_f32(mx, x[r]);
+            }
+            let sw = b.let_(Op::Permlane16Swap { a: Opnd::Val(mx), b: Opnd::Val(mx) });
+            let s0 = b.frag_slice(Opnd::Val(sw), 0, 1);
+            let s1 = b.frag_slice(Opnd::Val(sw), 1, 1);
+            let s0f = f32_of(b, s0);
+            let s1f = f32_of(b, s1);
+            let pm_raw = b.max_f32(s0f, s1f);
+            let pm = b.mul_f32(pm_raw, cscale);
+            let m_new = b.max_f32(Opnd::Var(vm), pm);
+            let dm = b.sub_f32(Opnd::Var(vm), m_new);
+            let alpha = b.exp2_f32(dm);
+            let sc2 = b.frag2_dup(cscale);
+            let nm = b.neg_f32(m_new);
+            let nm2 = b.frag2_dup(nm);
+            let dp: Vec<ValueId> = (0..16)
+                .map(|k| {
+                    let pair = b.frag_cat(&[Opnd::Val(x[2 * k]), Opnd::Val(x[2 * k + 1])]);
+                    b.pk_fma_f32(pair, sc2, nm2)
+                })
+                .collect();
+            let mut p: Vec<ValueId> = Vec::with_capacity(32);
+            for k in 0..16 {
+                for h in 0..2u8 {
+                    let e = b.frag_slice(Opnd::Val(dp[k]), h, 1);
+                    let ef = f32_of(b, e);
+                    p.push(b.exp2_f32(ef));
+                }
+            }
+            let mut pairs: Vec<ValueId> = (0..16).map(|k| b.frag_cat(&[Opnd::Val(p[2 * k]), Opnd::Val(p[2 * k + 1])])).collect();
+            while pairs.len() > 1 {
+                pairs = (0..pairs.len() / 2).map(|k| b.pk_add_f32(pairs[2 * k], pairs[2 * k + 1])).collect();
+            }
+            let q0 = b.frag_slice(Opnd::Val(pairs[0]), 0, 1);
+            let q1 = b.frag_slice(Opnd::Val(pairs[0]), 1, 1);
+            let q0f = f32_of(b, q0);
+            let q1f = f32_of(b, q1);
+            let ps = b.add_f32(q0f, q1f);
+            let la = b.mul_f32(Opnd::Var(vl), alpha);
+            let lsum = b.add_f32(la, ps);
+            let parts: Vec<Opnd> = (0..8).map(|k| Opnd::Val(b.cvt_pk_fp8x4_f32(p[4 * k], p[4 * k + 1], p[4 * k + 2], p[4 * k + 3]))).collect();
+            let pa = b.frag_cat(&parts);
+            return (pa, alpha, m_new, lsum);
+        }
         if lean {
             let mut x: Vec<ValueId> = Vec::with_capacity(32);
             for j in 0..4 {
@@ -2044,6 +2120,8 @@ fn mla_ws_with(name: &str, dsplit: bool, branchless: u64, pipe: bool) -> Functio
         };
         let fo_r = rows(&mut b, fo);
         let fp_r = rows(&mut b, fp);
+        let fo_p: Vec<ValueId> = (0..4).map(|q| b.frag_cat(&[Opnd::Val(fo_r[2 * q]), Opnd::Val(fo_r[2 * q + 1])])).collect();
+        let fp_p: Vec<ValueId> = (0..4).map(|q| b.frag_cat(&[Opnd::Val(fp_r[2 * q]), Opnd::Val(fp_r[2 * q + 1])])).collect();
         // this wave's tiles: grp * hn .. + hn (dims db + 16 (grp hn + k) + m)
         let rbx = b.bind_i32((ev(bidx) * 16 + ev(g) * 8) * 1024 + (ev(db) + ev(grp) * (16 * hn as i32) + ev(m)) * 2);
         let prs: Vec<ValueId> = (0..8i32)
@@ -2081,7 +2159,22 @@ fn mla_ws_with(name: &str, dsplit: bool, branchless: u64, pipe: bool) -> Functio
                     continue;
                 }
                 if packed {
-                    let y: Vec<ValueId> = (0..8u8)
+                    let y: Vec<ValueId> = if branchless & (1u64 << 47) != 0 {
+                        // (bit 47) the combine in packed math: rows (2 q, 2 q + 1) as pairs, O * fo by v_pk_mul_f32, + P * fp by v_pk_fma_f32
+                        let mut out = Vec::with_capacity(8);
+                        for q in 0..4u8 {
+                            let o2 = b.frag_slice(Opnd::Var(ov[nt]), 2 * q, 2);
+                            let p2 = b.frag_slice(Opnd::Val(op[k]), 2 * q, 2);
+                            let y2 = b.pk_mul_f32(o2, fo_p[q as usize]);
+                            let y2 = b.pk_fma_f32(p2, fp_p[q as usize], y2);
+                            for h in 0..2u8 {
+                                let e = b.frag_slice(Opnd::Val(y2), h, 1);
+                                out.push(f32_of(&mut b, e));
+                            }
+                        }
+                        out
+                    } else {
+                        (0..8u8)
                         .map(|r| {
                             let e = b.frag_slice(Opnd::Var(ov[nt]), r, 1);
                             let ef = f32_of(&mut b, e);
@@ -2091,7 +2184,8 @@ fn mla_ws_with(name: &str, dsplit: bool, branchless: u64, pipe: bool) -> Functio
                             let y1 = b.mul_f32(xf, fp_r[r as usize]);
                             b.add_f32(y0, y1)
                         })
-                        .collect();
+                        .collect()
+                    };
                     if p16w {
                         store_rows_packed16(&mut b, &y, o16w, h2w, h4w, p16w_p, 32 * k as u32);
                     } else if p8w {
