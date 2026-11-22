@@ -37,7 +37,10 @@ pub fn choose(m: i64, n: i64, k: i64) -> Option<F4Choice> {
     if let Some(t) = tiles(256, 256) {
         let grid4 = (m / 256) % 4 == 0 && (n / 256) % 4 == 0;
         // many tiles: the persistent 4 x 4 multicast kernel with the carried first stage
-        if t >= 256 && grid4 && k % 1024 == 0 && k >= 2048 {
+        // the host`s default persistent grid is 256 workgroups = TX x GYS: GYS = 256 / TX must be a multiple of the cluster rows (4) and divide the tile rows
+        let tx = n / 256;
+        let gys_ok = 256 % tx == 0 && (256 / tx) % 4 == 0 && (m / 256) % (256 / tx) == 0;
+        if t >= 256 && grid4 && gys_ok && k % 1024 == 0 && k >= 2048 {
             return Some(F4Choice { kernel: PCC, block: (256, 256, 128), cluster: Some((4, 4)), persistent: true });
         }
         // one 256 x 256 tile per CU with a K the carry does not accept: the multicast kernel without it

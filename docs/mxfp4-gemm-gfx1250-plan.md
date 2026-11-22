@@ -11,7 +11,7 @@ shape (the code objects declare cluster dims / K slots / layout and the hosts re
 |---|---|---|
 | M x N = exactly 256 tiles of 128 x 128 (2048 x 2048, 1024 x 4096, 4096 x 1024) | `gemm_g1250_tdm_stage_f4_128x128_ks4_s2_epit_roles` | `128 128 128` |
 | M x N = exactly 256 tiles of 256 x 128 (4096 x 2048, 2048 x 4096), grid divisible by 4 x 4 | `..._256x128_ks4_s2_epit_roles_c4x4_lock` | `256 128 128`, `CLUSTER=4,4` |
-| >= 256 tiles of 256 x 256, grid divisible by 4 x 4, K a multiple of 1024 and >= 2048 | `..._256x256_ks4_s2_epit_roles_c4x4_lock_persist_carry` (PCC) | `256 256 128`, `CLUSTER=4,4`, default `PERSIST` |
+| >= 256 tiles of 256 x 256, grid divisible by 4 x 4, the default persistent grid valid (GYS = 256 / (N / 256) a multiple of 4 dividing M / 256: N = 1024, 2048, 4096, 8192 ... but not 5120), K a multiple of 1024 and >= 2048 | `..._256x256_ks4_s2_epit_roles_c4x4_lock_persist_carry` (PCC) | `256 256 128`, `CLUSTER=4,4`, default `PERSIST` |
 | 256 tiles of 256 x 256 on a 4 x 4 grid, K not a multiple of 1024 | `..._256x256_ks4_s2_epit_roles_c4x4_lock` | `CLUSTER=4,4` |
 | everything else (M, N multiples of 256) | `..._256x256_ks4_s2_epit_roles` (D) | `256 256 128` |
 
