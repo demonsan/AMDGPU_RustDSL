@@ -190,6 +190,7 @@ int main(int argc, char** argv) {
             if (gy % g_cy || ty % gy) { fprintf(stderr, "LAUNCH-REFUSED: persistent cluster: GYS=%u must be a multiple of %d and divide the tile rows %d\n", gy, g_cy, ty); return 2; }
         }
         if (stage == 1 && gx == 1 && gy == 1) break;
+        g1250_check_grid(argv[1], kn, gx, gy, tx, ty, g_cx, g_cy, stage == 0);   // the kernel's declared grid kind against this launch, before it
         hipEvent_t e;
         HC(hipEventCreate(&e));
         HC(launch(fn, gx, gy, THR, cfg));
@@ -245,6 +246,7 @@ int main(int argc, char** argv) {
         unsigned gx = N / BN, gy = M / BM;
         if (persist) { gx = persist; gy = 1; ka.ystep = persist / tx; }
         if (persist && g_cx * g_cy > 1) { gx = tx; gy = persist / tx; ka.ystep = gy; }   // a persistent cluster: a (TX, GYS) grid
+        g1250_check_grid(argv[1], kn, gx, gy, tx, ty, g_cx, g_cy, false);
         for (int w = 0; w < 3; ++w) HC(launch(fn, gx, gy, THR, cfg));
         HC(hipEventRecord(e0, nullptr));
         for (int i = 0; i < iters; ++i) HC(launch(fn, gx, gy, THR, cfg));

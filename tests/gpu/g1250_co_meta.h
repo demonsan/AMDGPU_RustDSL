@@ -10,8 +10,9 @@
 #include <string>
 #include <vector>
 #include <unistd.h>
+#include "g1250_launch_grid.h"
 
-struct CoMeta { long kernarg = -1; long max_flat = -1; long cluster = 0; long abi = 0; long ws_bytes = 0; long ctr_bytes = 0; long bpre = 0; long sshuf = 0; };   // cluster: work-groups per cluster the kernel was built for (0 = not a cluster kernel)
+struct CoMeta { long kernarg = -1; long max_flat = -1; long cluster = 0; long abi = 0; long ws_bytes = 0; long ctr_bytes = 0; long bpre = 0; long sshuf = 0; long pgrid = 0; };   // cluster: work-groups per cluster the kernel was built for (0 = not a cluster kernel)
 
 static inline bool co_msgpack_int(const std::vector<unsigned char>& d, size_t p, long* v) {
     if (p >= d.size()) return false;
@@ -83,6 +84,7 @@ static inline CoMeta co_meta(const char* path, const char* kname) {
         last_int(std::string(1, (char)(0xa0 | 21)) + ".amdc_split_ctr_bytes", &m.ctr_bytes);
         last_int(std::string(1, (char)(0xa0 | 18)) + ".amdc_b_preshuffle", &m.bpre);
         last_int(std::string(1, (char)(0xa0 | 22)) + ".amdc_scale_preshuffle", &m.sshuf);
+        last_int(std::string(1, (char)(0xa0 | 21)) + ".amdc_persistent_grid", &m.pgrid);
         break;
     }
     return m;
@@ -122,6 +124,13 @@ static inline void g1250_check_scale_shuf(const char* path, const char* kname, b
         fprintf(stderr, "LAUNCH-REFUSED: kernel %s %s pre-shuffled scales (aiter layout [rows / 32][K / 128][32][4]), the host %s them (SCALE_SHUF=1)\n", kname, m.sshuf ? "needs" : "does not take", host_shuf ? "passes" : "passes no");
         _exit(2);
     }
+}
+// the launch grid: a persistent kernel declares its grid kind (`.amdc_persistent_grid`: 1 = persistent cluster, 2 = persistent without cluster, 0 / absent = not persistent) and the host refuses any other
+// grid, right before the launch (tests/gpu/g1250_launch_grid.h; tx, ty = the tile grid N / BN, M / BM; cx, cy = the launch cluster; smoke = the host's first small launch)
+static inline void g1250_check_grid(const char* path, const char* kname, long gx, long gy, long tx, long ty, long cx, long cy, bool smoke) {
+    const CoMeta m = co_meta(path, kname);
+    if (m.kernarg < 0) return;   // the metadata was not found: g1250_check_launch reports it
+    g1250_grid_refuse_if((int)m.pgrid, smoke, gx, gy, tx, ty, cx, cy, kname);
 }
 // the cluster launch shape: a kernel built for a cluster of N work-groups must be launched with exactly N per cluster, and a plain kernel must not be (its work-group ids come from different registers)
 static inline void g1250_check_cluster(const char* path, const char* kname, long launch_cluster /* work-groups per cluster the host launches (1 = none) */) {

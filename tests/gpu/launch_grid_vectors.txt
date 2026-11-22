@@ -1,0 +1,40 @@
+# Test vectors of the launch-grid contract (tests/gpu/g1250_launch_grid.h and crates/amdgpu-kernels/src/probes/g1250_launch_grid.rs implement the SAME function; both read this file).
+# columns: kind smoke gx gy tx ty cx cy expect
+# kind: 0 = not persistent (grid = tile grid), 1 = persistent cluster (TX, GYS grid), 2 = persistent without cluster (gx work-groups, gy = 1)
+# smoke: 1 = the first (smoke) launch of the host (one tile column group / one cluster), 0 = the real launch
+# expect: ok | err
+# --- non-persistent ---
+0 0 16 16 16 16 1 1 ok
+0 0 32 8 32 8 4 4 ok
+0 0 30 8 30 8 4 4 err
+0 0 16 15 16 15 4 4 err
+0 0 16 16 16 8 1 1 err
+0 1 4 4 32 8 4 4 ok
+0 1 1 1 32 8 1 1 ok
+0 1 4 4 30 8 4 4 err
+# --- persistent cluster ---
+1 0 16 16 16 16 4 4 ok
+1 0 32 8 32 32 4 4 ok
+1 0 64 4 64 64 4 4 ok
+1 0 16 8 16 16 4 4 ok
+1 0 16 6 16 16 4 4 err
+1 0 16 32 16 16 4 4 err
+1 0 12 12 12 12 4 4 ok
+1 0 20 20 20 20 4 4 ok
+1 0 20 8 20 20 4 4 err
+1 0 16 16 16 16 1 1 err
+1 0 15 12 15 12 4 4 err
+1 0 16 4 16 18 4 4 err
+1 1 16 4 16 16 4 4 ok
+1 1 16 4 16 18 4 4 err
+1 1 16 8 16 16 4 4 err
+# --- persistent without cluster ---
+2 0 16 1 16 16 1 1 ok
+2 0 256 1 32 32 1 1 ok
+2 0 32 1 32 32 1 1 ok
+2 0 48 1 32 32 1 1 err
+2 0 2048 1 32 32 1 1 err
+2 0 12 1 12 12 1 1 err
+2 0 32 2 32 32 1 1 err
+2 1 32 1 32 32 1 1 ok
+2 1 64 1 32 32 1 1 err
