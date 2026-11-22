@@ -631,6 +631,10 @@ pub fn mla_g1250_qh16_wsE3() -> Function {
     with_mode2(with_vopd(mla_ws_with("mla_g1250_qh16_wsE3", false, 64 | 256 | 16384 | 65536 | 131072 | 1073741824 | 2147483648 | (1u64 << 32) | (1u64 << 41) | (1u64 << 45), false)))
 }
 
+pub fn mla_g1250_qh16_dco() -> Function {
+    mla_ws_with("mla_g1250_qh16_dco", false, 64 | 256 | 16384 | 65536 | 131072 | 1073741824 | 2147483648 | (1u64 << 32) | (1u64 << 41) | (1u64 << 46), false)
+}
+
 pub fn mla_g1250_qh16_wsbm() -> Function {
     mla_ws_with("mla_g1250_qh16_wsbm", false, 1, false)
 }
@@ -939,7 +943,10 @@ fn mla_ws_with(name: &str, dsplit: bool, branchless: u64, pipe: bool) -> Functio
     }
     // one page = one tensor op (4608 x 8 bytes), padded by the plan
     // bit 25: the page as a 2D tile (72 rows of 512 bytes) instead of one 36 KB row (the same LDS stream, so the same padded layout)
-    let tile = if branchless & 33554432 != 0 {
+    let tile = if branchless & (1u64 << 46) != 0 {
+        // (bit 46, timing deletion) compute only: every page "load" is one 64-byte row (the compute reads stale LDS)
+        TensorTile { data_size: 8, tensor_dim: [Opnd::I32(8), Opnd::I32(1)], stride0: Opnd::I32(8), tile: [8, 1], pad: layout.pad, wg_mask: 0 }
+    } else if branchless & 33554432 != 0 {
         TensorTile { data_size: 8, tensor_dim: [Opnd::I32(64), Opnd::I32(PAGE_BYTES / 512)], stride0: Opnd::I32(64), tile: [64, (PAGE_BYTES / 512) as u16], pad: layout.pad, wg_mask: 0 }
     } else {
         TensorTile { data_size: 8, tensor_dim: [Opnd::I32(PAGE_BYTES / 8), Opnd::I32(1)], stride0: Opnd::I32(PAGE_BYTES / 8), tile: [(PAGE_BYTES / 8) as u16, 1], pad: layout.pad, wg_mask: 0 }
