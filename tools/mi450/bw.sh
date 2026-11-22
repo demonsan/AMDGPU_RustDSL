@@ -13,6 +13,6 @@ run() { out=$(gpurun $O/host $O/$1.co $1 $2 $3 ${4:-20} 2>&1); echo "$out" | gre
 run probe_g1250_bw_load 1 64 3
 run probe_g1250_bw_tdm 1 64 3
 for k in ${KS:-probe_g1250_bw_load probe_g1250_bw_tdm}; do
-  for cfg in ${CFGS:-"64 16" "256 16" "1024 16" "4096 16" "4096 64" "8192 32"}; do set -- $cfg; run $k $1 $2; done
+  for cfg in ${CFGS:-"64 16" "256 16" "1024 16" "4096 16" "4096 64" "2048 128"}; do set -- $cfg; run $k $1 $2; done
 done
 echo BW-DONE

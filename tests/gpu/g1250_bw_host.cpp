@@ -23,6 +23,8 @@ int main(int argc, char** argv) {
     const int reps = argc > 5 ? atoi(argv[5]) : 20;
     const bool tdm = std::strstr(kn, "_tdm") != nullptr;
     const long rows = mib * 64;   // 16 KiB rows
+    // the probes address src with 32-bit byte offsets: at most 4 GiB
+    if (mib > 4096) { std::fprintf(stderr, "at most 4096 MiB (32-bit byte offsets in the probes)\n"); return 1; }
     if (rows % iters != 0 || (tdm && iters < 4)) { std::fprintf(stderr, "MiB * 64 must be a multiple of iters (and iters >= 4 for tdm)\n"); return 1; }
     const long wgs = rows / iters;
     const int wg_size = tdm ? 32 : 256;
