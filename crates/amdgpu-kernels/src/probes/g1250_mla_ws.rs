@@ -708,6 +708,18 @@ pub fn mla_g1250_qh16_s4() -> Function {
     with_mode2(with_vopd(mla_ws_with("mla_g1250_qh16_s4", false, WS4_BITS | (1u64 << 54), false)))
 }
 
+pub fn mla_g1250_qh16_ws2L() -> Function {
+    with_mode2(with_vopd(mla_ws_with("mla_g1250_qh16_ws2L", true, WS2_BITS | (1u64 << 55), false)))
+}
+
+pub fn mla_g1250_qh16_ws4L() -> Function {
+    with_mode2(with_vopd(mla_ws_with("mla_g1250_qh16_ws4L", false, WS4_BITS | (1u64 << 55), false)))
+}
+
+pub fn mla_g1250_qh16_s2L() -> Function {
+    with_mode2(with_vopd(mla_ws_with("mla_g1250_qh16_s2L", true, WS2_BITS | (1u64 << 54) | (1u64 << 55), false)))
+}
+
 pub fn mla_g1250_qh16_wsbm() -> Function {
     mla_ws_with("mla_g1250_qh16_wsbm", false, 1, false)
 }
@@ -961,7 +973,9 @@ fn mla_ws_with(name: &str, dsplit: bool, branchless: u64, pipe: bool) -> Functio
     } else {
         None
     };
-    let early_qk = if early || fastpro { Some((ld(&mut b, pqs, zero), ld(&mut b, pks, zero))) } else { None };
+    // (bit 55) the scales after the first page's tensor load: its scalar chain (bounds -> page id -> TDM) then waits for nothing else
+    let scales_late = branchless & (1u64 << 55) != 0;
+    let early_qk = if (early || fastpro) && !scales_late { Some((ld(&mut b, pqs, zero), ld(&mut b, pks, zero))) } else { None };
     let bo = b.let_(Op::ShlI32(Opnd::Val(bidx), Opnd::I32(2)));
     let kv0 = ld(&mut b, pltp, bo);
     let bo4 = b.add_i32(bo, Opnd::I32(4));
