@@ -623,6 +623,10 @@ pub fn mla_g1250_qh16_wsE2() -> Function {
     with_mode2(with_vopd(mla_ws_with("mla_g1250_qh16_wsE2", false, 64 | 256 | 16384 | 65536 | 131072 | 1073741824 | 2147483648 | (1u64 << 32) | (1u64 << 41) | (1u64 << 43), false)))
 }
 
+pub fn mla_g1250_qh16_dlo() -> Function {
+    mla_ws_with("mla_g1250_qh16_dlo", false, 64 | 256 | 16384 | 65536 | 131072 | 1073741824 | 2147483648 | (1u64 << 32) | (1u64 << 41) | (1u64 << 44), false)
+}
+
 pub fn mla_g1250_qh16_wsbm() -> Function {
     mla_ws_with("mla_g1250_qh16_wsbm", false, 1, false)
 }
@@ -1335,6 +1339,18 @@ fn mla_ws_with(name: &str, dsplit: bool, branchless: u64, pipe: bool) -> Functio
     };
     // one page, in order: S, softmax, rescale, PV, the running max / sum; the slot's reads complete before the next stage overwrites it
     let compute = |b: &mut FnBuilder, s: usize, local: amdgpu_dsl::I32| {
+        if branchless & (1u64 << 44) != 0 {
+            // (bit 44, timing deletion) loads only: one LDS word of the page read (the slot consumed), no compute
+            let gen = b.bind_i32(local.clone());
+            let mine = kw[s].mine(w);
+            let a = b.bind_i32(mine.base() + ev(lane) * 4);
+            let v = mine.read_back(b, gen, |b| b.load_lds(a, MemTy::B32));
+            let vf = f32_of(b, v);
+            let ns = b.add_f32(Opnd::Var(vl), vf);
+            b.set_var(vl, Opnd::Val(ns));
+            b.wait_lds(0);
+            return;
+        }
         let gen = b.bind_i32(local.clone());
         let half = (s & 1) as usize;
         let page = page_of(b, local);
