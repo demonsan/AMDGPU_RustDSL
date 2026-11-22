@@ -498,7 +498,7 @@ pub fn gemm_tdm_stage_f4_256x256_ks4_s2(name: &str, relax: bool, roles: bool) ->
 pub fn gemm_tdm_stage_f4_256x256_ks1_cluster(name: &str) -> Function {
     let ks: i32 = if name.contains("_ks2_s") { 2 } else { 1 };
     let slots: u8 = name.split(if ks == 2 { "_ks2_s" } else { "_ks1_s" }).nth(1).and_then(|r| r.chars().next()).and_then(|c| c.to_digit(10)).unwrap_or(5) as u8;
-    gemm_tdm_stage_f4_ring(name, F4Shape { wm: 2, wn: 2, tm: 4, tn: 8, ks, relax: name.contains("_relax"), cx: 4, cy: 4, bf16: false, lock: true, split: name.contains("_split") }, true, false, false, true, RingOpts { slots, epilogue_lds: 2, roles: true, scale_shuf: name.contains("_sshuf"), pre3: name.contains("_pre3"), stamps: name.ends_with("_stamps"), ..RingOpts::default() })
+    gemm_tdm_stage_f4_ring(name, F4Shape { wm: 2, wn: 2, tm: 4, tn: 8, ks, relax: name.contains("_relax"), cx: 4, cy: 4, bf16: false, lock: true, split: name.contains("_split") }, true, false, false, true, RingOpts { slots, epilogue_lds: 2, roles: true, persistent: name.contains("_persist"), scale_shuf: name.contains("_sshuf"), pre3: name.contains("_pre3"), stamps: name.ends_with("_stamps"), ..RingOpts::default() })
 }
 
 /// The ks 4 two-slot tile in a lockstep multicast cluster of `cx` x `cy` workgroups (one cluster barrier per 512 K).
@@ -767,7 +767,7 @@ pub fn gemm_tdm_stage_f4_ring(name: &str, sh: F4Shape, coop: bool, grouped: bool
     }
     // persistent + cluster: the grid is (TX, GYS) work-groups in clusters of cx x cy; every work-group loops over the tile rows gy + k GYS (GYS a multiple of cy, TY = GYS NR rows in all): the 16 work-groups of a
     // cluster run the same number of tiles, the cluster barrier at every tile start (after the previous tile's epilogue) keeps a peer's multicast out of an LDS still used for staging
-    assert!(!persistent || ring.slots == 2 || sh.cx * sh.cy == 1, "persistent cluster: the 2-slot ring");
+    assert!(!persistent || ring.slots == 2 || sh.cx * sh.cy == 1 || name.contains("_xpipe2"), "persistent cluster: the 2-slot ring (or the R-slot cross-stage pipeline, experiment)");
     if persistent {
         // the outermost loop is the persistent tile loop (G5 verifies one tile body ending quiescent)
         b.persistent_tile_loop();
