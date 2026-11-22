@@ -251,23 +251,36 @@ pub fn probe_g1250_bw_pagew(hex: &str) -> Option<Function> {
     let mut j = Opnd::Var(junk);
     let reps = if mask & 2 != 0 { 2 } else if mask & 1 != 0 { 1 } else { 0 };
     let lb = b.bind_i32(ev(prev) + ev(lane) * 16);
+    // (batches of 8 loads issued before any is consumed, as the MLA's fragment loads are: the reads are not one latency chain)
     for _ in 0..reps {
-        for k in 0..72i32 {
-            let a = b.bind_i32(ev(lb) + 512 * k);
-            let x = b.load_lds_b128(a);
-            let s = b.frag_slice(Opnd::Val(x), (k % 4) as u8, 1);
-            let y = b.let_(Op::XorI32(j, Opnd::Val(s)));
-            j = Opnd::Val(y);
+        for k0 in (0..72i32).step_by(8) {
+            let xs: Vec<_> = (k0..k0 + 8)
+                .map(|k| {
+                    let a = b.bind_i32(ev(lb) + 512 * k);
+                    b.load_lds_b128(a)
+                })
+                .collect();
+            for (i, x) in xs.into_iter().enumerate() {
+                let s = b.frag_slice(Opnd::Val(x), (i % 4) as u8, 1);
+                let y = b.let_(Op::XorI32(j, Opnd::Val(s)));
+                j = Opnd::Val(y);
+            }
         }
     }
     if mask & 8 != 0 {
         let tb = b.bind_i32(ev(prev) + ev(lane) * 8);
-        for k in 0..144i32 {
-            let a = b.bind_i32(ev(tb) + 256 * k);
-            let x = b.load_lds_tr_b8(a);
-            let s = b.frag_slice(Opnd::Val(x), (k % 2) as u8, 1);
-            let y = b.let_(Op::XorI32(j, Opnd::Val(s)));
-            j = Opnd::Val(y);
+        for k0 in (0..144i32).step_by(16) {
+            let xs: Vec<_> = (k0..k0 + 16)
+                .map(|k| {
+                    let a = b.bind_i32(ev(tb) + 256 * k);
+                    b.load_lds_tr_b8(a)
+                })
+                .collect();
+            for (i, x) in xs.into_iter().enumerate() {
+                let s = b.frag_slice(Opnd::Val(x), (i % 2) as u8, 1);
+                let y = b.let_(Op::XorI32(j, Opnd::Val(s)));
+                j = Opnd::Val(y);
+            }
         }
     }
     b.set_var(junk, j);
