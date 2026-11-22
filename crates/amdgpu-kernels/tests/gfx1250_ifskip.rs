@@ -24,5 +24,6 @@ fn ifskip_keeps_the_signal_in_the_block_and_encodes() {
     // fewer blocks: every leader if lost its two blocks
     let labels = |a: &str| a.lines().filter(|l| l.starts_with("BB")).count();
     assert!(labels(&skip.asm) < labels(&base.asm), "ifskip did not remove blocks");
-    amdgpu_target::gfx1250_co::enc::encode_text(&skip.asm).expect("the ifskip form encodes");
+    let body: String = skip.asm.lines().take_while(|l| !l.starts_with(".size")).collect::<Vec<_>>().join("\n");
+    amdgpu_codegen::amdgpu_target::gfx1250_co::encode_text(&body).expect("the ifskip form encodes");
 }
