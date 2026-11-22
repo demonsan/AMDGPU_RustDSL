@@ -44,7 +44,7 @@ pub fn kernel_by_name_raw(name: &str) -> Option<amdgpu_dsl::Function> {
             let tail = &rest[digits.len()..];
             if let Some(tokens) = tail.strip_prefix("_epit_roles") {
                 if !digits.is_empty()
-                    && digits.parse::<u32>().map_or(false, |d| (3..=12).contains(&d))
+                    && digits.parse::<u32>().map_or(false, |d| (2..=12).contains(&d))
                     && tokens.split('_').filter(|s| !s.is_empty()).all(|t| ["lazy", "sshuf", "pre3", "stamps"].contains(&t))
                 {
                     return Some(crate::probes::g1250_gemm::gemm_tdm_stage_f4_skinny(name));
