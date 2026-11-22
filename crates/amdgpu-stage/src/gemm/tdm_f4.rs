@@ -167,6 +167,10 @@ pub struct TdmF4Body {
     pub row1: bool,
     /// timing-only bound: no scale tiles are loaded or read (every scale operand is a constant register): wrong results, measures the LDS / L2 cost of the scales
     pub noscale: bool,
+    /// cross-stage fragment pipeline (ks 1, lock cluster kernels): the fragments of window t + 1 are read while the WMMAs of window t run, and the stage barrier of window t + 1 is taken at the START of window t
+    /// (after the relaxed landing wait), so the fragment pipeline does not restart at the stage boundary; the fragments are loop-carried (`xvars`: A, A scales, B, B scales)
+    pub xpipe: bool,
+    pub xvars: Vec<VarId>,
     /// wide scale loads: ONE `ds_load_b128` per scale row block at the start of the window returns the scales of all four sub-steps (16 bytes per row = K / 32 for 512 K): 8 - 12 LDS instructions per window instead of 48
     pub wsc: bool,
     /// K rotation (cluster kernels): the tile's K slices are visited from a per-cluster start (physical K offset = (logical + rot) mod K): the clusters of a row / column no longer request the same A / B slice at the same time
@@ -360,6 +364,9 @@ impl PipeBody for TdmF4Body {
     }
 
     fn stage_complete(&mut self, b: &mut FnBuilder, _role: Role, _slot: &SlotIdx) {
+        if self.xpipe && self.steady {
+            return;   // the landing wait and the barriers are at the start of the next window
+        }
         // (the stamps of the lock path: the tensor wait = window end -> data landed; the barrier phase = from there to the next stage, i.e. the workgroup and the cluster barriers)
         if self.sh.cx * self.sh.cy > 1 && self.sh.lock && self.sh.split && self.steady {
             // the signal went out in the window (every wave had read its fragments); our tensor wait, every wave done (the workgroup barrier), then the cluster wait
@@ -454,13 +461,38 @@ impl PipeBody for TdmF4Body {
             } else {
                 Vec::new()
             })
+            .chain(if self.xpipe {
+                let (tm, tn) = (self.sh.tm, self.sh.tn);
+                let nsb = if self.row1 { tn / 2 } else { tn };
+                let mut v: Vec<(DType, Opnd)> = Vec::new();
+                let z16 = b.let_(Op::FragZero { ty: DType::Frag16 });
+                let z8 = b.let_(Op::FragZero { ty: DType::Frag8 });
+                let z1 = b.c_i32(0);
+                for _ in 0..tm {
+                    v.push((DType::Frag16, Opnd::Val(z16)));
+                }
+                for _ in 0..tm {
+                    v.push((DType::I32, Opnd::Val(z1)));
+                }
+                for _ in 0..tn {
+                    v.push((DType::Frag8, Opnd::Val(z8)));
+                }
+                for _ in 0..nsb {
+                    v.push((DType::I32, Opnd::Val(z1)));
+                }
+                v
+            } else {
+                Vec::new()
+            })
             .collect()
     }
 
     fn bind_state(&mut self, vars: &[VarId]) {
         let n = (self.sh.tm * self.sh.tn) as usize;
+        let ns = if self.stamps { 6 } else { 0 };
         self.acc = vars[..n].to_vec();
-        self.stamp_vars = vars[n..].to_vec();
+        self.stamp_vars = vars[n..n + ns].to_vec();
+        self.xvars = vars[n + ns..].to_vec();
         self.steady = true;
     }
 
@@ -486,6 +518,7 @@ impl PipeBody for TdmF4Body {
             fb: Vec<Opnd>,
             sb: Vec<Opnd>,
         }
+        let (nra, nrb, nrsa, nrsb) = (a_s.at(&t.next), b_s.at(&t.next), sa_s.at(&t.next), sb_s.at(&t.next));
         let wsc_v: Option<(Vec<ValueId>, Vec<ValueId>)> = if wsc_c && !noscale_c {
             assert!(!scale_shuf_c && sh.ks == 4, "wide scale loads: row-major scales, 512-K slots");
             let mut sa4: Vec<ValueId> = Vec::new();
@@ -578,7 +611,117 @@ impl PipeBody for TdmF4Body {
             }
             f
         };
+        let load_next = |b: &mut FnBuilder, s: i32| -> Frags {
+            let mut f = Frags { fa: Vec::new(), sa: Vec::new(), fb: Vec::new(), sb: Vec::new() };
+            nra.read(b, |b| {
+                for i in 0..sh.tm {
+                    let mut parts: Vec<Opnd> = Vec::new();
+                    for half in 0..2 {
+                        for piece in 0..2 {
+                            let addr = b.bind_i32((match sb_static { Some(v) => ev(v[0]), None => nra.base() + ev(abase) }) + (if pre3_c { (i * 2 + half) * 4096 + s * 1024 + piece * 512 } else { (i * 32 + half * if perm_c { 8 } else { 16 }) * arow + s * 64 + piece * 32 }));
+                            parts.push(Opnd::Val(b.load_lds_b128(addr)));
+                        }
+                    }
+                    f.fa.push(Opnd::Val(b.frag_cat(&parts)));
+                }
+            });
+            if noscale_c {
+                let c = b.c_i32(0x7f7f_7f7f);
+                for _ in 0..sh.tm {
+                    f.sa.push(Opnd::Val(c));
+                }
+                for _ in 0..sh.tn {
+                    f.sb.push(Opnd::Val(c));
+                }
+            }
+            if let Some((sa4, sb4)) = &wsc_v {
+                for &v in sa4 {
+                    f.sa.push(Opnd::Val(b.frag_slice(Opnd::Val(v), s as u8, 1)));
+                }
+                for &v in sb4 {
+                    f.sb.push(Opnd::Val(b.frag_slice(Opnd::Val(v), s as u8, 1)));
+                }
+            }
+            if !noscale_c && wsc_v.is_none() {
+            nrsa.read(b, |b| {
+                for i in 0..sh.tm {
+                    let st = if scale_shuf_c { 128 * s } else { 4 * s };
+                    let addr = b.bind_i32((match sb_static { Some(v) => ev(v[2]), None => nrsa.base() + ev(sabase) }) + i * 32 * srow_bytes + st);
+                    f.sa.push(Opnd::Val(b.load_lds_b32(addr)));
+                }
+            });
+            }
+            nrb.read(b, |b| {
+                for j in 0..sh.tn {
+                    let mut parts: Vec<Opnd> = Vec::new();
+                    for piece in 0..2 {
+                        let addr = b.bind_i32((match sb_static { Some(v) => ev(v[1]), None => nrb.base() + ev(bbase) }) + (if pre3_c { j * 4096 + s * 1024 + piece * 512 } else { j * 16 * brow + s * 64 + piece * 32 }));
+                        parts.push(Opnd::Val(b.load_lds_b128(addr)));
+                    }
+                    f.fb.push(Opnd::Val(b.frag_cat(&parts)));
+                }
+            });
+            if !noscale_c && wsc_v.is_none() {
+            nrsb.read(b, |b| {
+                if row1_c {
+                    for p in 0..sh.tn / 2 {
+                        let st = if scale_shuf_c { 128 * s } else { 4 * s };
+                        let addr = b.bind_i32((match sb_static { Some(v) => ev(v[3]), None => nrsb.base() + ev(sbbase) }) + p * 32 * srow_bytes + st);
+                        f.sb.push(Opnd::Val(b.load_lds_b32(addr)));
+                    }
+                } else {
+                for j in 0..sh.tn {
+                    // preshuffled: B block j covers rows 16 j .. of the 32-row block j / 2 (lanes m at 16 (j % 2) + m)
+                    let (jt, st) = if scale_shuf_c { ((j / 2) * 32 * srow_bytes + (j % 2) * 64, 128 * s) } else { (j * 16 * srow_bytes, 4 * s) };
+                    let addr = b.bind_i32((match sb_static { Some(v) => ev(v[3]), None => nrsb.base() + ev(sbbase) }) + jt + st);
+                    f.sb.push(Opnd::Val(b.load_lds_b32(addr)));
+                }
+                }
+            });
+            }
+            f
+        };
         // software pipeline inside the window: the loads of sub-step s + 1 are issued before the WMMAs of s
+        if self.xpipe {
+            assert!(sh.ks == 1 && sh.cx * sh.cy > 1 && sh.lock && self.slot_bases.is_empty() && !self.nowin, "xpipe: ks 1, lock cluster, dynamic slots");
+            let (nfa, nsa_, nfb) = (sh.tm as usize, sh.tm as usize, sh.tn as usize);
+            // window 0 of the tile: the fragments of slot 0 (stage 0 has landed and was published by the prologue)
+            let first = b.bind_cond(amdgpu_dsl::ox(t.it.clone()).eq(0));
+            b.begin_if(first);
+            let f0 = load(b, 0);
+            for (k, o) in f0.fa.iter().chain(f0.sa.iter()).chain(f0.fb.iter()).chain(f0.sb.iter()).enumerate() {
+                b.set_var(self.xvars[k], *o);
+            }
+            b.end_if();
+            // the stage barrier of the next stage: our landing wait (the later stages stay in flight), every wave has completed its reads (the fragments of this window), the cluster rendezvous
+            b.wait_tensor((if self.roles { 2 } else { 4 }) * (self.depth - 2));
+            b.wait_lds(0);
+            b.barrier();
+            b.begin_if(Opnd::Val(self.leader));
+            b.barrier_signal(-3);
+            b.end_if();
+            b.barrier_wait(-3);
+            let cur = Frags {
+                fa: (0..nfa).map(|k| Opnd::Var(self.xvars[k])).collect(),
+                sa: (nfa..nfa + nsa_).map(|k| Opnd::Var(self.xvars[k])).collect(),
+                fb: (nfa + nsa_..nfa + nsa_ + nfb).map(|k| Opnd::Var(self.xvars[k])).collect(),
+                sb: (nfa + nsa_ + nfb..self.xvars.len()).map(|k| Opnd::Var(self.xvars[k])).collect(),
+            };
+            let next = if t.staged { Some(load_next(b, 0)) } else { None };
+            for i in 0..sh.tm {
+                for j in 0..sh.tn {
+                    let acc = self.acc[(i * sh.tn + j) as usize];
+                    let d = b.wmma_scaled(WmmaKind::ScaleF4_32x16x128, cur.fa[i as usize], cur.fb[j as usize], Some(Opnd::Var(acc)), WmmaScale { sa: cur.sa[i as usize], sb: cur.sb[if row1_c { (j / 2) as usize } else { j as usize }], b_row1: row1_c && j % 2 == 1 });
+                    b.set_var(acc, Opnd::Val(d));
+                }
+            }
+            if let Some(n) = next {
+                for (k, o) in n.fa.iter().chain(n.sa.iter()).chain(n.fb.iter()).chain(n.sb.iter()).enumerate() {
+                    b.set_var(self.xvars[k], *o);
+                }
+            }
+            return;
+        }
         let mut cur = load(b, 0);
         let mut pre: Option<Frags> = if self.ahead2 && sh.ks > 1 { Some(load(b, 1)) } else { None };
         for s in 0..sh.ks {
