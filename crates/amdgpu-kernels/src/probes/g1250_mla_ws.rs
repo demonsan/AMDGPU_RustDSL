@@ -686,6 +686,10 @@ pub fn mla_g1250_qh16_wsT() -> Function {
     with_mode2(with_vopd(mla_ws_with("mla_g1250_qh16_wsT", false, 64 | 256 | 16384 | 65536 | 131072 | 1073741824 | 2147483648 | (1u64 << 32) | (1u64 << 41) | (1u64 << 48) | (1u64 << 51) | (1u64 << 52) | (1u64 << 53), false)))
 }
 
+pub fn mla_g1250_qh16_ws4T() -> Function {
+    with_mode2(with_vopd(mla_ws_with("mla_g1250_qh16_ws4T", false, 64 | 256 | 4096 | 65536 | 536870912 | 1073741824 | (1u64 << 34) | (1u64 << 35) | 1048576 | (1u64 << 53), false)))
+}
+
 pub fn mla_g1250_qh16_wsbm() -> Function {
     mla_ws_with("mla_g1250_qh16_wsbm", false, 1, false)
 }
@@ -1902,7 +1906,50 @@ fn mla_ws_with(name: &str, dsplit: bool, branchless: u64, pipe: bool) -> Functio
                 let (odd, prs) = packed_row_ptrs(&mut b, pr, bidx, g, m, ev(db));
                 let (odd8, hi2, prs8) = packed8_row_ptrs(&mut b, pr, bidx, g, m, ev(db));
                 let (o16, h2_16, h4_16, p16p) = packed16_row_ptr(&mut b, pr, bidx, g, m, ev(db));
-                for nt in 0..ntw {
+                if branchless & (1u64 << 53) != 0 {
+                    // (bit 53) the LDS-transposed ending: rows scaled in packed math, each 16 x 16 tile written [dim][head] as bf16 into the
+                    // wave's slot-1 ring (one b128 per lane), read back by ds_load_tr16_b128 (head (l & 7) + 8 (l >> 4), dims 8 ((l >> 3) & 1) ..)
+                    // and stored as one 16-byte write per lane
+                    let inv_p: Vec<ValueId> = (0..4).map(|q| b.frag_cat(&[Opnd::Val(inv_r[2 * q]), Opnd::Val(inv_r[2 * q + 1])])).collect();
+                    let trw = kw[1].mine(w);
+                    let trbase = b.bind_i32(trw.base());
+                    let trwa = b.bind_i32(ev(trbase) + ev(m) * 32 + ev(g) * 16);
+                    let trra = b.bind_i32(ev(trbase) + (ev(lane) & 15) * 32 + (ev(lane) >> 4) * 16);
+                    let trgen = b.c_i32(1 << 20);
+                    let trc = b.bind_i32((ev(lane) & 7) + ((ev(lane) >> 4) << 3));
+                    let tro = b.bind_i32((ev(bidx) * 16 + ev(trc)) * 1024 + (ev(db) + (((ev(lane) >> 3) & 1) << 3)) * 2);
+                    let trp = b.let_(Op::PtrAdd { base: Opnd::Val(pr), byte_off: Opnd::Val(tro) });
+                    let trv: Vec<ValueId> = (0..ntw)
+                        .map(|nt| {
+                            let parts: Vec<Opnd> = (0..4u8)
+                                .map(|q| {
+                                    let o2 = b.frag_slice(Opnd::Var(ov[nt]), 2 * q, 2);
+                                    let y2 = b.pk_mul_f32(o2, inv_p[q as usize]);
+                                    let e0 = b.frag_slice(Opnd::Val(y2), 0, 1);
+                                    let e1 = b.frag_slice(Opnd::Val(y2), 1, 1);
+                                    let f0 = f32_of(&mut b, e0);
+                                    let f1 = f32_of(&mut b, e1);
+                                    Opnd::Val(b.cvt_pk_bf16_f32(f0, f1))
+                                })
+                                .collect();
+                            b.frag_cat(&parts)
+                        })
+                        .collect();
+                    trw.write(&mut b, trgen, |b| {
+                        for (k, &f) in trv.iter().enumerate() {
+                            let a = b.bind_i32(ev(trwa) + 512 * k as i32);
+                            b.store_lds(a, f, MemTy::B128, false);
+                        }
+                    });
+                    b.wait_lds(0);
+                    let outs: Vec<ValueId> = trw.read_back(&mut b, trgen, |b| {
+                        (0..ntw).map(|k| { let a = b.bind_i32(ev(trra) + 512 * k as i32); b.load_lds_tr16_b128(a) }).collect()
+                    });
+                    for (k, o) in outs.iter().enumerate() {
+                        b.store_global(trp, 32 * k as u32, *o, MemTy::B128, false);
+                    }
+                }
+                for nt in 0..(if branchless & (1u64 << 53) != 0 { 0 } else { ntw }) {
                     let y: Vec<ValueId> = (0..8u8)
                         .map(|r| {
                             let e = b.frag_slice(Opnd::Var(ov[nt]), r, 1);
