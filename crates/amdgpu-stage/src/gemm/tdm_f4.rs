@@ -559,7 +559,7 @@ impl PipeBody for TdmF4Body {
                     let mut parts: Vec<Opnd> = Vec::new();
                     for half in 0..2 {
                         for piece in 0..2 {
-                            let addr = b.bind_i32((match sb_static { Some(v) => ev(v[0]), None => ra.base() + ev(abase) }) + (if pre3_c { (i * 2 + half) * 4096 + s * 1024 + piece * 512 } else { (i * 32 + half * if perm_c { 8 } else { 16 }) * arow + s * 64 + piece * 32 }));
+                            let addr = b.bind_i32((match sb_static { Some(v) => ev(v[0]), None => ra.base() + ev(abase) }) + (if pre3_c { (i * 2 + half) * (1024 * sh.ks) + s * 1024 + piece * 512 } else { (i * 32 + half * if perm_c { 8 } else { 16 }) * arow + s * 64 + piece * 32 }));
                             parts.push(Opnd::Val(b.load_lds_b128(addr)));
                         }
                     }
@@ -596,7 +596,7 @@ impl PipeBody for TdmF4Body {
                 for j in 0..sh.tn {
                     let mut parts: Vec<Opnd> = Vec::new();
                     for piece in 0..2 {
-                        let addr = b.bind_i32((match sb_static { Some(v) => ev(v[1]), None => rb.base() + ev(bbase) }) + (if pre3_c { j * 4096 + s * 1024 + piece * 512 } else { j * 16 * brow + s * 64 + piece * 32 }));
+                        let addr = b.bind_i32((match sb_static { Some(v) => ev(v[1]), None => rb.base() + ev(bbase) }) + (if pre3_c { j * (1024 * sh.ks) + s * 1024 + piece * 512 } else { j * 16 * brow + s * 64 + piece * 32 }));
                         parts.push(Opnd::Val(b.load_lds_b128(addr)));
                     }
                     f.fb.push(Opnd::Val(b.frag_cat(&parts)));
@@ -629,7 +629,7 @@ impl PipeBody for TdmF4Body {
                     let mut parts: Vec<Opnd> = Vec::new();
                     for half in 0..2 {
                         for piece in 0..2 {
-                            let addr = b.bind_i32((match sb_static { Some(v) => ev(v[0]), None => nra.base() + ev(abase) }) + (if pre3_c { (i * 2 + half) * 4096 + s * 1024 + piece * 512 } else { (i * 32 + half * if perm_c { 8 } else { 16 }) * arow + s * 64 + piece * 32 }));
+                            let addr = b.bind_i32((match sb_static { Some(v) => ev(v[0]), None => nra.base() + ev(abase) }) + (if pre3_c { (i * 2 + half) * (1024 * sh.ks) + s * 1024 + piece * 512 } else { (i * 32 + half * if perm_c { 8 } else { 16 }) * arow + s * 64 + piece * 32 }));
                             parts.push(Opnd::Val(b.load_lds_b128(addr)));
                         }
                     }
@@ -666,7 +666,7 @@ impl PipeBody for TdmF4Body {
                 for j in 0..sh.tn {
                     let mut parts: Vec<Opnd> = Vec::new();
                     for piece in 0..2 {
-                        let addr = b.bind_i32((match sb_static { Some(v) => ev(v[1]), None => nrb.base() + ev(bbase) }) + (if pre3_c { j * 4096 + s * 1024 + piece * 512 } else { j * 16 * brow + s * 64 + piece * 32 }));
+                        let addr = b.bind_i32((match sb_static { Some(v) => ev(v[1]), None => nrb.base() + ev(bbase) }) + (if pre3_c { j * (1024 * sh.ks) + s * 1024 + piece * 512 } else { j * 16 * brow + s * 64 + piece * 32 }));
                         parts.push(Opnd::Val(b.load_lds_b128(addr)));
                     }
                     f.fb.push(Opnd::Val(b.frag_cat(&parts)));

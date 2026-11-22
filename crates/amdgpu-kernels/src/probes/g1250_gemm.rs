@@ -1105,7 +1105,7 @@ pub fn gemm_tdm_stage_f4_ring(name: &str, sh: F4Shape, coop: bool, grouped: bool
     let abase = b.add_i32(abase, h16);
     let abase = if ring.pre3 {
         // group base (a_row / 16 x 4096) + the lane's 16-byte row slot m x 16 + its chunk parity g x 256
-        let gb = b.mul_i32(wi, Opnd::I32(sh.tm * 2 * 4096));
+        let gb = b.mul_i32(wi, Opnd::I32(sh.tm * 2 * 1024 * sh.ks));
         let m16 = b.let_(Op::ShlI32(Opnd::Val(m), Opnd::I32(4)));
         let g256 = b.let_(Op::ShlI32(Opnd::Val(g), Opnd::I32(8)));
         let x = b.add_i32(gb, m16);
@@ -1118,7 +1118,7 @@ pub fn gemm_tdm_stage_f4_ring(name: &str, sh: F4Shape, coop: bool, grouped: bool
     let bbase = b.mul_i32(b_row_m, Opnd::I32(row_l));
     let bbase = b.add_i32(bbase, h16);
     let bbase = if ring.pre3 {
-        let gb = b.mul_i32(wj, Opnd::I32(sh.tn * 4096));
+        let gb = b.mul_i32(wj, Opnd::I32(sh.tn * 1024 * sh.ks));
         let m16 = b.let_(Op::ShlI32(Opnd::Val(m), Opnd::I32(4)));
         let g256 = b.let_(Op::ShlI32(Opnd::Val(g), Opnd::I32(8)));
         let x = b.add_i32(gb, m16);
