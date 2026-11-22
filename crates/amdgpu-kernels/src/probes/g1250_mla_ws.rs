@@ -678,6 +678,10 @@ pub fn mla_g1250_qh16_wsR2() -> Function {
     with_mode2(with_vopd(mla_ws_with("mla_g1250_qh16_wsR2", false, 64 | 256 | 16384 | 65536 | 131072 | 1073741824 | 2147483648 | (1u64 << 32) | (1u64 << 41) | (1u64 << 48) | (1u64 << 51) | (1u64 << 52), false)))
 }
 
+pub fn mla_g1250_qh16_ws2T() -> Function {
+    with_mode2(with_vopd(mla_ws_with("mla_g1250_qh16_ws2T", true, WS2_BITS | (1u64 << 47) | (1u64 << 52) | (1u64 << 53), false)))
+}
+
 pub fn mla_g1250_qh16_wsbm() -> Function {
     mla_ws_with("mla_g1250_qh16_wsbm", false, 1, false)
 }
@@ -2372,9 +2376,23 @@ fn mla_ws_with(name: &str, dsplit: bool, branchless: u64, pipe: bool) -> Functio
         let p16w = branchless & (1u64 << 42) != 0;
         let (odd8w, hi2w, prs8w) = packed8_row_ptrs(&mut b, pr, bidx, g, m, ev(db) + ev(grp) * (16 * hn as i32));
         let (o16w, h2w, h4w, p16w_p) = packed16_row_ptr(&mut b, pr, bidx, g, m, ev(db) + ev(grp) * (16 * hn as i32));
+        // (bit 53) the bf16 tiles transposed by LDS: lane (m, g) writes its 8 rows (heads 8 g ..) of dim m as one b128 into a 16 x 16 bf16
+        // tile [dim][head] (32-byte rows) of the wave's free slot-1 ring; ds_load_tr16_b128 returns to lane l head (l & 7) + 8 (l >> 4),
+        // dims 8 ((l >> 3) & 1) .. + 7: one 16-byte store per lane and tile, no in-register transposes
+        let tr16 = branchless & (1u64 << 53) != 0;
+        let trw = kw[1].mine(w);
+        let trbase = b.bind_i32(trw.base());
+        let trwa = b.bind_i32(ev(trbase) + ev(m) * 32 + ev(g) * 16);
+        let trra = b.bind_i32(ev(trbase) + (ev(lane) & 15) * 32 + (ev(lane) >> 4) * 16);
+        let trgen = b.c_i32(1 << 20);
+        let colbase = b.bind_i32(ev(db) + ev(grp) * (16 * hn as i32));
+        let trc = b.bind_i32((ev(lane) & 7) + ((ev(lane) >> 4) << 3));
+        let tro = b.bind_i32((ev(bidx) * 16 + ev(trc)) * 1024 + (ev(colbase) + (((ev(lane) >> 3) & 1) << 3)) * 2);
+        let trp = b.let_(Op::PtrAdd { base: Opnd::Val(pr), byte_off: Opnd::Val(tro) });
         for side in 0..2usize {
             let c = if side == 0 { Opnd::Val(is0) } else { Opnd::Val(b.let_(Op::NotI1(Opnd::Val(is0)))) };
             b.begin_if(c);
+            let mut trv: Vec<Vec<ValueId>> = Vec::new();
             for k in 0..hn {
                 let nt = if side == 0 { k } else { hn + k };
                 if branchless & (1u64 << 38) != 0 {
@@ -2420,7 +2438,9 @@ fn mla_ws_with(name: &str, dsplit: bool, branchless: u64, pipe: bool) -> Functio
                         })
                         .collect()
                     };
-                    if p16w {
+                    if tr16 {
+                        trv.push((0..4).map(|i| b.cvt_pk_bf16_f32(y[2 * i], y[2 * i + 1])).collect());
+                    } else if p16w {
                         store_rows_packed16(&mut b, &y, o16w, h2w, h4w, p16w_p, 32 * k as u32);
                     } else if p8w {
                         store_rows_packed8(&mut b, &y, odd8w, hi2w, &prs8w, 32 * k as u32);
@@ -2439,6 +2459,22 @@ fn mla_ws_with(name: &str, dsplit: bool, branchless: u64, pipe: bool) -> Functio
                     let y = b.add_f32(y0, y1);
                     let h = b.cvt_pk_bf16_f32(y, y);
                     b.store_global(prs[r as usize], 32 * k as u32, h, MemTy::U16, false);
+                }
+            }
+            if tr16 {
+                trw.write(&mut b, trgen, |b| {
+                    for (k, v) in trv.iter().enumerate() {
+                        let f = b.frag_cat(&v.iter().map(|&x| Opnd::Val(x)).collect::<Vec<_>>());
+                        let a = b.bind_i32(ev(trwa) + 512 * k as i32);
+                        b.store_lds(a, f, MemTy::B128, false);
+                    }
+                });
+                b.wait_lds(0);
+                let outs: Vec<ValueId> = trw.read_back(&mut b, trgen, |b| {
+                    (0..trv.len()).map(|k| { let a = b.bind_i32(ev(trra) + 512 * k as i32); b.load_lds_tr16_b128(a) }).collect()
+                });
+                for (k, o) in outs.iter().enumerate() {
+                    b.store_global(trp, 32 * k as u32, *o, MemTy::B128, false);
                 }
             }
             b.end_if();
