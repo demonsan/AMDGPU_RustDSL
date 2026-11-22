@@ -627,6 +627,10 @@ pub fn mla_g1250_qh16_dlo() -> Function {
     mla_ws_with("mla_g1250_qh16_dlo", false, 64 | 256 | 16384 | 65536 | 131072 | 1073741824 | 2147483648 | (1u64 << 32) | (1u64 << 41) | (1u64 << 44), false)
 }
 
+pub fn mla_g1250_qh16_wsE3() -> Function {
+    with_mode2(with_vopd(mla_ws_with("mla_g1250_qh16_wsE3", false, 64 | 256 | 16384 | 65536 | 131072 | 1073741824 | 2147483648 | (1u64 << 32) | (1u64 << 41) | (1u64 << 45), false)))
+}
+
 pub fn mla_g1250_qh16_wsbm() -> Function {
     mla_ws_with("mla_g1250_qh16_wsbm", false, 1, false)
 }
@@ -1013,6 +1017,8 @@ fn mla_ws_with(name: &str, dsplit: bool, branchless: u64, pipe: bool) -> Functio
     };
     // stage local page `local` (generation) into private slot s
     let early_stage: std::cell::RefCell<Option<amdgpu_dsl::I32>> = std::cell::RefCell::new(None);
+    let pre_v: std::cell::RefCell<Option<Vec<ValueId>>> = std::cell::RefCell::new(None);
+    let early45 = branchless & (1u64 << 45) != 0;
     let early43 = branchless & (1u64 << 43) != 0;
     let stage = |b: &mut FnBuilder, s: usize, local: amdgpu_dsl::I32| {
         let pid = ptab_rd(b, local.clone());
@@ -1224,6 +1230,16 @@ fn mla_ws_with(name: &str, dsplit: bool, branchless: u64, pipe: bool) -> Functio
         let mine = kw[s].mine(w);
         let sb = b.bind_i32(mine.base());
         let vrow = b.bind_i32(ev(sb) + ev(vofs));
+        if let Some(vfr) = pre_v.borrow_mut().take() {
+            // (bit 45) the V fragments were read at the start of the page's compute
+            let _ = (gen, vrow);
+            for nt in 0..ntw {
+                let o = ov[nt];
+                let d = b.wmma(WmmaKind::Fp8_16x16x64, pa, vfr[nt], Some(Opnd::Var(o)));
+                b.set_var(o, Opnd::Val(d));
+            }
+            return;
+        }
         if let Some(next) = early_stage.borrow_mut().take() {
             // (bit 43) every V fragment first, then the slot's next page staged at once (the slot is free as soon as its last LDS read
             // completed: the tensor load overlaps the PV WMMAs), then the WMMAs from registers
@@ -1355,7 +1371,28 @@ fn mla_ws_with(name: &str, dsplit: bool, branchless: u64, pipe: bool) -> Functio
         let half = (s & 1) as usize;
         let page = page_of(b, local);
         stamp(b);
+        let pending = if early45 { early_stage.borrow_mut().take() } else { None };
+        if pending.is_some() {
+            // (bit 45) every V fragment read first (the page's last use of its slot besides K), then K (in s_part), then the slot is
+            // free: page k + 2 staged before the S WMMAs (its load overlaps this page's whole compute)
+            let mine = kw[s].mine(w);
+            let sb = b.bind_i32(mine.base());
+            let vrow = b.bind_i32(ev(sb) + ev(vofs));
+            let vfr: Vec<ValueId> = mine.read_back(b, gen, |b| {
+                (0..ntw)
+                    .map(|nt| {
+                        let a: Vec<ValueId> = (0..4).map(|jj| b.bind_i32(ev(vrow) + vd[jj][nt])).collect();
+                        b.load_lds_tr_b8x4(a[0], a[1], a[2], a[3])
+                    })
+                    .collect()
+            });
+            *pre_v.borrow_mut() = Some(vfr);
+        }
         let sv = s_part(b, s, gen);
+        if let Some(next) = pending {
+            b.wait_lds(0);
+            stage(b, s, next);
+        }
         stamp(b);
         let (pa, alpha, m_new, lsum) = soft(b, &sv, page);
         stamp(b);
@@ -1430,10 +1467,10 @@ fn mla_ws_with(name: &str, dsplit: bool, branchless: u64, pipe: bool) -> Functio
         let l2 = b.bind_i32(ev(l0) + 2);
         stage(&mut b, 1, ev(l1));
         b.wait_tensor(qn);
-        if early43 {
+        if early43 || early45 {
             *early_stage.borrow_mut() = Some(ev(l2));
             compute(&mut b, 0, ev(l0));
-            assert!(early_stage.borrow().is_none(), "bit 43: the compute did not take the early stage");
+            assert!(early_stage.borrow().is_none(), "bit 43 / 45: the compute did not take the early stage");
         } else {
             compute(&mut b, 0, ev(l0));
             stage(&mut b, 0, ev(l2));
@@ -1485,10 +1522,10 @@ fn mla_ws_with(name: &str, dsplit: bool, branchless: u64, pipe: bool) -> Functio
         let l2 = b.bind_i32(ev(l0) + 2);
         stage(&mut b, 1, ev(l1));
         b.wait_tensor(qn);
-        if early43 {
+        if early43 || early45 {
             *early_stage.borrow_mut() = Some(ev(l2));
             compute(&mut b, 0, ev(l0));
-            assert!(early_stage.borrow().is_none(), "bit 43: the compute did not take the early stage");
+            assert!(early_stage.borrow().is_none(), "bit 43 / 45: the compute did not take the early stage");
         } else {
             compute(&mut b, 0, ev(l0));
             stage(&mut b, 0, ev(l2));
