@@ -39,11 +39,11 @@ pub fn kernel_by_name_raw(name: &str) -> Option<amdgpu_dsl::Function> {
     }
     // cluster-shape experiments: exp_..._ks4_s2_epit_roles_c<X>x<Y>_lock (X x Y work-groups per cluster, X * Y <= 16)
     // the shuffled-scale cluster kernels (host SCALE_SHUF=1, the vendor's aiter scale layout; metadata `.amdc_scale_preshuffle: 1`), B scales packed two fragments per register (ROW1)
-    if name == "gemm_g1250_tdm_stage_f4_256x256_ks4_s2_epit_roles_c4x4_lock_persist_carry_sshuf_row1" || name == "gemm_g1250_tdm_stage_f4_256x128_ks4_s2_epit_roles_c4x4_lock_sshuf_row1" {
+    if ["gemm_g1250_tdm_stage_f4_256x256_ks4_s2_epit_roles_c4x4_lock_persist_carry_sshuf_row1", "gemm_g1250_tdm_stage_f4_256x128_ks4_s2_epit_roles_c4x4_lock_sshuf_row1"].contains(&name) {
         return Some(crate::probes::g1250_gemm::gemm_tdm_stage_f4_256x256_ks4_s2_cluster(name, 4, 4));
     }
     // the non-cluster 256 x 256 kernel on pre-shuffled scales (host SCALE_SHUF=1)
-    if name == "exp_gemm_g1250_tdm_stage_f4_256x256_ks4_s2_epit_roles_sshuf" || name == "exp_gemm_g1250_tdm_stage_f4_256x256_ks4_s2_epit_roles_sshuf_row1" {
+    if ["exp_gemm_g1250_tdm_stage_f4_256x256_ks4_s2_epit_roles_sshuf", "exp_gemm_g1250_tdm_stage_f4_256x256_ks4_s2_epit_roles_sshuf_row1"].contains(&name) {
         return Some(crate::probes::g1250_gemm::gemm_tdm_stage_f4_256x256_ks4_s2(name, false, true));
     }
     // bf16 output (host OUT_BF16=1 BPRESHUF=1; metadata `.amdc_b_preshuffle: 1`): the swapped-operand multicast kernel with the pre-shuffled B, tensor stores of 64-column chunks
@@ -67,7 +67,7 @@ pub fn kernel_by_name_raw(name: &str) -> Option<amdgpu_dsl::Function> {
             return Some(crate::probes::g1250_gemm::gemm_tdm_stage_f4_256x256_ks4_s2_cluster(name, dims[0], dims[1]));
         }
     }
-    if name == "gemm_g1250_tdm_stage_f4_128x128_ks4_s2_epit_roles" || name == "exp_gemm_g1250_tdm_stage_f4_128x128_ks4_s2_epit_roles_stamps" {
+    if ["gemm_g1250_tdm_stage_f4_128x128_ks4_s2_epit_roles", "exp_gemm_g1250_tdm_stage_f4_128x128_ks4_s2_epit_roles_stamps"].contains(&name) {
         return Some(crate::probes::g1250_gemm::gemm_tdm_stage_f4_128x128_ks4_s2(name));
     }
     if let Some(shape) = name.strip_prefix("exp_gemm_g1250_tdm_stage_f4_256x256_ks4_s2_epit_roles_c").and_then(|r| r.strip_suffix("_lock")) {
