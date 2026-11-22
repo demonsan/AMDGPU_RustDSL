@@ -340,3 +340,36 @@ pub fn probe_g1250_gtr8() -> Function {
     }
     b.finish()
 }
+
+/// `ds_load_tr16_b128` mapping probe (one wave; host mode `tr16`): LDS 16-bit element e (byte 2 e) holds e for e < 256 (a 16 x 16 tile of
+/// 32-byte rows); lane l reads 16 bytes at `(l % 16) * 32 + (l / 16) * 16` (row l % 16, half l / 16) and stores its four result dwords to
+/// out[4 l ..]. The host prints which tile element landed in which (lane, element) of the result.
+pub fn probe_g1250_tr16() -> Function {
+    let mut b = FnBuilder::new("probe_g1250_tr16", 32);
+    b.arg("out", DType::Ptr, 0, 8);
+    b.arg_tensor("out", Ext::c(128 * 4));
+    b.lds(512);
+    let po = b.let_(Op::KernargPtr { offset: 0 });
+    let tid = b.let_(Op::WorkitemId);
+    // fill: lane l writes dwords 4 l .. 4 l + 3; dword k = elements 2 k, 2 k + 1
+    for h in 0..4 {
+        let k = b.let_(Op::ShlI32(Opnd::Val(tid), Opnd::I32(2)));
+        let k = b.add_i32(k, Opnd::I32(h));
+        let mul = b.mul_i32(k, Opnd::I32(0x0002_0002));
+        let v = b.add_i32(mul, Opnd::I32(0x0001_0000));
+        let a = b.let_(Op::ShlI32(Opnd::Val(k), Opnd::I32(2)));
+        b.store_lds(a, v, MemTy::B32, false);
+    }
+    b.wait_lds(0);
+    b.barrier();
+    let row = b.let_(Op::AndI32(Opnd::Val(tid), Opnd::I32(15)));
+    let half = b.let_(Op::LshrI32(Opnd::Val(tid), Opnd::I32(4)));
+    let ra = b.let_(Op::ShlI32(Opnd::Val(row), Opnd::I32(5)));
+    let ha = b.let_(Op::ShlI32(Opnd::Val(half), Opnd::I32(4)));
+    let addr = b.add_i32(ra, ha);
+    let x = b.load_lds_tr16_b128(addr);
+    let off = b.let_(Op::ShlI32(Opnd::Val(tid), Opnd::I32(4)));
+    let q = b.let_(Op::PtrAdd { base: Opnd::Val(po), byte_off: Opnd::Val(off) });
+    b.store_global(q, 0, x, MemTy::B128, false);
+    b.finish()
+}
