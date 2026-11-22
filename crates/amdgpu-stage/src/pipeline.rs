@@ -321,6 +321,10 @@ b.assume_trusted(
             self.nkv_bound.clone(),
             "tile counter (tile::Pipeline): starts at 0 and the loop exits at it >= nkv - 1, so the body only runs with it <= nkv - 2 <= ceil(rows / tile_rows); the guard compares against a derived value the interval engine cannot relate to the bound",
         );
+        if self.cadence == Cadence::OneWindow && !self.carry {
+            // the ring slot counter cycles 0 .. slots - 1 (a deep ring: the analyzer's widening does not close the cycle for slots > 5)
+            b.assume(Opnd::Var(idx), Ext::c(0), Ext::c(self.slots as i64 - 1));
+        }
         // wave-uniform: read_first_lane keeps the loop-exit compare scalar (s_cmp + s_cbranch_scc instead of v_cmp -> vcc + hazard nops)
         let lim = if self.pair { if self.carry { self.slots as i32 } else { 2 } } else { 1 };
         let nkv_m1 = if self.scalar_exit {

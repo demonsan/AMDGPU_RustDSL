@@ -493,6 +493,13 @@ pub fn gemm_tdm_stage_f4_256x256_ks4_s2(name: &str, relax: bool, roles: bool) ->
     gemm_tdm_stage_f4_ring(name, F4Shape { wm: 2, wn: 2, tm: 4, tn: 8, ks: 4, relax, cx: 1, cy: 1, bf16: false, lock: false, split: false }, true, false, false, true, RingOpts { slots: 2, epilogue_lds: 2, roles, scale_shuf: name.contains("_sshuf"), row1: name.contains("_row1"), stamps: name.ends_with("_stamps"), hoist: name.contains("_hoist"), nowin: name.contains("_nowin"), ahead2: name.contains("_ahead2"), persistent: name.contains("_persist") || name.contains("_carry"), carry: name.contains("_carry"), epi_rot: name.contains("_rot"), tstamps: name.ends_with("_tst"), pitch: name.contains("_lda"), epi_bands: if name.contains("_bands2") { 2 } else if name.contains("_bands") { 4 } else { 0 }, stagger: if name.contains("_stag") { name.rsplit("_stag").next().and_then(|s| s.parse().ok()).unwrap_or(0) } else { 0 }, wave_order: if name.contains("_gray") { 1 } else if name.contains("_wt") { 2 } else { 0 }, ..RingOpts::default() })
 }
 
+/// Skinny-M (decode) experiment: a 64 (activation rows, the A operand: M padded to 64) x 32 (weight rows, the B operand) tile with a DEEP ring of 512-K slots (`_s<D>`): the weights are streamed once per
+/// workgroup, the activations come from L2; grid (N / 32, M / 64), no cluster. Name: `exp_gemm_g1250_tdm_stage_f4_64x32_ks4_s<D>_epit_roles[_stamps]` (host `64 32`).
+pub fn gemm_tdm_stage_f4_skinny(name: &str) -> Function {
+    let d: u8 = name.split("_ks4_s").nth(1).and_then(|r| r.split('_').next()).and_then(|r| r.parse().ok()).unwrap_or(8);
+    gemm_tdm_stage_f4_ring(name, F4Shape { wm: 2, wn: 2, tm: 1, tn: 1, ks: 4, relax: true, cx: 1, cy: 1, bf16: false, lock: false, split: false }, true, false, false, true, RingOpts { slots: d, epilogue_lds: 2, roles: true, stamps: name.ends_with("_stamps"), ..RingOpts::default() })
+}
+
 /// Experiment (the vendor's structure): 128-K stages (ks 1) in a ring of `s<N>` slots, lockstep 4 x 4 multicast cluster, one barrier per 128 K; `_relax`: the stages after the next one stay in flight at the
 /// barrier (`wait_tensor` of depth - 2 stages), `_split`: the cluster signal goes out inside the window. Name: `exp_..._256x256_ks1_s5_epit_roles_c4x4_lock[_relax][_split][_stamps]`.
 pub fn gemm_tdm_stage_f4_256x256_ks1_cluster(name: &str) -> Function {

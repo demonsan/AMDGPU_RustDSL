@@ -37,6 +37,14 @@ pub fn kernel_by_name_raw(name: &str) -> Option<amdgpu_dsl::Function> {
             return Some(crate::probes::g1250_gemm::gemm_tdm_stage_f4_256x256_ks4_s2_bf16(name, true));
         }
     }
+    // skinny-M experiment (64 x 32 tile, deep ring)
+    if let Some(rest) = name.strip_prefix("exp_gemm_g1250_tdm_stage_f4_64x32_ks4_s") {
+        let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
+        let tail = &rest[digits.len()..];
+        if !digits.is_empty() && digits.parse::<u32>().map_or(false, |d| (3..=12).contains(&d)) && ["_epit_roles", "_epit_roles_stamps"].contains(&tail) {
+            return Some(crate::probes::g1250_gemm::gemm_tdm_stage_f4_skinny(name));
+        }
+    }
     // the 256-K-stage variant (ks 2) of the same experiment
     if let Some(rest) = name.strip_prefix("exp_gemm_g1250_tdm_stage_f4_256x256_ks2_s") {
         if rest.len() > 1 && rest[1..].starts_with("_epit_roles_c4x4_lock") && matches!(rest.as_bytes()[0], b'2'..=b'5') {
