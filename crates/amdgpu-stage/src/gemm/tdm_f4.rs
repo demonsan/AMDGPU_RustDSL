@@ -162,6 +162,9 @@ pub struct TdmF4Body {
     pub pre3: bool,
     /// cache-policy `th` of the operand loads and of the scale loads (0 = default; the vendor kernel uses 2 and 5 on its two kinds of loads)
     pub th_data: u8,
+    /// ROW1 scale packing (`matrix_b_scale:MATRIX_SCALE_ROW1`): ONE B-scale VGPR per PAIR of B fragments (lanes 0 .. 15 = the scales of fragment 2 p, lanes 16 .. 31 those of fragment 2 p + 1): half the B-scale loads and registers;
+    /// needs the lane base of the B-scale ring to include the lane group (g x 16 rows) and no preshuffled scales
+    pub row1: bool,
     /// K rotation (cluster kernels): the tile's K slices are visited from a per-cluster start (physical K offset = (logical + rot) mod K): the clusters of a row / column no longer request the same A / B slice at the same time
     /// (L2 tag stalls of the lockstep requests); (rot in K elements, K) of the workgroup, constant over its tiles and equal in a whole cluster
     pub krot: Option<(ValueId, ValueId)>,
@@ -464,7 +467,7 @@ impl PipeBody for TdmF4Body {
         }
         let (a_s, b_s, sa_s, sb_s) = (self.a.clone(), self.b.clone(), self.sa.clone(), self.sb.clone());
         let (ra, rb, rsa, rsb) = (a_s.at(&t.cur), b_s.at(&t.cur), sa_s.at(&t.cur), sb_s.at(&t.cur));
-        let (perm_c, scale_shuf_c, pre3_c) = (self.perm, self.scale_shuf, self.pre3);
+        let (perm_c, scale_shuf_c, pre3_c, row1_c) = (self.perm, self.scale_shuf, self.pre3, self.row1);
         let sb_static: Option<[ValueId; 4]> = match t.cur.slot {
             Opnd::I32(k) if (k as usize) < self.slot_bases.len() => Some(self.slot_bases[k as usize]),
             _ => None,
@@ -511,11 +514,18 @@ impl PipeBody for TdmF4Body {
                 }
             });
             rsb.read(b, |b| {
+                if row1_c {
+                    for p in 0..sh.tn / 2 {
+                        let addr = b.bind_i32((match sb_static { Some(v) => ev(v[3]), None => rsb.base() + ev(sbbase) }) + p * 32 * srow_bytes + 4 * s);
+                        f.sb.push(Opnd::Val(b.load_lds_b32(addr)));
+                    }
+                } else {
                 for j in 0..sh.tn {
                     // preshuffled: B block j covers rows 16 j .. of the 32-row block j / 2 (lanes m at 16 (j % 2) + m)
                     let (jt, st) = if scale_shuf_c { ((j / 2) * 32 * srow_bytes + (j % 2) * 64, 128 * s) } else { (j * 16 * srow_bytes, 4 * s) };
                     let addr = b.bind_i32((match sb_static { Some(v) => ev(v[3]), None => rsb.base() + ev(sbbase) }) + jt + st);
                     f.sb.push(Opnd::Val(b.load_lds_b32(addr)));
+                }
                 }
             });
             f
@@ -569,7 +579,7 @@ impl PipeBody for TdmF4Body {
             }
             for (i, j) in order {
                 let acc = self.acc[(i * sh.tn + j) as usize];
-                let d = b.wmma_scaled(WmmaKind::ScaleF4_32x16x128, cur.fa[i as usize], cur.fb[j as usize], Some(Opnd::Var(acc)), WmmaScale { sa: cur.sa[i as usize], sb: cur.sb[j as usize], b_row1: false });
+                let d = b.wmma_scaled(WmmaKind::ScaleF4_32x16x128, cur.fa[i as usize], cur.fb[j as usize], Some(Opnd::Var(acc)), WmmaScale { sa: cur.sa[i as usize], sb: cur.sb[if row1_c { (j / 2) as usize } else { j as usize }], b_row1: row1_c && j % 2 == 1 });
                 b.set_var(acc, Opnd::Val(d));
             }
             if s == 0 {
