@@ -686,6 +686,9 @@ pub enum MOp {
     VWmmaScaleF32_32x16x128F4Z,
     /// exact mode: one verbatim instruction (`RegHints::raw_texts[imm]`); srcs = the registers it reads, dst = the one it writes (if any)
     RawInst,
+    /// gfx1250 `if (cond) s_barrier_signal id` without ending the block (`ifskip`): `s_cbranch_scc0/1` (or `_vccz/nz`) over the signal to a
+    /// local label. imm: bits 0..15 the barrier id (i16), bits 16..17 the branch (0 scc0, 1 scc1, 2 vccz, 3 vccnz: taken = skip), bits 32.. the label
+    SBarrierSignalSkip,
     SEndpgm,
 }
 

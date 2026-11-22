@@ -377,7 +377,7 @@ pub fn emit_kd(m: &MFunction, a: &Alloc, kd: &[(String, i64)]) -> Result<String,
     out.push_str(&format!("    .amdhsa_next_free_vgpr {vgpr}\n"));
     out.push_str(&format!("    .amdhsa_next_free_sgpr {sgpr}\n"));
     let named = m.blocks.iter().flat_map(|b| b.insts.iter()).filter_map(|i| match i.op {
-        MOp::SBarrierInit | MOp::SBarrierJoin | MOp::SBarrierSignal | MOp::SBarrierWait => Some((i.imm & 0xffff) as i16 as i64),
+        MOp::SBarrierInit | MOp::SBarrierJoin | MOp::SBarrierSignal | MOp::SBarrierSignalSkip | MOp::SBarrierWait => Some((i.imm & 0xffff) as i16 as i64),
         _ => None,
     }).filter(|id| *id > 0).max().unwrap_or(0);
     out.push_str(&format!("    .amdhsa_named_barrier_count {}\n", d("named_barrier_count", named)));
@@ -528,6 +528,12 @@ pub fn inst_lines(a: &Alloc, inst: &MInst) -> Result<Vec<String>, String> {
             vec![format!("{} {:#x}", mn, n)]
         }
         MOp::SBarrierSignal => vec![format!("s_barrier_signal {}", inst.imm)],
+        MOp::SBarrierSignalSkip => {
+            let id = (inst.imm & 0xffff) as i16;
+            let br = ["s_cbranch_scc0", "s_cbranch_scc1", "s_cbranch_vccz", "s_cbranch_vccnz"][((inst.imm >> 16) & 3) as usize];
+            let lab = inst.imm >> 32;
+            vec![format!("{br} .Lsk{lab}"), format!("s_barrier_signal {id}"), format!(".Lsk{lab}:")]
+        }
         MOp::SBarrierWait => vec![format!("s_barrier_wait {}", inst.imm)],
         MOp::SBarrierInit => vec![format!("s_mov_b32 m0, {:#x}", inst.imm), "s_barrier_init m0".to_string()],
         MOp::SBarrierJoin => vec![format!("s_barrier_join {}", inst.imm)],
