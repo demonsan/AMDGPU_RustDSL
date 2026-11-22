@@ -123,3 +123,58 @@ pub fn probe_g1250_bw_tdm() -> Function {
     b.store_global(qo, 0, d, MemTy::B32, false);
     b.finish()
 }
+
+/// The MLA's own page op (kernel-opt's question: does the op shape or the pad limit the MLA below the TDM roof?): 4 waves per workgroup,
+/// every wave streams its own pages with one `tensor_load_to_lds` of a whole 36 864-byte page (data size 8, a 4608 x 1 tile) into its
+/// own LDS slot, with the MLA's `PageLayout` pad (`pad`) or none, ONE load in flight per wave (issue, wait, fold, next). Wave v of
+/// workgroup w reads pages [(4 w + v) iters, (4 w + v + 1) iters). The digest XOR-folds dword `lane` of every page. Kernargs: src @0,
+/// out @8 (u32 per work-item), iters @16.
+pub fn probe_g1250_bw_page(pad: bool) -> Function {
+    const PAGE: i32 = 36864;
+    let layout = amdgpu_stage::attention::mla::PageLayout::plan();
+    let pad_v = if pad { layout.pad } else { None };
+    let slot = if pad { layout.slot_bytes } else { PAGE };
+    let mut b = FnBuilder::new(if pad { "probe_g1250_bw_page" } else { "probe_g1250_bw_page_nopad" }, 128);
+    b.arg("src", DType::Ptr, 0, 8);
+    b.arg("out", DType::Ptr, 8, 8);
+    b.arg("iters", DType::I32, 16, 4);
+    b.sym_range("ITERS", 1, 1 << 12);
+    b.ka_is(16, Ext::sym("ITERS"));
+    b.arg_tensor("src", Ext::grid_x() * Ext::sym("ITERS") * Ext::c(4 * PAGE as i64));
+    b.arg_tensor("out", Ext::grid_x() * Ext::c(512));
+    b.lds((4 * slot) as u32);
+    let ps = b.let_(Op::KernargPtr { offset: 0 });
+    let po = b.let_(Op::KernargPtr { offset: 8 });
+    let iters = b.let_(Op::KernargI32 { offset: 16 });
+    let tid = b.let_(Op::WorkitemId);
+    let wg = b.let_(Op::WorkgroupIdX);
+    let wv0 = b.bind_i32(ev(tid) >> 5);
+    let wv = b.read_first_lane(wv0);
+    let lane = b.bind_i32(ev(tid) & 31);
+    let wid = b.bind_i32(ev(wg) * 4 + ev(wv));
+    let wbase = b.let_(Op::MulI32(Opnd::Val(wid), Opnd::Val(iters)));
+    let la = b.bind_i32(ev(wv) * slot);
+    let tile = amdgpu_dsl::TensorTile { data_size: 8, tensor_dim: [Opnd::I32(PAGE / 8), Opnd::I32(1)], stride0: Opnd::I32(PAGE / 8), tile: [(PAGE / 8) as u16, 1], pad: pad_v, wg_mask: 0 };
+    let ra = b.bind_i32(ev(la) + ev(lane) * 4);
+    let z = b.c_i32(0);
+    let v = b.begin_loop(&[(DType::I32, Opnd::Val(z)), (DType::I32, Opnd::Val(z))]);
+    let (it, dig) = (v[0], v[1]);
+    b.assume(it, Ext::c(0), Ext::sym("ITERS") - Ext::c(1));
+    let page = b.bind_i32(ev(wbase) + varx(it));
+    let goff = b.bind_i32(ev(page) * PAGE);
+    let (g0, g1) = b.tensor_desc_2d(&tile, Opnd::Val(ps), Opnd::Val(goff), Opnd::Val(la));
+    b.tensor_load_to_lds(Opnd::Val(g0), Opnd::Val(g1), None, amdgpu_dsl::TdmCpol::default());
+    b.wait_tensor(0);
+    let x = b.load_lds(ra, MemTy::B32);
+    let y = b.let_(Op::XorI32(Opnd::Var(dig), Opnd::Val(x)));
+    b.set_var(dig, Opnd::Val(y));
+    let tn = b.bind_i32(varx(it) + 1);
+    b.set_var(it, Opnd::Val(tn));
+    let fin = b.cmp(CmpPred::Ge, CmpTy::I32, tn, iters);
+    b.break_if(fin);
+    b.end_loop();
+    let o = b.bind_i32(ev(wg) * 512 + ev(tid) * 4);
+    let qo = b.let_(Op::PtrAdd { base: Opnd::Val(po), byte_off: Opnd::Val(o) });
+    b.store_global(qo, 0, Opnd::Var(dig), MemTy::B32, false);
+    b.finish()
+}
