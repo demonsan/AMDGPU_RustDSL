@@ -1185,6 +1185,8 @@ fn inst_lines_core(a: &Alloc, inst: &MInst) -> Vec<String> {
             src1(a, inst.srcs[0]),
             lds_off(inst.imm)
         )],
+        // gfx1250 only (lowering rejects it elsewhere): the gfx1250 spelling directly
+        MOp::LdsReadTr16B128 => vec![format!("ds_load_tr16_b128 {}, {}{}", tuple(a, inst.dst.expect("dst"), 4), src1(a, inst.srcs[0]), lds_off(inst.imm))],
         MOp::VMovDpp => {
             let c = inst.imm as u32;
             vec![format!(
