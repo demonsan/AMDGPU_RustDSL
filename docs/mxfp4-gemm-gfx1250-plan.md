@@ -339,6 +339,26 @@ wave roles and the staged f32 epilogue; no cluster, not persistent: output M x N
 It beats the vendor for K <= 2048 (6 - 8 %), matches it at K = 1536 / 3072, trails it by 5 - 15 % for K >= 4096, and is 28 - 35 % faster than D everywhere. It is the wrong kernel for more than 256 tiles (4096 x 2048 x 2048: 9.5 - 9.9 us against
 the vendor's 6.4 and D's 9.05; 3072^2 and 4096^2 x 1024 likewise): with 2 tiles per CU the 128 x 128 tile loses its advantage (one resident workgroup per CU: 144 KiB of LDS and 528 VGPRs).
 
+Persistent / carry / cluster forms of the 128 x 128 tile (exp_..._128x128_ks4_s2_epit_roles_c4x4_lock[_persist_carry], c2x2; strict proof, bit-exact) do not help: 4096 x 4096 x 2048 17.2 us (cluster + carry) and 18.8 (cluster only) against PCC 11.0, D 12.4 and the vendor 8.5; K = 4096 32.8 / 36.2 against 17.4 / 21.7 / 12.7. The small tile reads 1 KiB of LDS fragments per WMMA (a 64 x 64 wave tile: 2 A + 4 B blocks per 8 WMMAs) against 0.5 KiB for the 128 x 128 wave tile of the 256 x 256 kernel, so its steady state is ~2 x slower per FLOP; it wins only where one tile per CU removes the carry / overlap question (256 tiles).
+
+### The 256 x 128 tile for 4096 x 2048-class outputs (node3, 2026-11-22)
+
+`gemm_g1250_tdm_stage_f4_256x128_ks4_s2_epit_roles_c4x4_lock` (registered): the 2-slot 512-K pipeline with wave roles and the staged f32 epilogue on a 256 x 128 tile (waves 2 x 2, each 128 x 64 = 4 x 4 WMMA blocks: 0.75 KiB of LDS
+fragments per WMMA between the 128 x 128 tile's 1 KiB and the 256 x 256 tile's 0.5), in a lockstep 4 x 4 multicast cluster, not persistent; output M x N = exactly 256 tiles (4096 x 2048, 2048 x 4096), K a multiple of 512, host args
+`256 128 128` with `CLUSTER=4,4`. Strict proof, bit-exact on every shape. Paired alternating (us; vendor / 256 x 128 / PCC / D):
+
+| M x N x K | vendor | 256 x 128 | PCC | D |
+|---|---:|---:|---:|---:|
+| 4096 x 2048 x 1024 | 5.15 | 5.6 | (K odd slots: refused) | 6.85 |
+| 4096 x 2048 x 2048 | 6.51 | **7.1 - 7.2** | 8.9 | 9.1 - 9.4 |
+| 4096 x 2048 x 3072 | 7.84 | 10.3 | 11.7 | 11.3 |
+| 4096 x 2048 x 4096 | 9.32 | 11.7 - 12.1 | 13.9 - 14.1 | 13.8 - 14.0 |
+| 4096 x 2048 x 8192 | 15.5 | 20.8 | 23.6 - 23.7 | 22.4 - 22.7 |
+| 2048 x 4096 x 2048 | 6.50 | 7.0 | 8.9 - 9.2 | 9.0 - 9.2 |
+
+It is 12 - 22 % faster than the best of PCC / D at every K and 1.09 x (K = 2048) to 1.34 x (K = 8192) the vendor's time. The persistent + carry form (4096 x 2048 x 2048 7.10 us, 4096 x 2048 x 4096 12.3) gains nothing over the non-persistent one
+(one tile per CU), and the shapes with more than 256 tiles (4096^2 x 1024: 512 tiles, 10.5 us against D's 9.4; 3072^2 x 2048: 288 tiles, 12.2 against 9.3) stay on D: a tile count that is not 256 does not suit any of the three tile shapes.
+
 ### Smaller first stage (analysis, not built)
 
 The idea: split the first stage's loads into K halves, wait for the first half only, and run the first two sub-steps while the second half lands (peeling tile 0's window into the prologue). A layout-compatible
@@ -355,6 +375,7 @@ compute, so at most 960 cycles = 3.0 % of the 31.8 k-cycle tile (about 1.5 - 2 %
 | 256 (e.g. 4096 x 4096), grid divisible by 4 x 4 | <= 4096 and 8192 | `..._ks4_s2_epit_roles_c4x4_lock` | 4096^3 7.9 (default 6.3 - 7.1); K = 2048 / 3072 6.0 / 7.2 (default 5.5 / 6.9); K = 8192 9.5 (default 9.1) |
 | 256 | 5120 - 6144, other K | `..._ks4_s2_epit_roles` | 7.5 (default) |
 | 256 tiles of 128 x 128 (2048 x 2048, 1024 x 4096, 4096 x 1024), K a multiple of 512 | any (best <= 3072) | `gemm_g1250_tdm_stage_f4_128x128_ks4_s2_epit_roles` | 2048^3 5.3 us = 3.2 PF/s (vendor 5.73 us; D 8.0 us) |
+| 256 tiles of 256 x 128 (4096 x 2048, 2048 x 4096), K a multiple of 512 | any | `gemm_g1250_tdm_stage_f4_256x128_ks4_s2_epit_roles_c4x4_lock` (CLUSTER=4,4) | 4096 x 2048 x 2048 7.1 us (vendor 6.5; PCC 8.9, D 9.1) |
 | >= 1,024 (8192 x 8192 and larger) | any multiple of 512 | `..._ks4_s2_epit_roles` | 9.9 - 10.1 (8192^3, K = 16384) |
 | **any output divisible by 4 x 4 tiles (>= 256 tiles; 4096^2 and larger)** | multiple of 1024, >= 2048 | **`..._ks4_s2_epit_roles_c4x4_lock_persist_carry`** (persistent 4 x 4 cluster, carried first stage, slot-staged epilogue; fully proven: GV-TILE-CARRY, negative case rejected; host PERSIST defaults to 256) | 4096^3 7.9 - 8.25 (multicast 7.95, default 6.25); 8192^2 x 2048 6.9 (6.3 / 6.5); 8192^2 x 4096 8.6 - 8.7 (8.05 - 8.25 / 8.0 - 8.2); 8192^3 **10.2 - 10.3** (9.9 / 9.8 - 10.1); 16384 x 8192 x 4096 8.7 - 8.8 (8.35 - 8.5 / 8.0 - 8.15) |
 | outputs NOT divisible by 4 x 4 tiles, or K a multiple of 512 but not of 1024 | | the rows below | |
