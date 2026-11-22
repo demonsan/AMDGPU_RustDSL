@@ -344,6 +344,8 @@ pub fn probe_g1250_gtr8() -> Function {
 /// `ds_load_tr16_b128` mapping probe (one wave; host mode `tr16`): LDS 16-bit element e (byte 2 e) holds e for e < 256 (a 16 x 16 tile of
 /// 32-byte rows); lane l reads 16 bytes at `(l % 16) * 32 + (l / 16) * 16` (row l % 16, half l / 16) and stores its four result dwords to
 /// out[4 l ..]. The host prints which tile element landed in which (lane, element) of the result.
+/// Measured on node4 (2026-11-22, every element exactly once): result element j (0..8) of lane l is tile (row j + 8 ((l >> 3) & 1),
+/// column (l & 7) + 8 (l >> 4)): lanes 0..15 get columns 0..7 (rows 0..7 for lanes 0..7, rows 8..15 for lanes 8..15), lanes 16..31 columns 8..15.
 pub fn probe_g1250_tr16() -> Function {
     let mut b = FnBuilder::new("probe_g1250_tr16", 32);
     b.arg("out", DType::Ptr, 0, 8);
