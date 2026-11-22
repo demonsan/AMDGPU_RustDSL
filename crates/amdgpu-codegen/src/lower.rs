@@ -6755,6 +6755,7 @@ fn lds_store_mop(t: amdgpu_dsl::MemTy, hi: bool) -> Result<MOp, String> {
         (M::B64, false) => MOp::LdsWriteB64,
         (M::B96, false) => MOp::LdsWriteB96,
         (M::B128, false) => MOp::LdsWriteB128,
+        (M::TrB8, _) => return Err("no transposing store (TrB8 is a load form)".into()),
         (t, true) => return Err(format!("a d16_hi store of {t:?}: only 8 / 16-bit stores have a hi form")),
     })
 }
