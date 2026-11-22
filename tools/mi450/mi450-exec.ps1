@@ -176,11 +176,13 @@ elif systemd-run --user --scope -q -p MemoryMax=1G true >/dev/null 2>&1; then RU
 else RUNNER="nice -n 10 bash `$PF"; fi
 setsid bash -c "`$RUNNER" &
 pg=`$!
-( sleep $TimeoutSec; if kill -0 `$pg 2>/dev/null; then echo "@@MI450-DEADLINE: payload exceeded $TimeoutSec s; killing its process group@@" >&2; kill -KILL -- -`$pg 2>/dev/null; fi ) &
+# the watchdog is a process group of its own too: killing it must also kill its `sleep` (an orphaned sleep keeps the ssh session's
+# output open, so the session would only end at the deadline)
+setsid bash -c "sleep $TimeoutSec; if kill -0 `$pg 2>/dev/null; then echo '@@MI450-DEADLINE: payload exceeded $TimeoutSec s; killing its process group@@' >&2; kill -KILL -- -`$pg 2>/dev/null; fi" &
 wd=`$!
 wait `$pg
 rc=`$?
-kill `$wd 2>/dev/null
+kill -KILL -- -`$wd 2>/dev/null
 # stragglers of the group (background children of the payload) never outlive it
 kill -KILL -- -`$pg 2>/dev/null
 rm -f `$PF
