@@ -695,6 +695,13 @@ pub fn finalize(f: &amdgpu_dsl::Function, mut m: MFunction) -> Result<(MFunction
         }
     }
     let _ = f;
+    // released properties: the compiler's own pass produces them (the replica ladder); their author-level findings do not apply
+    if release::released(release::WAITS) {
+        errs.retain(|e| !e.starts_with("exact: waits:"));
+    }
+    if release::released(release::HAZARDS) {
+        errs.retain(|e| !e.starts_with("exact: hazard:"));
+    }
     // AMDC_EXACT_WAITS_REPORT=1 (diagnostics only, for comparing a lift's bytes while wait / hazard findings are under review): the
     // `waits:` findings are printed instead of failing; register violations still fail
     if std::env::var("AMDC_EXACT_WAITS_REPORT").is_ok() && !errs.is_empty() && errs.iter().all(|e| e.starts_with("exact: waits:") || e.starts_with("exact: hazard:")) {
@@ -705,6 +712,69 @@ pub fn finalize(f: &amdgpu_dsl::Function, mut m: MFunction) -> Result<(MFunction
         Ok((m, a))
     } else {
         Err(format!("exact mode: {} violation(s)\n{}", errs.len(), errs.join("\n")))
+    }
+}
+
+/// The replica ladder (docs/gfx1250-replica.md): properties of an exact kernel released to the compiler one at a time. kd `exact_release`
+/// (or `AMDC_EXACT_RELEASE`) is a bit mask; each released property's author statements are dropped and the compiler's own pass produces it.
+pub mod release {
+    /// the instruction words: the author's encodings (`AuthorWords`, the raw words of a WMMA) dropped; the in-process encoder's spelling
+    pub const ENCODING: u32 = 1;
+    /// the counter waits: the author's `s_wait_*` / `s_wait_alu` and the scheduling mode dropped; the compiler's wait plan (mode 0)
+    pub const WAITS: u32 = 2;
+    /// the VGPR-MSB windows: the author's `s_set_vgpr_msb` dropped; the emitter's window pass
+    pub const MSB: u32 = 4;
+    /// the register assignment: the author's pins dropped; the compiler's allocator (implies WAITS, MSB, HAZARDS: the author's waits,
+    /// windows and padding were computed for the author's registers)
+    pub const REGS: u32 = 8;
+    /// the instruction order inside blocks (the sync placement relative to the compute included): the compiler's scheduler (implies WAITS,
+    /// MSB, HAZARDS)
+    pub const ORDER: u32 = 16;
+    /// the block layout: the author's layout-key order dropped; the compiler's block order
+    pub const LAYOUT: u32 = 32;
+    /// the hazard padding: the author's `s_nop` dropped; the compiler's hazard plan
+    pub const HAZARDS: u32 = 64;
+    thread_local! {
+        static MASK: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+    }
+    pub fn released(bit: u32) -> bool {
+        MASK.with(|m| m.get() & bit != 0)
+    }
+    /// A release list: a number (the mask) or names separated by commas: encoding, waits, msb, regs, order, layout, nops (hazards).
+    pub fn parse(v: &str) -> u32 {
+        if let Ok(n) = v.trim().parse::<u32>() {
+            return n;
+        }
+        v.split(',').map(|x| match x.trim() {
+            "encoding" | "words" => ENCODING,
+            "waits" => WAITS,
+            "msb" => MSB,
+            "regs" => REGS,
+            "order" => ORDER,
+            "layout" => LAYOUT,
+            "nops" | "hazards" => HAZARDS,
+            _ => 0,
+        }).fold(0, |a, b| a | b)
+    }
+    /// `body` with the release mask of `f` (kd `exact_release`, else the env `AMDC_EXACT_RELEASE`) in effect
+    pub fn with<R>(f: &amdgpu_dsl::Function, body: impl FnOnce() -> R) -> R {
+        let mask = if f.exact {
+            f.kd.iter().rev().find(|(k, _)| k == "exact_release").map(|(_, v)| *v as u32).or_else(|| std::env::var("AMDC_EXACT_RELEASE").ok().map(|v| parse(&v))).unwrap_or(0)
+        } else {
+            0
+        };
+        // the dependent properties of a released one are released with it (WAITS needs the compiler's software-hazard waits too)
+        let mut mask = mask;
+        if mask & (REGS | ORDER) != 0 {
+            mask |= WAITS | MSB | HAZARDS;
+        }
+        if mask & WAITS != 0 {
+            mask |= HAZARDS;
+        }
+        let old = MASK.with(|m| m.replace(mask));
+        let r = body();
+        MASK.with(|m| m.set(old));
+        r
     }
 }
 

@@ -253,10 +253,24 @@ fn lower_and_allocate_inner(f: &amdgpu_dsl::Function, extra: &[&str], inner_star
         b
     };
     // exact authored mode: no scheduling, no allocation, no inserted waits / nops; the author's code is verified (docs/exact-mode.md)
-    if f.exact {
+    // (the replica ladder: a released register assignment / order goes through the compiler's own back half: pins dropped, the
+    // allocator, the scheduler when the order is released; the result is verified like any compiled kernel)
+    use exact::release as rel;
+    let exact_free = f.exact && (rel::released(rel::REGS) || rel::released(rel::ORDER));
+    if f.exact && !exact_free {
         return exact::finalize(f, base).map(|(m, a)| (m, a, 0));
     }
-    let sched_opts = scheduler_options(f).map(|mut o| {
+    let mut base = base;
+    if exact_free && rel::released(rel::REGS) {
+        base.reg_hints.pins_v.clear();
+        base.reg_hints.pins_s.clear();
+    }
+    let sched_opts = if exact_free {
+        rel::released(rel::ORDER).then(sched::Options::default)
+    } else {
+        scheduler_options(f)
+    };
+    let sched_opts = sched_opts.map(|mut o| {
         // weave regions: the strategies declared by name, mapped onto the region ids lowering stamped (one id per scope instance; an undeclared region inherits its parent's strategy)
         if !declared_regions(f).is_empty() {
             o.region_of = region_strategies(f, &base);

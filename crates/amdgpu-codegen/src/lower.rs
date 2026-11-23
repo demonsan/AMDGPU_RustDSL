@@ -3108,8 +3108,10 @@ impl Lowerer {
                 if !self.exact {
                     return Err("author words outside exact mode".into());
                 }
-                // (several in a row: the next statement's instructions take them in order)
-                self.author_words.push_back(words.clone().into_boxed_slice());
+                // (several in a row: the next statement's instructions take them in order; dropped when the encoding is released)
+                if !crate::exact::release::released(crate::exact::release::ENCODING) {
+                    self.author_words.push_back(words.clone().into_boxed_slice());
+                }
             }
             Stmt::GotoIf { cond, key } => {
                 if !self.exact {
@@ -3170,6 +3172,9 @@ impl Lowerer {
                     }
                     self.push(MInst::new(MOp::SWaitTensor).imm(*count as i64));
                 }
+                Stmt::WaitCounter { .. } | Stmt::WaitAlu { .. } | Stmt::SetSchedMode { .. } if self.exact && crate::exact::release::released(crate::exact::release::WAITS) => {}
+                Stmt::SetVgprMsb { .. } if self.exact && crate::exact::release::released(crate::exact::release::MSB) => {}
+                Stmt::SNop { .. } if self.exact && crate::exact::release::released(crate::exact::release::HAZARDS) => {}
                 Stmt::WaitCounter { counter, count } => {
                     tdm_target()?;
                     // the counter's width (load / store / ds / x / async / tensor 6 bits, km 5): a larger immediate never blocks
@@ -4467,7 +4472,7 @@ impl Lowerer {
                     self.touch(&[Src::Reg(sa), Src::Reg(sb)]);
                     inst = inst.srcreg(sa).srcreg(sb).imm(s.b_row1 as i64);
                 }
-                if let Some(w) = raw {
+                if let (Some(w), false) = (raw, crate::exact::release::released(crate::exact::release::ENCODING)) {
                     // exact replay: the author's words (imm bit 1), after the register operands
                     if !self.exact {
                         return Err("wmma: instruction words outside exact mode".into());

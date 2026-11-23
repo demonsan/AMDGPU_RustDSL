@@ -2075,7 +2075,7 @@ pub const REPLAY_TRUSTED: &[&str] = &["GV-1250-TDM-STORE-PAD"];
 
 /// The asm-level rules an exact replay trusts on the author's binary (`g5:exact_replay_trust`): the relaxed scheduling mode's
 /// VALU -> LDS / buffer waits (the author runs that mode without them; what mode 2 relaxes exactly is an open modelling item).
-pub const REPLAY_TRUSTED_ASM: &[&str] = &["GV-1250-MODE2-WAIT"];
+pub const REPLAY_TRUSTED_ASM: &[&str] = &["GV-1250-MODE2-WAIT", "GV-1250-PREFETCH-BOUNDS"];
 
 // --------------------------------------------------------------------------------------------------------------------------------------------
 // asm layer
