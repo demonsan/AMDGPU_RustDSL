@@ -2415,6 +2415,9 @@ for q in 0..8i32 {
     if ring.racompact {
         f.lower_opts.push("racompact".to_string());
     }
+    if name.contains("_msbg") {
+        f.lower_opts.push("msbgroup".to_string());   // group instructions by VGPR window: fewer s_set_vgpr_msb switches (gfx1250 msbgroup pass)
+    }
     if name.contains("_mode2") {
         f.lower_opts.push("mode2".to_string());   // the relaxed scheduling mode 2 with the compiler's verified s_wait_alu waits (GV-1250-MODE2-WAIT)
     }
