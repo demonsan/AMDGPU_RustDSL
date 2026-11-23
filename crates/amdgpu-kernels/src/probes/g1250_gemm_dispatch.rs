@@ -43,6 +43,10 @@ const PCC_BF16_S: &str = "gemm_g1250_tdm_stage_f4_256x256_ks4_s2_epit_roles_c4x4
 /// node3 quiet, 2026-11-23, min of 8 alternating reps, bit-exact: f32 8192^2 x 4096 58.54 -> 56.06 us (-4.2 %), 8192^3 100.71 -> 97.23 (-3.5 %), 16384^2 x 4096 228.82 -> 218.73 (-4.4 %), x 8192 438.15 -> 415.32 (-5.2 %); bf16 8192^2 x 4096 52.13 -> 50.96 (-2.2 %), 8192^3 95.00 -> 93.32 (-1.8 %), 16384^2 x 4096 207.80 -> 199.62 (-3.9 %), x 8192 409.83 -> 391.29 (-4.5 %). At K = 2048 it is neutral (f32 -0 .. -1.4 %, bf16 -0.4 .. -1.6 %: the shipped kernels stay), K in (2048, 4096) is not measured.
 const PCC_S_V2: &str = "gemm_g1250_tdm_stage_f4_256x256_ks4_s2_epit_roles_c4x4_lock_persist_carry_sshuf_row1_static_spread_split_mode2_msbg";
 const PCC_BF16_S_V2: &str = "gemm_g1250_tdm_stage_f4_256x256_ks4_s2_epit_roles_c4x4_lock_persist_carry_bf16_cw128_diag_sshuf_row1_static_spread_split_mode2_msbg";
+/// The vendor's bf16 staging (decoded from its epilogue): rows of 272 bytes (256 + 16 of padding: conflict-free `ds_store_b128` with one base register, no rotation VALU), the wave tile staged and stored in two 64-row halves, each
+/// stored by a tensor store whose TILE is 272 bytes wide over a TENSOR extent of 256 bytes (the store reads the LDS rows at the 272-byte pitch, the hardware drops the 16 bytes beyond the extent), on top of the window kernel: node3 quiet, min of 8,
+/// bit-exact: 8192^2 x 2048 32.27 -> 31.74 us, x 4096 51.27 -> 49.68, 8192^3 93.87 -> 92.25, 16384^2 x 2048 126.10 -> 122.46, x 4096 200.28 -> 197.09, x 8192 392.42 -> 387.41 (-1.3 .. -3.1 % against the shipped hv / window kernels).
+const PCC_BF16_P_S: &str = "gemm_g1250_tdm_stage_f4_256x256_ks4_s2_epit_roles_c4x4_lock_persist_carry_bf16_cw128_pad272_sshuf_row1_static_spread_split_mode2_msbg";
 const PCC_BF16_HV_S: &str = "gemm_g1250_tdm_stage_f4_256x256_ks4_s2_epit_roles_c4x4_lock_persist_carry_bf16_cw128_diag_hv_sshuf_row1";
 
 /// The same table for scales in the vendor`s pre-shuffled layout (host `SCALE_SHUF=1`): the persistent and the 256 x 128 cluster kernels read the scales from 128-byte lines instead of 16-byte rows and run 5 - 17 % faster
@@ -70,7 +74,7 @@ pub fn choose_bf16_shuffled(m: i64, n: i64, k: i64) -> Option<F4Choice> {
     if c.kernel == M4_BF16 {
         Some(F4Choice { kernel: M4_BF16_S, scale_shuffle: true, ..c })
     } else if c.kernel == PCC_BF16 {
-        Some(F4Choice { kernel: if k <= 2048 { PCC_BF16_HV_S } else if k >= 4096 { PCC_BF16_S_V2 } else { PCC_BF16_S }, scale_shuffle: true, ..c })
+        Some(F4Choice { kernel: if k <= 2048 || k >= 4096 { PCC_BF16_P_S } else { PCC_BF16_S }, scale_shuffle: true, ..c })
     } else {
         choose_shuffled(m, n, k)
     }
@@ -163,7 +167,7 @@ pub fn choose_skinny(m: i64, n: i64, k: i64) -> Option<F4Choice> {
 /// Every kernel the gfx1250 GEMM dispatch can choose (the shipped GEMM kernels: their loop placement is tracked by `amdc loop-heads --shipped`).
 pub fn shipped_kernel_names() -> Vec<&'static str> {
     vec![
-        D, M4, PCC, T128, T256X128, PCC_S, PCC_S_V2, PCC_BF16_S_V2, T256X128_S, M4_S, M4_BF16_S, M4_BF16, PCC_BF16, PCC_BF16_S,
+        D, M4, PCC, T128, T256X128, PCC_S, PCC_S_V2, PCC_BF16_S_V2, PCC_BF16_P_S, PCC_BF16_HV_S, T256X128_S, M4_S, M4_BF16_S, M4_BF16, PCC_BF16, PCC_BF16_S,
         "gemm_g1250_tdm_stage_f4_64x64_ks4_s2_epit_roles_bf16_e7", "gemm_g1250_tdm_stage_f4_64x32_ks4_s4_epit_roles_lazy_bf16_e7", "gemm_g1250_tdm_stage_f4_64x32_ks4_s2_epit_roles_bf16_e7",
     ]
 }
@@ -211,9 +215,9 @@ mod tests {
         assert_eq!(choose_shuffled(4096, 4096, 1536).unwrap().kernel, M4_S);
         let bs = choose_bf16_shuffled(4096, 4096, 1024).unwrap();
         assert_eq!((bs.kernel, bs.out_bf16, bs.scale_shuffle), (M4_BF16_S, true, true));
-        assert_eq!(choose_bf16_shuffled(8192, 8192, 8192).unwrap().kernel, PCC_BF16_S_V2);
-        assert_eq!(choose_bf16_shuffled(8192, 8192, 2048).unwrap().kernel, PCC_BF16_HV_S);   // K = 2048: the two-half epilogue
-        assert_eq!(choose_bf16_shuffled(16384, 8192, 4096).unwrap().kernel, PCC_BF16_S_V2);
+        assert_eq!(choose_bf16_shuffled(8192, 8192, 8192).unwrap().kernel, PCC_BF16_P_S);
+        assert_eq!(choose_bf16_shuffled(8192, 8192, 2048).unwrap().kernel, PCC_BF16_P_S);   // K = 2048: the two-half epilogue
+        assert_eq!(choose_bf16_shuffled(16384, 8192, 4096).unwrap().kernel, PCC_BF16_P_S);
         assert_eq!(choose_bf16_shuffled(8192, 8192, 3072).unwrap().kernel, PCC_BF16_S);
         {
             let c = choose_bf16_shuffled(8192, 8192, 8192).unwrap();
