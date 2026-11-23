@@ -31,6 +31,9 @@ const T256X128_S: &str = "gemm_g1250_tdm_stage_f4_256x128_ks4_s2_epit_roles_c4x4
 const M4_S: &str = "gemm_g1250_tdm_stage_f4_256x256_ks4_s2_epit_roles_c4x4_lock_sshuf_row1";
 const M4_BF16_S: &str = "gemm_g1250_tdm_stage_f4_256x256_ks4_s2_epit_roles_c4x4_lock_bf16_cw64_sshuf_row1";
 const M4_BF16: &str = "gemm_g1250_tdm_stage_f4_256x256_ks4_s2_epit_roles_c4x4_lock_bf16_cw64";
+/// the bf16-output persistent kernels (swap, B pre-shuffled, 128-column staging chunks with the diagonal lane rotation): the multi-tile shapes, natural / vendor scale layout
+const PCC_BF16: &str = "gemm_g1250_tdm_stage_f4_256x256_ks4_s2_epit_roles_c4x4_lock_persist_carry_bf16_cw128_diag";
+const PCC_BF16_S: &str = "gemm_g1250_tdm_stage_f4_256x256_ks4_s2_epit_roles_c4x4_lock_persist_carry_bf16_cw128_diag_sshuf_row1";
 
 /// The same table for scales in the vendor`s pre-shuffled layout (host `SCALE_SHUF=1`): the persistent and the 256 x 128 cluster kernels read the scales from 128-byte lines instead of 16-byte rows and run 5 - 17 % faster
 /// (8192^3 107.5 -> 100.9 us, 4096 x 2048 x 4096 11.8 -> 9.6 us); the other rows have no shuffled-scale kernel and keep their natural-layout choice.
@@ -56,6 +59,8 @@ pub fn choose_bf16_shuffled(m: i64, n: i64, k: i64) -> Option<F4Choice> {
     let c = choose_bf16(m, n, k)?;
     if c.kernel == M4_BF16 {
         Some(F4Choice { kernel: M4_BF16_S, scale_shuffle: true, ..c })
+    } else if c.kernel == PCC_BF16 {
+        Some(F4Choice { kernel: PCC_BF16_S, scale_shuffle: true, ..c })
     } else {
         choose_shuffled(m, n, k)
     }
@@ -74,7 +79,13 @@ pub fn choose_bf16(m: i64, n: i64, k: i64) -> Option<F4Choice> {
             return Some(F4Choice { kernel: M4_BF16, block: (256, 256, 128), cluster: Some((4, 4)), persistent: false, out_bf16: true, b_preshuffle: 1, scale_shuffle: false });
         }
     }
-    choose(m, n, k)
+    let c = choose(m, n, k)?;
+    if c.kernel == PCC {
+        // multi-tile shapes: the persistent bf16 kernel with the conflict-free (diagonal) staging (node3, quiet GPU, 2026-11-23, min of 10: 8192^2 x 4096 55.3 us natural scales / 51.6 on the vendor scale layout vs the
+        // f32 PCC-S 58.7 and the vendor 51.6; 8192^3 101.8 / 95.2 vs 100.7 f32 and 88.6 vendor): the output bytes are the vendor`s and the staging no longer costs more than the f32 drain
+        return Some(F4Choice { kernel: PCC_BF16, out_bf16: true, b_preshuffle: 1, ..c });
+    }
+    Some(c)
 }
 
 /// The kernel for an M x N x K GEMM, or None when no kernel of the family accepts the shape (M, N multiples of 128 / 256, K a multiple of 512).
@@ -169,13 +180,17 @@ mod tests {
         assert_eq!(choose_shuffled(4096, 4096, 1536).unwrap().kernel, M4_S);
         let bs = choose_bf16_shuffled(4096, 4096, 1024).unwrap();
         assert_eq!((bs.kernel, bs.out_bf16, bs.scale_shuffle), (M4_BF16_S, true, true));
-        assert_eq!(choose_bf16_shuffled(8192, 8192, 8192).unwrap().kernel, PCC_S);
+        assert_eq!(choose_bf16_shuffled(8192, 8192, 8192).unwrap().kernel, PCC_BF16_S);
+        {
+            let c = choose_bf16_shuffled(8192, 8192, 8192).unwrap();
+            assert!(c.out_bf16 && c.b_preshuffle == 1 && c.scale_shuffle && c.persistent && c.cluster == Some((4, 4)));
+        }
         // bf16 output
         let b = choose_bf16(4096, 4096, 1024).unwrap();
         assert_eq!((b.kernel, b.out_bf16, b.b_preshuffle), (M4_BF16, true, 1));
         assert_eq!(choose_bf16(3072, 3072, 2048).unwrap().kernel, M4_BF16);
         assert_eq!(choose_bf16(4096, 4096, 4096).unwrap().kernel, M4_BF16);   // one tile per CU: bf16 wins up to K 8192 (the f32 drain is HBM bound)
-        assert_eq!(choose_bf16(8192, 8192, 8192).unwrap().kernel, PCC);   // 1,024 tiles: the drain overlaps the next tile, the f32 table
+        assert_eq!(choose_bf16(8192, 8192, 8192).unwrap().kernel, PCC_BF16);   // 1,024 tiles: the persistent bf16 kernel (diagonal staging)
         assert_eq!(choose_bf16(2048, 2048, 2048).unwrap().kernel, T128);
         // contracts: K a multiple of 512, tile divisibility
         assert!(choose(4096, 4096, 1000).is_none());
