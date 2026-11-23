@@ -14,6 +14,10 @@ labels = {}
 for ln in open(path, errors='replace'):
     ln = ln.rstrip('\n')
     if fmt == 'objdump':
+        ml = re.match(r'^[0-9A-Fa-f]+ <([^>]+)>:', ln)
+        if ml:
+            labels[ml.group(1)] = len(ins)
+            continue
         m = re.match(r'^\t([a-z_.][a-z_0-9.]*)\s*(.*?)\s*(//\s*([0-9A-Fa-f]{12}):.*)?$', ln)
         if not m:
             continue
@@ -81,6 +85,11 @@ for i, (mn, op, a) in enumerate(ins):
         if fmt == 'own':
             lab = op.split()[0] if op else ''
             if lab in labels and labels[lab] < i:
+                loops.append((labels[lab], i))
+            continue
+        lab = op.split()[0] if op else ''
+        if lab in labels:
+            if labels[lab] < i:
                 loops.append((labels[lab], i))
             continue
         try:
