@@ -160,6 +160,28 @@ the front end's `decode_vop3px2` decodes them under the MSB state. (2) `fix_msb`
 not track and prints bank-0 numbers there (844 operands); unannotated operands are rebuilt everywhere, with the annotated-only evidence when
 the full evidence contradicts itself and the ISA's VGPR_MSB layout when there is none (the 192 x 256 and MLA parses are unchanged).
 
+### 7c. The replica ladder on the 256 x 256 ps (2026-11-23, node3)
+
+From the byte-identical exact build, one property at a time is released to our compiler (`AMDC_EXACT_RELEASE=<list>`, the author's CFG and
+layout keys kept; the persistent tile loop exists only as author gotos, so a full release is not possible). Every form: output hash at 1024³
+(1 cluster first), 4096³, 8192³, 8192² x 4096 = the vendor's; time = min of 3 paired runs / vendor.
+
+| released to our compiler | 8192³ | 4096³ | 8192² x 4096 | asm difference |
+|---|---|---|---|---|
+| nothing (exact) | 1.00 | 1.00 | 1.00 | - |
+| encoding (our assembler spells every instruction) | 1.00 | 1.00 | 1.00 | 2482 dwords in unused / encoder-filled fields |
+| hazard nops | 1.00 | 1.00 | 1.00 | the author's 48 `s_nop` -> our hazard plan (0) |
+| MSB windows (+ encoding) | 1.00 | 1.00 | 1.00 | 335 -> 439 `s_set_vgpr_msb` |
+| waits, SCHED_MODE 2 lost (first form) | 1.50 | 1.48 | 1.46 | the author's `SCHED_MODE = 2` setreg dropped: mode 0 |
+| **waits** (author's SCHED_MODE kept, our mode-2 plan) | **1.02** | **1.01** | **1.02** | 82 -> 173 `s_wait_dscnt` (counted per consumer), 1 -> 48 `s_wait_alu` |
+| encoding + waits + msb + nops | 1.02 | 1.01 | 1.02 | all of the above |
+| our register assignment / instruction order | - | - | - | not yet releasable (allocator out of VGPRs; order needs regs) |
+
+Findings: (1) SCHED_MODE 2 is worth ~1.5x on this WMMA-dense kernel; (2) our wait plan costs only +1-2 % once in mode 2; the wait-join
+precision (no drains at loop heads: kmcnt 66 -> 0, `dscnt 0` 27 -> 17) is time-neutral here; (3) encoding, hazard padding and MSB
+placement cost nothing. Two miscompiles found on the way and fixed (the MSB pass blind to verbatim-word WMMAs; the released wait plan
+emitting no DS-load waits); both had passed the exact checker, which now covers them.
+
 ## 8. First round: what the replica says about our own MXFP4 GEMM
 
 `tools/isa_loop_profile.py` (instruction classes of a kernel and of its hot loops, counts only) on the vendor GEMM and on our
