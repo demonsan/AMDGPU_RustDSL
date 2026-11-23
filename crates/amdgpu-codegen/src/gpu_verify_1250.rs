@@ -467,17 +467,24 @@ fn range_i(o: &Opnd, cx: &EvCtx, wg: i64, slot: Option<(&Opnd, i64)>, depth: u32
 
 /// GV-1250-TDM-DESC, the LDS extent: a tensor operation's LDS tile (`lds_addr` .. + the tile's bytes) lies inside the LDS the kernel declares and, inside a ring marker, inside the ring the marker
 /// names (every slot the marker's slot operand can take). A destination the hardware silently drops or wraps is a protocol that waits for data that never arrives, or a read of garbage.
-fn lds_extent_check(f: &Function, cx: &EvCtx, marker: Option<(&str, &Opnd)>, pos: usize, g0: &Opnd, g1: &Opnd, v: &mut Vec<Violation>) {
+fn lds_extent_check(f: &Function, cx: &EvCtx, marker: Option<(&str, &Opnd)>, pos: usize, g0: &Opnd, g1: &Opnd, is_store: bool, v: &mut Vec<Violation>) {
     let w0 = group_words_ops(cx.defs, g0);
     let w1 = group_words(cx.defs, g1);
     let (Some(lds), true) = (w0.get(1), w1.len() == 8) else { return };
     let (Some(Some(a0)), Some(Some(a3)), Some(Some(a4))) = (w1.first(), w1.get(3), w1.get(4)) else { return };
-    if a0 >> 20 & 1 != 0 {
+    let padded = a0 >> 20 & 1 != 0;
+    if padded && !(is_store && store_pad_allowed()) {
         return;   // padded: the footprint is larger than the tile (not modelled)
     }
     let esize = 1i64 << (a0 >> 16 & 3);
     let (t0, t1, t2) = ((a3 >> 16) as i64, (a4 & 0xffff) as i64, (a4 >> 16) as i64);
-    let bytes = t0 * t1.max(1) * t2.max(1) * esize;
+    let mut bytes = t0 * t1.max(1) * t2.max(1) * esize;
+    if padded {
+        // the padded source of a store (experiment AMDC_ALLOW_STORE_PAD): `amount` dwords after every `interval` dwords of the stream
+        let (interval_dw, amount_dw) = (1i64 << ((a0 >> 22 & 7) + 1), (a0 >> 25 & 0x7f) as i64 + 1);
+        let total_dw = bytes / 4;
+        bytes += ((total_dw - 1).max(0) / interval_dw) * amount_dw * 4;
+    }
     if t0 == 0 {
         return;
     }
@@ -1686,6 +1693,11 @@ fn bar_count(f: &Function, v: &mut Vec<Violation>) {
     }
 }
 
+/// The padded-tensor-store experiment is enabled for this compile (emit env, never default).
+pub fn store_pad_allowed() -> bool {
+    std::env::var("AMDC_ALLOW_STORE_PAD").map_or(false, |v| !v.is_empty() && v != "0")
+}
+
 /// The launch facts the verifier relied on instead of proving them: listed in the compile's certificate / diagnostics so a trusted assumption is never silent.
 pub fn trusted_items(f: &Function) -> Vec<String> {
     let mut v = Vec::new();
@@ -1694,6 +1706,16 @@ pub fn trusted_items(f: &Function) -> Vec<String> {
     }
     if kd_val(f, "g5:tdm_host_descriptor") != 0 {
         v.push("tensor descriptors built by the host (launch fact g5:tdm_host_descriptor): their global base / extent are not proved".to_string());
+    }
+    if store_pad_allowed() {
+        let defs = defs_of(f);
+        let used = f.stmts().iter().any(|st| match st {
+            Stmt::TensorStoreFromLds { g1, .. } => matches!(group_words(&defs, g1).first(), Some(Some(a0)) if a0 >> 20 & 1 != 0),
+            _ => false,
+        });
+        if used {
+            v.push("tensor store with LDS padding (experiment AMDC_ALLOW_STORE_PAD): the hardware is relied on to read the padded LDS source with the programmed interval / amount (MI450: an earlier padded store came out shifted); the padded span is proved inside the declared LDS region".to_string());
+        }
     }
     if alternation(f).needs_trip_fact.is_some() && kd_val(f, "g5:wait_trips_match:-3") != 0 {
         v.push("barrier -3: the loops the waves wait in iterate the same number of times (declared launch fact g5:wait_trips_match:-3, not proved)".to_string());
@@ -1729,11 +1751,14 @@ pub fn verify_ir(f: &Function) -> Vec<Violation> {
                     // GV-1250-TDM-STORE-PAD: group 1 word 0 bit 20 (pad enable) must be a compile-time 0
                     match group_words(&defs, g1).first() {
                         Some(Some(a0)) if a0 >> 20 & 1 == 0 => {}
+                        // EXPERIMENT (never default): the vendor kernel enables the LDS padding of its store; `AMDC_ALLOW_STORE_PAD=1` accepts a constant padding field (listed as a trusted item; the
+                        // padded span is bounds-checked in `lds_extent_check`)
+                        Some(Some(_)) if store_pad_allowed() => {}
                         Some(Some(_)) => viol(&mut v, "GV-1250-TDM-STORE-PAD", format!("statement {pos}: a tensor store whose descriptor enables LDS padding: the store reads its LDS source unpadded (rows after the first would come from the wrong addresses)")),
                         _ => viol(&mut v, "GV-1250-TDM-STORE-PAD", format!("statement {pos}: a tensor store whose LDS padding field is not a compile-time constant: it must be provably off")),
                     }
                 }
-                lds_extent_check(f, &cxm, marker.as_ref().map(|(n, o)| (n.as_str(), o)), pos, g0, g1, &mut v);
+                lds_extent_check(f, &cxm, marker.as_ref().map(|(n, o)| (n.as_str(), o)), pos, g0, g1, matches!(st, Stmt::TensorStoreFromLds { .. }), &mut v);
                 let m = mcast_mask(f, &defs, &kz, g1);
                 if m != Mask::Zero {
                     mcast_req_check(f, &defs, &vars_m, pos, g0, g1, &mut v);
