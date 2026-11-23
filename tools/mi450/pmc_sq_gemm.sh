@@ -1,6 +1,7 @@
 # SQ / LDS / WMMA counters per dispatch (pmc_run.sh; needs PME armed: pmc_run.sh only CHECKS it and refuses otherwise) of the production bf16 PCC-S window kernel vs the vendor f4gemm at 8192^3:
 # GL2C hit / miss / sectors, EA read requests by size, requests, waves and busy cycles; three short passes per run (GL2C takes at most four counters per pass).
 set -u
+type mxbuild >/dev/null 2>&1 || mxbuild() { "$@"; }   # (mi450-exec defines it: HIP hosts are built inside the docker image on node3)
 cd "$SRC"
 A="$CARGO_TARGET_DIR/release/amdc"; CL=/opt/rocm/llvm/bin/clang; O=$W/pmcsq; rm -rf $O; mkdir -p $O
 cargo build -q --release -j 64 --bin amdc 2>&1 | grep -E "^error" | head -3
@@ -10,7 +11,7 @@ for k in $K $KO; do
   $A emit $k --target gfx1250 --backend=own --out $O/$k.s >/dev/null 2>&1 && $CL -x assembler -target amdgcn-amd-amdhsa -mcpu=gfx1250 -mcode-object-version=6 -o $O/$k.co $O/$k.s 2>/dev/null || { echo "EMIT-FAIL $k"; exit 4; }
 done
 H="/opt/rocm/bin/amdclang++ -x hip -O2 --offload-arch=gfx1250 --rocm-path=/opt/rocm -std=c++17 -Itests/gpu -L/opt/rocm/lib -lamdhip64 -Wl,-rpath,/opt/rocm/lib"
-$H tests/gpu/g1250_f4own_host.cpp -o $O/own_host 2>/dev/null && $H tests/gpu/g1250_f4gemm_host.cpp -o $O/vendor_host 2>/dev/null || { echo HOST-BUILD-FAIL; exit 6; }
+mxbuild $H tests/gpu/g1250_f4own_host.cpp -o $O/own_host 2>/dev/null && mxbuild $H tests/gpu/g1250_f4gemm_host.cpp -o $O/vendor_host 2>/dev/null || { echo HOST-BUILD-FAIL; exit 6; }
 VCO=$BASE/vendor/gfx1250/f4gemm/f4gemm_bf16_mxfp4_BpreShuffle_256x256_4x4_ps.co; VK=$(grep -a -o '_ZN[0-9A-Za-z_]*E' $VCO | head -1)
 P1="SQ_WAVES SQ_BUSY_CYCLES SQ_WAVE_CYCLES SQ_WAIT_ANY"
 P2="SQ_WAIT_INST_ANY SQ_INSTS_LDS SQ_INST_CYCLES_LDS SQ_INSTS_VEC32_VALU_WMMA"

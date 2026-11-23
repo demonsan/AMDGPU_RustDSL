@@ -2,10 +2,11 @@
 # BATCH; a batch rocprofv3 rejects is retried one by one) over a small MLA run, reporting the median value per counter for the MLA kernel.
 # Each pass holds the whole-node gpu-lock for a few seconds only (pmc_run.sh).
 set -u
+type mxbuild >/dev/null 2>&1 || mxbuild() { "$@"; }   # (mi450-exec defines it: HIP hosts are built inside the docker image on node3)
 cd "$SRC"
 A="$CARGO_TARGET_DIR/release/amdc"; CL=/opt/rocm/llvm/bin/clang; O=$W/pmcval; mkdir -p $O
 [ -f $O/ws2.co ] || { $A emit mla_g1250_qh16_ws2 --target gfx1250 --backend=own --out $O/ws2.s >/dev/null 2>&1 && $CL -x assembler -target amdgcn-amd-amdhsa -mcpu=gfx1250 -mcode-object-version=6 -o $O/ws2.co $O/ws2.s 2>/dev/null; }
-[ -f $O/mlahost ] || /opt/rocm/bin/amdclang++ -x hip -O2 --offload-arch=gfx1250 --rocm-path=/opt/rocm -std=c++17 tests/gpu/g1250_mla_host.cpp -o $O/mlahost -L/opt/rocm/lib -lamdhip64 -Wl,-rpath,/opt/rocm/lib >/dev/null 2>&1
+[ -f $O/mlahost ] || mxbuild /opt/rocm/bin/amdclang++ -x hip -O2 --offload-arch=gfx1250 --rocm-path=/opt/rocm -std=c++17 tests/gpu/g1250_mla_host.cpp -o $O/mlahost -L/opt/rocm/lib -lamdhip64 -Wl,-rpath,/opt/rocm/lib >/dev/null 2>&1
 NAMES=/data/user/amdrustdsl/pmc/counters_gfx1250.txt
 RES=/data/user/amdrustdsl/pmc/sweep_result.txt; : > $RES
 BATCH=${BATCH:-8}

@@ -1,11 +1,12 @@
 # the multicast probes on hardware (cluster of 2): which slices does each workgroup see? Variants: mask 0b11 with th 0 / 2 / 5, and mask 0 (no multicast) as the control. Hard timeouts, stops at the first hang.
 set -u
+type mxbuild >/dev/null 2>&1 || mxbuild() { "$@"; }   # (mi450-exec defines it: HIP hosts are built inside the docker image on node3)
 cd "$SRC"
 O="$W/f4mc"; rm -rf "$O"; mkdir -p "$O"
 cargo build --release --bin amdc -j 64 2>&1 | grep -E "^error|Finished" | head -3
 A="$CARGO_TARGET_DIR/release/amdc"
 CL=/opt/rocm/llvm/bin/clang
-/opt/rocm/bin/amdclang++ -x hip -O2 --offload-arch=gfx1250 --rocm-path=/opt/rocm -std=c++17 tests/gpu/g1250_mcast_host.cpp -o $O/mcast_host -L/opt/rocm/lib -lamdhip64 -Wl,-rpath,/opt/rocm/lib || exit 6
+mxbuild /opt/rocm/bin/amdclang++ -x hip -O2 --offload-arch=gfx1250 --rocm-path=/opt/rocm -std=c++17 tests/gpu/g1250_mcast_host.cpp -o $O/mcast_host -L/opt/rocm/lib -lamdhip64 -Wl,-rpath,/opt/rocm/lib || exit 6
 echo "GPU: ${IDLE_GPU:-none}"
 export PROBE_WATCHDOG_S=10
 for k in ${NAMES:-probe_g1250_mcast_m0 probe_g1250_mcast_same}; do

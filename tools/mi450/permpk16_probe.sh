@@ -1,6 +1,7 @@
 # probe_g1250_permpk16 on the GPU, gated (a mistake here can hang the device): the emitted text is checked first (entry prologue, a safe
 # follower or v_nop after every v_perm_pk16_*, no EXEC write, G5 clean), then WGS=1 with a 5 s watchdog; WGS=64 only if that was clean.
 set -u
+type mxbuild >/dev/null 2>&1 || mxbuild() { "$@"; }   # (mi450-exec defines it: HIP hosts are built inside the docker image on node3)
 cd $SRC; A=$CARGO_TARGET_DIR/release/amdc; CL=/opt/rocm/llvm/bin/clang; O=$W/permpk16; rm -rf $O; mkdir -p $O
 [ -z "${IDLE_GPU:-}" ] && { echo NO-IDLE-GPU; exit 251; }
 cargo build -q --release -j 64 --bin amdc 2>&1 | grep -E "^error" | head -3
@@ -28,7 +29,7 @@ print('prologue', 'OK' if p else 'MISSING')
 sys.exit(0 if ok and p else 1)
 EOF
 $CL -x assembler -target amdgcn-amd-amdhsa -mcpu=gfx1250 -mcode-object-version=6 -o $O/$k.co $O/$k.s || { echo STOP-ASM; exit 5; }
-/opt/rocm/bin/amdclang++ -x hip -O2 --offload-arch=gfx1250 --rocm-path=/opt/rocm -std=c++17 tests/gpu/g1250_probe_host.cpp -o $O/host -L/opt/rocm/lib -lamdhip64 -Wl,-rpath,/opt/rocm/lib > /dev/null 2>&1 || exit 6
+mxbuild /opt/rocm/bin/amdclang++ -x hip -O2 --offload-arch=gfx1250 --rocm-path=/opt/rocm -std=c++17 tests/gpu/g1250_probe_host.cpp -o $O/host -L/opt/rocm/lib -lamdhip64 -Wl,-rpath,/opt/rocm/lib > /dev/null 2>&1 || exit 6
 echo "--- GPU: $IDLE_GPU"
 export PROBE_WATCHDOG_S=5
 out=$(WGS=1 gpurun $O/host permpk16 $O/$k.co $k 2>&1); rc=$?

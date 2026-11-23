@@ -1,11 +1,12 @@
 # regression + A/B of the promoted persistent-cluster kernel (PCC = ..._c4x4_lock_persist_carry) against the default (D) and the multicast kernel (M), with the clock of the stamped runs:
 # paired alternating, 2 reps; PERSIST defaults to 256 (the host). Shapes: outputs divisible by 4 x 4 tiles, K a multiple of 1024 and >= 2048.
 set -u
+type mxbuild >/dev/null 2>&1 || mxbuild() { "$@"; }   # (mi450-exec defines it: HIP hosts are built inside the docker image on node3)
 cd "$SRC"
 O="$W/f4pcc"; rm -rf "$O"; mkdir -p "$O"
 cargo build --release --bin amdc -j 64 2>&1 | grep -E "^error" | head -3
 A="$CARGO_TARGET_DIR/release/amdc"; CL=/opt/rocm/llvm/bin/clang
-/opt/rocm/bin/amdclang++ -x hip -O2 --offload-arch=gfx1250 --rocm-path=/opt/rocm -std=c++17 -I tests/gpu tests/gpu/g1250_f4own_host.cpp -o $O/own_host -L/opt/rocm/lib -lamdhip64 -Wl,-rpath,/opt/rocm/lib || exit 6
+mxbuild /opt/rocm/bin/amdclang++ -x hip -O2 --offload-arch=gfx1250 --rocm-path=/opt/rocm -std=c++17 -I tests/gpu tests/gpu/g1250_f4own_host.cpp -o $O/own_host -L/opt/rocm/lib -lamdhip64 -Wl,-rpath,/opt/rocm/lib || exit 6
 echo "GPU: ${IDLE_GPU:-none}"
 export PROBE_WATCHDOG_S=25 CHECK_ROWS=${CHECK_ROWS:-16}
 B=gemm_g1250_tdm_stage_f4_256x256_ks4_s2_epit_roles

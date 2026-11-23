@@ -1,12 +1,13 @@
 # WMMA operand reuse (matrix_a/b_reuse, AMDC_WMMA_REUSE) A/B with the clock and power: PCC (8192^3) and the default D kernel's stamped
 # form (its own shader-cycle clock estimate), paired alternating, 3 reps. Clock / power: amd-smi sampled during a long run (REPS launches).
 set -u
+type mxbuild >/dev/null 2>&1 || mxbuild() { "$@"; }   # (mi450-exec defines it: HIP hosts are built inside the docker image on node3)
 cd "$SRC"
 O="$W/reuseclk"; rm -rf "$O"; mkdir -p "$O"
 [ -z "${IDLE_GPU:-}" ] && { echo NO-IDLE-GPU; exit 251; }
 cargo build --release --bin amdc -j 64 2>&1 | grep -E "^error" | head -3
 A="$CARGO_TARGET_DIR/release/amdc"; CL=/opt/rocm/llvm/bin/clang
-/opt/rocm/bin/amdclang++ -x hip -O2 --offload-arch=gfx1250 --rocm-path=/opt/rocm -std=c++17 -I tests/gpu tests/gpu/g1250_f4own_host.cpp -o $O/own_host -L/opt/rocm/lib -lamdhip64 -Wl,-rpath,/opt/rocm/lib || exit 6
+mxbuild /opt/rocm/bin/amdclang++ -x hip -O2 --offload-arch=gfx1250 --rocm-path=/opt/rocm -std=c++17 -I tests/gpu tests/gpu/g1250_f4own_host.cpp -o $O/own_host -L/opt/rocm/lib -lamdhip64 -Wl,-rpath,/opt/rocm/lib || exit 6
 B=gemm_g1250_tdm_stage_f4_256x256_ks4_s2_epit_roles
 KS=${KS:-"${B}_c4x4_lock_persist_carry ${B}_stamps"}
 for k in $KS; do

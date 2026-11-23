@@ -1,11 +1,12 @@
 # PCC-S: the window's end-of-window sync hoisted under the tail WMMAs (sweave HOIST). 1 cluster (1024 x 1024 x 2048: the carry needs >= 4 slots) checked first, then 4096^3 full check, then 8192^3 timing.
 set -u
+type mxbuild >/dev/null 2>&1 || mxbuild() { "$@"; }   # (mi450-exec defines it: HIP hosts are built inside the docker image on node3)
 cd "$SRC"; O=$W/hoist; mkdir -p $O
 [ -z "${IDLE_GPU:-}" ] && { echo NO-IDLE-GPU; exit 251; }
 cargo build -q --release --bin amdc 2>&1 | grep -E "^error" | head -3
 A="$CARGO_TARGET_DIR/release/amdc"; CL=/opt/rocm/llvm/bin/clang
 K=gemm_g1250_tdm_stage_f4_256x256_ks4_s2_epit_roles_c4x4_lock_persist_carry_sshuf_row1
-/opt/rocm/bin/amdclang++ -x hip -O2 --offload-arch=gfx1250 --rocm-path=/opt/rocm -std=c++17 -I tests/gpu tests/gpu/g1250_f4own_host.cpp -o $O/own_host -L/opt/rocm/lib -lamdhip64 -Wl,-rpath,/opt/rocm/lib 2>&1 | grep error | head -3
+mxbuild /opt/rocm/bin/amdclang++ -x hip -O2 --offload-arch=gfx1250 --rocm-path=/opt/rocm -std=c++17 -I tests/gpu tests/gpu/g1250_f4own_host.cpp -o $O/own_host -L/opt/rocm/lib -lamdhip64 -Wl,-rpath,/opt/rocm/lib 2>&1 | grep error | head -3
 export PROBE_WATCHDOG_S=60 CLUSTER=4,4 SCALE_SHUF=1
 VARS=${VARS:-"base:: i:ifskip: ih1:ifskip:sweave=1/1/0/1 ih16:ifskip:sweave=1/1/0/16 ih32:ifskip:sweave=1/1/0/32 ih64:ifskip:sweave=1/1/0/64"}
 for v in $VARS; do

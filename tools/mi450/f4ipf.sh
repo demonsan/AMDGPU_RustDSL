@@ -1,10 +1,11 @@
 set -u
+type mxbuild >/dev/null 2>&1 || mxbuild() { "$@"; }   # (mi450-exec defines it: HIP hosts are built inside the docker image on node3)
 cd "$SRC"
 O="$W/f4tile"; rm -rf "$O"; mkdir -p "$O"
 cargo build --release --bin amdc -j 64 2>&1 | grep -E "^error|Finished" | head -3
 A="$CARGO_TARGET_DIR/release/amdc"
 CL=/opt/rocm/llvm/bin/clang
-/opt/rocm/bin/amdclang++ -x hip -O2 --offload-arch=gfx1250 --rocm-path=/opt/rocm -std=c++17 tests/gpu/g1250_f4own_host.cpp -o $O/own_host -L/opt/rocm/lib -lamdhip64 -Wl,-rpath,/opt/rocm/lib || exit 6
+mxbuild /opt/rocm/bin/amdclang++ -x hip -O2 --offload-arch=gfx1250 --rocm-path=/opt/rocm -std=c++17 tests/gpu/g1250_f4own_host.cpp -o $O/own_host -L/opt/rocm/lib -lamdhip64 -Wl,-rpath,/opt/rocm/lib || exit 6
 echo "GPU: ${IDLE_GPU:-none}"; $A emit gemm_g1250_tdm_stage_f4_256x256_ks2_epit_roles_relax_ipf8 --target gfx1250 --backend=own --out $O/p.s >/dev/null 2>&1; grep -m3 s_prefetch_inst $O/p.s
 export PROBE_WATCHDOG_S=20 CHECK_ROWS=16
 SHAPES=${SHAPES:-"1024 1024 1024 20|2048 2048 2048 20|4096 4096 2048 10|4096 4096 4096 10|4096 4096 8192 5|8192 8192 8192 5|8192 8192 4096 5"}

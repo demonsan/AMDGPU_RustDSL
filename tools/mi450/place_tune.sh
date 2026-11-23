@@ -3,6 +3,7 @@
 # ROUNDS times interleaved. Prints the kd line that pins the best placement (`loop_pad:<head>` = P) when it beats the base by > 2 %.
 #   K=<kernel> HEAD=<i> [RANGE=4096] [STEP=128] [TOP=3] [ROUNDS=3] [ARGS="M N K iters bm bn bk" | MLA: ARGS="B CTX"] [extra host env]
 set -u
+type mxbuild >/dev/null 2>&1 || mxbuild() { "$@"; }   # (mi450-exec defines it: HIP hosts are built inside the docker image on node3)
 cd "$SRC"; O=$W/ptune; rm -rf $O; mkdir -p $O
 [ -z "${IDLE_GPU:-}" ] && { echo NO-IDLE-GPU; exit 251; }
 cargo build -q --release --bin amdc 2>&1 | grep -E "^error" | head -3
@@ -13,7 +14,7 @@ case $K in
   mla_*) HOST=tests/gpu/g1250_mla_host.cpp; ARGS=${ARGS:-"128 8192"};;
   *) HOST=tests/gpu/g1250_f4own_host.cpp; ARGS=${ARGS:-"8192 8192 8192 10 256 256 128"};;
 esac
-/opt/rocm/bin/amdclang++ -x hip -O2 --offload-arch=gfx1250 --rocm-path=/opt/rocm -std=c++17 -I tests/gpu $HOST -o $O/host -L/opt/rocm/lib -lamdhip64 -Wl,-rpath,/opt/rocm/lib 2>&1 | grep error | head -3
+mxbuild /opt/rocm/bin/amdclang++ -x hip -O2 --offload-arch=gfx1250 --rocm-path=/opt/rocm -std=c++17 -I tests/gpu $HOST -o $O/host -L/opt/rocm/lib -lamdhip64 -Wl,-rpath,/opt/rocm/lib 2>&1 | grep error | head -3
 run() {   # run <co> -> "<us>" or "BAD <msg>"
   local out
   case $K in

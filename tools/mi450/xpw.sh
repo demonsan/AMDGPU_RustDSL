@@ -1,11 +1,12 @@
 # xpipe stamps kernel: authored vs the general scheduler variants. Stage 0 = one cluster, checked; then 8192^3 stamped (cycles per window = loop / 64).
 set -u
+type mxbuild >/dev/null 2>&1 || mxbuild() { "$@"; }   # (mi450-exec defines it: HIP hosts are built inside the docker image on node3)
 cd "$SRC"; O=$W/xpw; mkdir -p $O
 cargo build -q --release -j 64 --bin amdc 2>&1 | grep -E "^error" | head -3
 [ -z "${IDLE_GPU:-}" ] && { echo NO-IDLE-GPU; exit 251; }
 A="$CARGO_TARGET_DIR/release/amdc"; CL=/opt/rocm/llvm/bin/clang
 K=${K:-exp_gemm_g1250_tdm_stage_f4_256x256_ks1_s4_epit_roles_c4x4_lock_relax_xpipe_stamps}
-/opt/rocm/bin/amdclang++ -x hip -O2 --offload-arch=gfx1250 --rocm-path=/opt/rocm -std=c++17 -I tests/gpu tests/gpu/g1250_f4own_host.cpp -o $O/own_host -L/opt/rocm/lib -lamdhip64 -Wl,-rpath,/opt/rocm/lib 2>&1 | grep error | head -3
+mxbuild /opt/rocm/bin/amdclang++ -x hip -O2 --offload-arch=gfx1250 --rocm-path=/opt/rocm -std=c++17 -I tests/gpu tests/gpu/g1250_f4own_host.cpp -o $O/own_host -L/opt/rocm/lib -lamdhip64 -Wl,-rpath,/opt/rocm/lib 2>&1 | grep error | head -3
 export PROBE_WATCHDOG_S=60 CHECK_ROWS=16 CLUSTER=4,4 SCALE_SHUF=1 BPRESHUF=3
 for v in ${VARS:-"base:" "s1:1:" "s1x:1:xbar"}; do
   name=${v%%:*}; rest=${v#*:}; mode=${rest%%:*}; opts=${rest#*:}
