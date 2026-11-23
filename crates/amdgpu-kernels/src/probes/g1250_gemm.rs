@@ -1630,6 +1630,11 @@ pub fn gemm_tdm_stage_f4_ring(name: &str, sh: F4Shape, coop: bool, grouped: bool
             assert!(!diag || (cw == 128 && sh.tm == 4), "diag: cw 128 (256-byte rows) and 4 blocks of 32 columns per wave");
             let rows_iter: Vec<(i32, i32)> = if diag { Vec::new() } else { (0..sh.tm).flat_map(|i| (0..sh.tn).map(move |j| (i, j))).collect() };
             if diag {
+                // `_svepi`: the staging as the register-planning region "epi" (backend's region-scoped lowering tokens `selvcc@epi` / `vopdcnd@epi`)
+                let epi_region = name.contains("_svepi");
+                if epi_region {
+                    b.weave_region_begin("epi");
+                }
                 // `_diag2`: a 2-stage rotation by m & 3 (lanes m, m + 4 share positions: 2-way within an 8-lane group)
                 let nst: usize = if name.contains("_diag2") { 2 } else { 3 };
                 let rot = b.let_(Op::AndI32(Opnd::Val(m), Opnd::I32(if nst == 2 { 3 } else { 7 })));
@@ -1686,6 +1691,9 @@ pub fn gemm_tdm_stage_f4_ring(name: &str, sh: F4Shape, coop: bool, grouped: bool
                         let a = b.bind_i32(ev(addrs[k]) + j * 16 * cb);
                         b.store_lds_b128(a, v4);
                     }
+                }
+                if epi_region {
+                    b.weave_region_end();
                 }
             }
             for (i, j) in rows_iter {
