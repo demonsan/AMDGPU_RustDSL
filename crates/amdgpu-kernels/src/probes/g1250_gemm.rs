@@ -1348,7 +1348,7 @@ pub fn gemm_tdm_stage_f4_ring(name: &str, sh: F4Shape, coop: bool, grouped: bool
 
     let ovl_ctx = ovl_vars.as_ref().map(|(hp, ptrs, prev)| amdgpu_stage::gemm::tdm_f4::Ovl { ptrs: ptrs.clone(), hp: *hp, prev: prev.clone(), groups: ring.ovl as i32 / 2, burst: ring.ovl_burst });
     let mut emit = |b: &mut FnBuilder, role: Role| {
-        let mut body = TdmF4Body { sh, a: ra.clone(), b: rb.clone(), sa: rsa.clone(), sb: rsb.clone(), pa, pb, psa, psb, a_org, b_org, sa_org, sb_org, g1a, g1b, g1sa, g1sb, abase, bbase, sabase, sbbase, wl, acc: Vec::new(), steady: false, leader, depth: 3, roles: ring.roles, stamps: ring.stamps, nopf: ring.nopf, hoist: ring.hoist, nowin: ring.nowin, ahead2: ring.ahead2, defer: name.contains("_defer"), pending: None, dov: name.contains("_dov"), pre3: ring.pre3, row1: ring.row1, xpipe: name.contains("_xpipe"), xbub: name.contains("_xbub"), rcarry: ring.rcarry, xnocopy: name.contains("_xnocopy"), xnowmma: name.contains("_xnowmma"), xnoload: name.contains("_xnoload"), xpair: name.contains("_xpipe2"), xpar: 2, xnext: Vec::new(), xvars: Vec::new(), noscale: name.contains("_noscale"), wsc: name.contains("_wsc"), krot: None, th_data: name_th(name).0, th_scale: name_th(name).1, wmma_order: if name.contains("_ord1") { 1 } else if name.contains("_ord2") { 2 } else { 0 }, dov_stores: sh.tm, first_win: None, slot_bases: Vec::new(), ovl: ovl_ctx.clone(), pc_c: pc, perm: ring.perm(), stamp_vars: Vec::new(), st_t1: None, st_t2: None, carry: ring.carry, first_tile: first_cond, next_orgs: carry_next, next_live: next_live_c, row_pad, scale_shuf: ring.scale_shuf };
+        let mut body = TdmF4Body { sh, a: ra.clone(), b: rb.clone(), sa: rsa.clone(), sb: rsb.clone(), pa, pb, psa, psb, a_org, b_org, sa_org, sb_org, g1a, g1b, g1sa, g1sb, abase, bbase, sabase, sbbase, wl, acc: Vec::new(), steady: false, leader, depth: 3, roles: ring.roles, stamps: ring.stamps, nopf: ring.nopf, hoist: ring.hoist, nowin: ring.nowin, ahead2: ring.ahead2, defer: name.contains("_defer"), pending: None, dov: name.contains("_dov"), pre3: ring.pre3, row1: ring.row1, xpipe: name.contains("_xpipe"), xbub: name.contains("_xbub"), rcarry: ring.rcarry, xnocopy: name.contains("_xnocopy"), xnowmma: name.contains("_xnowmma"), xnoload: name.contains("_xnoload"), xpair: name.contains("_xpipe2"), xpar: 2, xnext: Vec::new(), xvars: Vec::new(), noscale: name.contains("_noscale"), wsc: name.contains("_wsc"), krot: None, th_data: name_th(name).0, th_scale: name_th(name).1, wmma_order: if name.contains("_ord1") { 1 } else if name.contains("_ord2") { 2 } else { 0 }, dov_stores: if name.contains("_bf16") { 128 / (if name.contains("_cw128") { 128 } else if name.contains("_cw64") { 64 } else { 32 }) } else { sh.tm }, first_win: None, slot_bases: Vec::new(), ovl: ovl_ctx.clone(), pc_c: pc, perm: ring.perm(), stamp_vars: Vec::new(), st_t1: None, st_t2: None, carry: ring.carry, first_tile: first_cond, next_orgs: carry_next, next_live: next_live_c, row_pad, scale_shuf: ring.scale_shuf };
         if name.contains("_krot") && clustered {
             // per-cluster K start: cid = (3 x cluster column + cluster row) & 3, rot = cid x (K / 2048) x 512 K elements (a whole number of 512-K slots below K)
             let (cxid, cyid) = cl_ids.expect("cluster ids");
@@ -1710,7 +1710,9 @@ pub fn gemm_tdm_stage_f4_ring(name: &str, sh: F4Shape, coop: bool, grouped: bool
             b.tile_consume(e3_name, Opnd::Val(e3_key), Opnd::I32(0));
             let r0 = b.mul_i32(wj, Opnd::I32(sh.tn * 16));
             let r0 = b.add_i32(r0, row0);
-            let tile = TensorTile { data_size: 2, tensor_dim: [Opnd::I32(cw), Opnd::I32(sh.tn * 16)], stride0: Opnd::Val(nn), tile: [cw as u16, (sh.tn * 16) as u16], pad: None, wg_mask: 0 };
+            // (`_halfst`: timing-only diagnostic, wrong results: only the first half of the rows of each chunk is stored)
+            let rows3 = if name.contains("_halfst") { sh.tn * 8 } else { sh.tn * 16 };
+            let tile = TensorTile { data_size: 2, tensor_dim: [Opnd::I32(cw), Opnd::I32(rows3)], stride0: Opnd::Val(nn), tile: [cw as u16, rows3 as u16], pad: None, wg_mask: 0 };
             for i in 0..(sh.tm * 32 / cw) {
                 let c0 = b.mul_i32(wi, Opnd::I32(sh.tm * 32));
                 let c0 = b.add_i32(c0, col0);
@@ -1722,7 +1724,9 @@ pub fn gemm_tdm_stage_f4_ring(name: &str, sh: F4Shape, coop: bool, grouped: bool
                 let lw = b.bind_i32(ev(wbase) + i * (128 * cb));
                 let lw_s = b.let_(Op::ReadFirstLane(Opnd::Val(lw)));
                 let (g0, g1) = b.tensor_desc_2d(&tile, Opnd::Val(pc), Opnd::Val(org_s), Opnd::Val(lw_s));
-                b.tensor_store_from_lds(Opnd::Val(g0), Opnd::Val(g1), None, amdgpu_dsl::TdmCpol::default());
+                if !name.contains("_nostore") {   // (timing-only diagnostic: the staged tile is never written to C)
+                    b.tensor_store_from_lds(Opnd::Val(g0), Opnd::Val(g1), None, amdgpu_dsl::TdmCpol::default());
+                }
             }
             b.tile_end();
             if let Some(e1) = t3_e1 {
@@ -1735,7 +1739,9 @@ pub fn gemm_tdm_stage_f4_ring(name: &str, sh: F4Shape, coop: bool, grouped: bool
                 b.stamp_store(Opnd::Val(pdbg), Opnd::Val(rec), 10, e2);
             }
             if !ring.rcarry {
-                b.wait_tensor(0);
+                if !name.contains("_dov") {   // (`_dov`: timing-only diagnostic: the stores stay in flight into the next tile, whose first stage is issued behind them)
+                    b.wait_tensor(0);
+                }
                 if persistent {
                     b.wait_lds(0);
                     b.barrier();
