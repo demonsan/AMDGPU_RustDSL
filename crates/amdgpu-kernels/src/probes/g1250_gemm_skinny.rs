@@ -76,3 +76,13 @@ pub fn gemm_skinny_splitk(name: &str) -> Function {
     f.kd.push(("split_k".into(), s as i64));
     f
 }
+/// The bf16 PCC / c4x4 kernels with the `_diagsel` staging rotation and backend's `selvcc` / `vopdcnd` lowering tokens (A/B against the
+/// `v_bfi` rotation of `_diag`)
+pub fn gemm_diag_tokens(name: &str) -> Function {
+    let mut f = super::g1250_gemm::gemm_tdm_stage_f4_256x256_ks4_s2_cluster(name, 4, 4);
+    if name.contains("_sv") {
+        f.lower_opts.push("selvcc".into());
+        f.lower_opts.push("vopdcnd".into());
+    }
+    f
+}
