@@ -65,6 +65,28 @@ fn loop_heads(lines: &[&str]) -> Vec<usize> {
     heads.into_iter().collect()
 }
 
+/// The loop heads of emitted gfx1250 text: (label, byte offset from the function start, loop length in bytes up to its last back edge),
+/// in text order (index = the `loop_pad:<i>` / `AMDC_LOOP_PAD` index).
+pub fn loop_head_report(asm: &str) -> Result<Vec<(String, usize, usize)>, String> {
+    let (offs, _) = amdgpu_target::gfx1250_co::label_offsets(asm)?;
+    let lines: Vec<&str> = asm.lines().collect();
+    let heads = loop_heads(&lines);
+    let mut out = Vec::new();
+    for h in heads {
+        let lab = lines[h].trim().trim_end_matches(':').to_string();
+        // the last back edge to this head: the latest branch line naming it
+        let last = lines.iter().enumerate().rev().find(|(_, l)| {
+            let s = l.trim();
+            (s.starts_with("s_cbranch_") || s.starts_with("s_branch ")) && s.split_whitespace().nth(1) == Some(lab.as_str())
+        });
+        let at = offs.get(&lab).copied().unwrap_or(0);
+        // the branch's own offset: the label offsets of the text up to it (an anchor label right after it is not available: use the next label)
+        let end = last.and_then(|(i, _)| lines[i + 1..].iter().find_map(|l| l.trim().strip_suffix(':').and_then(|x| offs.get(x).copied()))).unwrap_or(at);
+        out.push((lab, at, end.saturating_sub(at)));
+    }
+    Ok(out)
+}
+
 /// `s_nop 0` padding of `pads` = (loop-head index, bytes, jumped over) before those loop heads.
 pub fn loop_pad(asm: &str, pads: &[(usize, usize, bool)]) -> String {
     let lines: Vec<&str> = asm.lines().collect();

@@ -141,6 +141,14 @@ pub fn choose_skinny(m: i64, n: i64, k: i64) -> Option<F4Choice> {
     Some(F4Choice { kernel, block: (64, bn, 128), cluster: None, persistent: false, out_bf16: true, b_preshuffle: 0, scale_shuffle: false })
 }
 
+/// Every kernel the gfx1250 GEMM dispatch can choose (the shipped GEMM kernels: their loop placement is tracked by `amdc loop-heads --shipped`).
+pub fn shipped_kernel_names() -> Vec<&'static str> {
+    vec![
+        D, M4, PCC, T128, T256X128, PCC_S, T256X128_S, M4_S, M4_BF16_S, M4_BF16, PCC_BF16, PCC_BF16_S,
+        "gemm_g1250_tdm_stage_f4_64x64_ks4_s2_epit_roles_bf16_e7", "gemm_g1250_tdm_stage_f4_64x32_ks4_s4_epit_roles_lazy_bf16_e7",
+    ]
+}
+
 /// M padded to the skinny tile's 64 rows (the host `M` argument).
 pub fn skinny_m_pad(m: i64) -> i64 {
     (m + 63) / 64 * 64
