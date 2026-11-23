@@ -46,6 +46,7 @@ pub const RULES: &[Rule] = &[
     Rule { id: "GV-1250-BAR-INIT", layer: Layer::Ir, what: "a named barrier is initialized before it is used, and a work-group barrier orders the initialization before the first use (a re-initialization after another wave signalled loses the count)" },
     Rule { id: "GV-1250-BAR-COUNT", layer: Layer::Ir, what: "the cluster barrier is signalled by exactly one wave per work-group per phase: proved statically when the signalling condition is a function of the wave id, otherwise an explicit, named launch fact that is listed as a trusted item (never an implicit pass)" },
     Rule { id: "GV-1250-BAR-WAIT-IMM", layer: Layer::Asm, what: "the operand of a barrier wait is an inline constant" },
+    Rule { id: "GV-1250-BR-SCC", layer: Layer::Asm, what: "a conditional branch on SCC tests the SCC of a compare: the nearest SCC writer before it in its straight-line code is an `s_cmp*` / `s_bitcmp*`, not an arithmetic / logic instruction that only sets SCC as a side effect (a stale or clobbered SCC decides the branch; e.g. a leader-only barrier signal executed by the wrong waves deadlocks the barrier)" },
     Rule { id: "GV-1250-TRAP-BAR", layer: Layer::Ir, what: "the barriers reserved for the trap handler are not used by kernels" },
     Rule { id: "GV-1250-BAR-REACH", layer: Layer::Ir, what: "every barrier is reached by every wave of its group: no barrier under wave-divergent control flow with unequal arrivals, none in a loop with a wave-divergent exit, no wait without a signal" },
     Rule { id: "GV-1250-TDM-DESC", layer: Layer::Ir, what: "a tensor descriptor whose compile-time-known fields are invalid for a kernel: the context-restore / store / volatile bits set, a wrong type, a valid count that is not 0 or 1, or a tile that does not fit in the declared LDS (a descriptor word the host supplies is the host contract's business, see GV-1250-MCAST)" },
@@ -2744,6 +2745,43 @@ fn permpk16_rule(insts: &[Inst], v: &mut Vec<Violation>) {
     }
 }
 
+/// Instructions that write SCC (gfx1250 SALU): compares, and the arithmetic / logic forms that set it as a side effect.
+fn writes_scc(mn: &str) -> bool {
+    const P: &[&str] = &[
+        "s_cmp", "s_bitcmp", "s_barrier_signal_isfirst", "s_add_co", "s_sub_co", "s_add_u32", "s_sub_u32", "s_add_i32", "s_sub_i32", "s_and_", "s_or_", "s_xor_", "s_andn2", "s_orn2", "s_and_not", "s_or_not", "s_nand",
+        "s_nor", "s_xnor", "s_lshl", "s_lshr", "s_ashr", "s_bfe", "s_min_", "s_max_", "s_abs", "s_absdiff", "s_not_", "s_bcnt", "s_quadmask", "s_wqm",
+    ];
+    P.iter().any(|p| mn.starts_with(p))
+}
+
+/// GV-1250-BR-SCC: a conditional branch on SCC must test a compare's SCC (the nearest SCC writer before it, within straight-line code).
+fn br_scc_rule(insts: &[Inst], labels: &HashMap<String, usize>, v: &mut Vec<Violation>) {
+    let starts: std::collections::HashSet<usize> = labels.values().copied().collect();
+    for (k, ins) in insts.iter().enumerate() {
+        if !ins.mn.starts_with("s_cbranch_scc") {
+            continue;
+        }
+        let mut j = k;
+        while j > 0 {
+            if starts.contains(&j) {
+                break; // a label: SCC comes from more than one path (not judged here)
+            }
+            j -= 1;
+            let p = &insts[j];
+            if p.mn.starts_with("s_branch") || p.mn.starts_with("s_cbranch") || p.mn == "s_endpgm" {
+                break;
+            }
+            if writes_scc(&p.mn) {
+                // (a compare, or the first-arriver barrier signal whose SCC result is the work-group barrier idiom's leader test)
+                if !(p.mn.starts_with("s_cmp") || p.mn.starts_with("s_bitcmp") || p.mn == "s_barrier_signal_isfirst") {
+                    viol(v, "GV-1250-BR-SCC", format!("line {}: `{} {}` branches on the SCC of `{} {}` (line {}), not of a compare", ins.line, ins.mn, ins.ops, p.mn, p.ops, p.line));
+                }
+                break;
+            }
+        }
+    }
+}
+
 pub fn verify_asm(asm: &str) -> Vec<Violation> {
     let (insts, raw, labels) = lex(asm);
     let mut v = Vec::new();
@@ -2754,6 +2792,7 @@ pub fn verify_asm(asm: &str) -> Vec<Violation> {
     smem_pending(&insts, &labels, &mut v);
     wait_range(&insts, &mut v);
     vopd_rule(&insts, &mut v);
+    br_scc_rule(&insts, &labels, &mut v);
     // clauses: the N + 1 instructions after `s_clause N`, all of one memory type
     let mut remaining = 0usize;
     let mut ctype: Option<&'static str> = None;

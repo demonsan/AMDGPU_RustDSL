@@ -1209,6 +1209,33 @@ fn pos_setreg_msb() {
     asm_positive(&inject("tensor_load_to_lds", &["s_setreg_imm32_b32 hwreg(HW_REG_WAVE_MODE, 25, 1), 1", "s_nop 0", "s_set_vgpr_msb 0x1"]));
 }
 
+// GV-1250-BR-SCC (the node2 deadlock of 2026-11-23: the leader-only `ifskip` cluster signal branched on a stale SCC)
+
+#[test]
+fn mut_br_scc() {
+    // an arithmetic SCC writer between the compare and the branch
+    asm_mutation(&inject("tensor_load_to_lds", &["s_cmp_lt_i32 s4, 0", "s_add_co_u32 s5, s5, 1", "s_cbranch_scc1 .Lmx0", "s_nop 0", ".Lmx0:"]), "GV-1250-BR-SCC");
+    // the real hung form: the PCC-S kernel with `ifskip`, the leader compare moved after its skip branch (what the scheduler produced)
+    let k = "gemm_g1250_tdm_stage_f4_256x256_ks4_s2_epit_roles_c4x4_lock_persist_carry_sshuf_row1";
+    let mut f = amdgpu_kernels::kernel_by_name(k).unwrap();
+    if f.lower_opts.is_empty() {
+        f.lower_opts = amdgpu_codegen::lower::current_opts();
+    }
+    f.lower_opts.push("ifskip".into());
+    let c = amdgpu_codegen::compile_target(&f, "gfx1250").unwrap();
+    let mut lines: Vec<String> = c.asm.lines().map(|l| l.to_string()).collect();
+    let b = lines.iter().position(|l| l.trim().starts_with("s_cbranch_scc") && l.contains(".Lsk")).expect("an ifskip branch");
+    assert!(lines[b - 1].trim().starts_with("s_cmp"), "the compare right before the skip branch");
+    let cmp = lines.remove(b - 1);
+    lines.insert(b, cmp);
+    lines.insert(b - 1, "    s_add_co_u32 s99, s33, -2147483648".to_string());
+    asm_mutation(&lines.join("\n"), "GV-1250-BR-SCC");
+}
+
+#[test]
+fn pos_br_scc() {
+    asm_positive(&inject("tensor_load_to_lds", &["s_cmp_lt_i32 s4, 0", "s_mov_b32 s5, 1", "s_cbranch_scc1 .Lmx1", "s_nop 0", ".Lmx1:"]));
+}
 // --------------------------------------------------------------------------------------------------------------------------------------------
 // coverage: RULES <-> tests
 
@@ -1244,6 +1271,7 @@ const COVERAGE: &[(&str, &str)] = &[
     ("GV-1250-PRIV", "priv"),
     ("GV-1250-SCHED-MODE", "sched_mode"),
     ("GV-1250-SETREG-MSB", "setreg_msb"),
+    ("GV-1250-BR-SCC", "br_scc"),
 ];
 
 #[test]

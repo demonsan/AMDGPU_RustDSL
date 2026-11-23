@@ -943,6 +943,8 @@ pub struct MFunction {
     pub ra_compact: bool,
     /// `vopd` lowering option (gfx1250): VOPD dual-issue pairing (target/gfx1250/vopd.rs; `AMDC_VOPD` for A/B)
     pub vopd: bool,
+    /// gfx1250 VOPD also pairs `v_cndmask_b32` (opt-in lowering token `vopdcnd`)
+    pub vopd_cnd: bool,
     /// `msbgroup` lowering option (gfx1250): group instructions by VGPR window (target/gfx1250/msbgroup.rs)
     pub msb_group: bool,
     /// `mode2` lowering option (gfx1250): run in the relaxed scheduling mode 2 with the compiler's s_wait_alu waits (check.rs mode2_plan)

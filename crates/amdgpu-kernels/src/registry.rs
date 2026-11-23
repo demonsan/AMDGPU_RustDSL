@@ -76,7 +76,8 @@ pub fn kernel_by_name_raw(name: &str) -> Option<amdgpu_dsl::Function> {
     }
     // cluster-shape experiments: exp_..._ks4_s2_epit_roles_c<X>x<Y>_lock (X x Y work-groups per cluster, X * Y <= 16)
     // the shuffled-scale cluster kernels (host SCALE_SHUF=1, the vendor's aiter scale layout; metadata `.amdc_scale_preshuffle: 1`), B scales packed two fragments per register (ROW1)
-    if ["gemm_g1250_tdm_stage_f4_256x256_ks4_s2_epit_roles_c4x4_lock_persist_carry_sshuf_row1", "gemm_g1250_tdm_stage_f4_256x128_ks4_s2_epit_roles_c4x4_lock_sshuf_row1"].contains(&name) {
+    // (+ `exp_..._sshuf_row1_stamps`: PCC-S with the per-phase stamps, a measuring aid)
+    if ["gemm_g1250_tdm_stage_f4_256x256_ks4_s2_epit_roles_c4x4_lock_persist_carry_sshuf_row1", "gemm_g1250_tdm_stage_f4_256x128_ks4_s2_epit_roles_c4x4_lock_sshuf_row1", "exp_gemm_g1250_tdm_stage_f4_256x256_ks4_s2_epit_roles_c4x4_lock_persist_carry_sshuf_row1_stamps"].contains(&name) {
         return Some(crate::probes::g1250_gemm::gemm_tdm_stage_f4_256x256_ks4_s2_cluster(name, 4, 4));
     }
     // the one-tile-per-CU multicast kernel and its bf16-output form on pre-shuffled scales (host SCALE_SHUF=1; B scales ROW1-packed)

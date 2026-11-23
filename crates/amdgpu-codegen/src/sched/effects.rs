@@ -86,9 +86,23 @@ fn effects_core(m: &MFunction, inst: &MInst) -> Effects {
         FenceAttr::Barrier => Fence::Barrier,
         FenceAttr::SetPrio => Fence::SetPrio,
     };
-    // fence-only instructions (nops, waits, barriers, setprio, endpgm): no register effects
+    // fence-only instructions (nops, waits, barriers, setprio, endpgm): no register effects - EXCEPT their implicit `scc` / `vcc` reads and
+    // writes (the `ifskip` signal `s_cbranch_scc* .Lsk; s_barrier_signal` reads SCC: dropping that read let the scheduler move the leader
+    // compare away from it, the branch tested a stale SCC and the cluster barrier deadlocked on node2, 2026-11-23; docs/gfx1250-hang-rules.md)
     if at.fence_only {
         e.fence = fence;
+        if at.vcc_read {
+            push_unique(&mut e.reads, VCC);
+        }
+        if at.vcc_write {
+            push_unique(&mut e.writes, VCC);
+        }
+        if at.scc_read {
+            push_unique(&mut e.reads, SCC);
+        }
+        if at.scc_write {
+            push_unique(&mut e.writes, SCC);
+        }
         return e;
     }
     for s in &inst.srcs {

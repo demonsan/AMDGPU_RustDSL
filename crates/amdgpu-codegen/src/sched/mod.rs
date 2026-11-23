@@ -58,7 +58,7 @@ pub struct Options {
     pub region_of: Vec<u16>,
     /// `hzfill` (hzfill.rs): post-RA filling of the hazard `s_nop` windows with independent instructions from below
     pub hzfill: bool,
-    /// `sweave=GL/GW[/LEAD]` (sched/sweave.rs): window blocks (>= 16 WMMAs and 16 LDS loads) woven with load groups of GL between WMMA groups of GW
+    /// `sweave=GL/GW[/LEAD[/HOIST]]` (sched/sweave.rs): window blocks (>= 16 WMMAs and 16 LDS loads) woven with load groups of GL between WMMA groups of GW
     pub sweave: Option<sweave::Params>,
 }
 
@@ -182,9 +182,13 @@ pub(crate) fn schedule_blocks(m: &mut MFunction, o: &Options, stats: &mut Stats)
             let xb = o.alu_across_barrier;
             let g = depgraph::build(m, &insts, &term, xb);
             let mut r = list::schedule_best(m, &insts, &g, &lv.live_in[bi], &lv.live_out[bi], o.max_vgprs as i64, false);
+            // a woven window: its own graph lets ALU (the WMMAs) cross the barriers (memory never does), verified with the same rule
+            let mut xb = xb;
             if let (Some(p), true) = (o.sweave, sweave::qualifies(&insts)) {
-                if let Some(perm) = sweave::order(&insts, &g, p) {
+                let gw = depgraph::build(m, &insts, &term, true);
+                if let Some(perm) = sweave::order(&insts, &gw, p) {
                     r.perm = perm;
+                    xb = true;
                 }
             }
             if o.verify {
@@ -238,9 +242,12 @@ fn schedule_block_runs(m: &mut MFunction, bi: usize, o: &Options, lv: &liveness:
         let t_run = if hi == n { term.clone() } else { Term::Endpgm };
         let g = depgraph::build(m, &run, &t_run, xb);
         let mut r = list::schedule_best(m, &run, &g, &before[lo], &before[hi], opt.max_vgprs as i64, false);
+        let mut xb = xb;
         if let (Some(p), true) = (o.sweave, sweave::qualifies(&run)) {
-            if let Some(perm) = sweave::order(&run, &g, p) {
+            let gw = depgraph::build(m, &run, &t_run, true);
+            if let Some(perm) = sweave::order(&run, &gw, p) {
                 r.perm = perm;
+                xb = true;
             }
         }
         if o.verify {
