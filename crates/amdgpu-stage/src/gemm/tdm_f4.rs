@@ -432,12 +432,11 @@ impl TdmF4Body {
         };
         let nitems = items.len();
         let persist = self.carry && self.first_tile.is_some();
-        if false && self.vipf && persist {
+        if self.vipf && persist {
             // the code of the tile that follows this point (the prologue, the special first edge): 16 KiB ahead of the program counter
             let pc = b.get_pc();
-            let zero = b.c_i32(0);
             for k in 0..4u32 {
-                b.prefetch_inst_len(pc, k * 4096, zero, 31);
+                b.prefetch_inst_len(pc, k * 4096, Opnd::I32(0), 31);
             }
         }
         b.assume_trusted(nkv, amdgpu_dsl::Ext::c(if persist { 12 } else { 4 }), nkv_bound.clone(), "vloop launch contract: K a multiple of 1024 and at least 1024 (persistent: at least 3072, the special first and the carrying last edge are peeled): nkv = K / 256 is a multiple of 4, >= 4 (12)");
@@ -661,12 +660,11 @@ impl TdmF4Body {
             let vs = b.declare_vars(&state);
             self.bind_state(&vs);
             edge(self, b, 0, Opnd::I32(0), amdgpu_dsl::I32::c(0));
-            if false && self.vipf {
+            if self.vipf {
                 // the last edge and the epilogue come after the steady loop body (~9 KiB): 8 .. 40 KiB ahead of the program counter
                 let pc = b.get_pc();
-                let zero = b.c_i32(0);
-                for k in 2..10u32 {
-                    b.prefetch_inst_len(pc, k * 4096, zero, 31);
+                for k in 2..6u32 {
+                    b.prefetch_inst_len(pc, k * 4096, Opnd::I32(0), 31);
                 }
             }
             let one = b.c_i32(1);
