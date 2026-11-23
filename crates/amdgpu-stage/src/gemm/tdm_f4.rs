@@ -182,6 +182,9 @@ pub struct TdmF4Body {
     pub xpar: u8,
     pub xnext: Vec<Opnd>,
     pub xvars: Vec<VarId>,
+    /// TIMING-ONLY experiment (wrong results): the fragments of sub-step 0 of the next window are read at the END of this window (from the same slot: stale data, identical LDS traffic) and carried in `xvars` across
+    /// the barrier, so the next window's first WMMAs do not wait for loads issued after the barrier (bounds what removing the window-start bubble can give)
+    pub xbub: bool,
     /// wide scale loads: ONE `ds_load_b128` per scale row block at the start of the window returns the scales of all four sub-steps (16 bytes per row = K / 32 for 512 K): 8 - 12 LDS instructions per window instead of 48
     pub wsc: bool,
     /// K rotation (cluster kernels): the tile's K slices are visited from a per-cluster start (physical K offset = (logical + rot) mod K): the clusters of a row / column no longer request the same A / B slice at the same time
@@ -519,7 +522,7 @@ impl PipeBody for TdmF4Body {
             } else {
                 Vec::new()
             })
-            .chain(if self.xpipe {
+            .chain(if self.xpipe || self.xbub {
                 let (tm, tn) = (self.sh.tm, self.sh.tn);
                 let nsb = if self.row1 { tn / 2 } else { tn };
                 let mut v: Vec<(DType, Opnd)> = Vec::new();
@@ -841,7 +844,19 @@ impl PipeBody for TdmF4Body {
             }
             return;
         }
-        let mut cur = load(b, 0);
+        let xbub = self.xbub;
+        let mut cur = if xbub {
+            let (nfa, nsa_, nfb) = (sh.tm as usize, sh.tm as usize, sh.tn as usize);
+            let xv = self.xvars.clone();
+            Frags {
+                fa: (0..nfa).map(|k| Opnd::Var(xv[k])).collect(),
+                sa: (nfa..nfa + nsa_).map(|k| Opnd::Var(xv[k])).collect(),
+                fb: (nfa + nsa_..nfa + nsa_ + nfb).map(|k| Opnd::Var(xv[k])).collect(),
+                sb: (nfa + nsa_ + nfb..xv.len()).map(|k| Opnd::Var(xv[k])).collect(),
+            }
+        } else {
+            load(b, 0)
+        };
         let mut pre: Option<Frags> = if self.ahead2 && sh.ks > 1 { Some(load(b, 1)) } else { None };
         for s in 0..sh.ks {
             let next = if self.ahead2 {
@@ -917,6 +932,13 @@ impl PipeBody for TdmF4Body {
                 cur = n;
             } else if s + 1 < sh.ks && !self.hoist {
                 cur = load(b, s + 1);
+            }
+        }
+        if xbub {
+            // the next window's sub-step-0 fragments: read now (before the window-end barrier), carried across it
+            let f = load(b, 0);
+            for (k, o) in f.fa.iter().chain(f.sa.iter()).chain(f.fb.iter()).chain(f.sb.iter()).enumerate() {
+                b.set_var(self.xvars[k], *o);
             }
         }
         if let (Some(ovl), true) = (self.ovl.clone(), t.staged) {
