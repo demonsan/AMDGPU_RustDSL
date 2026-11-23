@@ -274,35 +274,58 @@ impl TdmF4Body {
         // the scales' K byte offset: K / 32 bytes per row, or (preshuffled) K / 128 tiles of 128 bytes = K bytes
         let ks = if self.scale_shuf { b.bind_i32(key0.clone()) } else { b.bind_i32(key0.clone().lshr(5)) };
         let kb = if self.pre3 { b.let_(Op::ShlI32(Opnd::Val(kb), Opnd::I32(4))) } else { kb };
-        let oa = b.add_i32(self.a_org, kb);
-        let ob = b.add_i32(self.b_org, kb);
-        let osa = b.add_i32(self.sa_org, ks);
-        let osb = b.add_i32(self.sb_org, ks);
+        // only the descriptors this role issues (the other role's four scalar descriptor builds were dead code that the scalar pipeline kept)
         let (ra, rb, rsa, rsb) = (self.a.at(slot), self.b.at(slot), self.sa.at(slot), self.sb.at(slot));
         let lds = |b: &mut FnBuilder, r: &amdgpu_tile::shared::SlotRef<'_>| Opnd::Val(b.bind_i32(r.base()));
-        let (la, lb, lsa, lsb) = (lds(b, &ra), lds(b, &rb), lds(b, &rsa), lds(b, &rsb));
         let wl = self.wl;
-        let (la, lb, lsa, lsb) = (Opnd::Val(b.add_i32(la, wl[0])), Opnd::Val(b.add_i32(lb, wl[1])), Opnd::Val(b.add_i32(lsa, wl[2])), Opnd::Val(b.add_i32(lsb, wl[3])));
-        let g0a = tdm_group0(b, self.pa, oa, la);
-        let g0b = tdm_group0(b, self.pb, ob, lb);
-        let g0sa = tdm_group0(b, self.psa, osa, lsa);
-        let g0sb = tdm_group0(b, self.psb, osb, lsb);
+        let g0a = if do_a {
+            let oa = b.add_i32(self.a_org, kb);
+            let la = lds(b, &ra);
+            let la = Opnd::Val(b.add_i32(la, wl[0]));
+            Some(tdm_group0(b, self.pa, oa, la))
+        } else {
+            None
+        };
+        let g0b = if do_b {
+            let ob = b.add_i32(self.b_org, kb);
+            let lb = lds(b, &rb);
+            let lb = Opnd::Val(b.add_i32(lb, wl[1]));
+            Some(tdm_group0(b, self.pb, ob, lb))
+        } else {
+            None
+        };
+        let g0sa = if do_a && !self.noscale {
+            let osa = b.add_i32(self.sa_org, ks);
+            let lsa = lds(b, &rsa);
+            let lsa = Opnd::Val(b.add_i32(lsa, wl[2]));
+            Some(tdm_group0(b, self.psa, osa, lsa))
+        } else {
+            None
+        };
+        let g0sb = if do_b && !self.noscale {
+            let osb = b.add_i32(self.sb_org, ks);
+            let lsb = lds(b, &rsb);
+            let lsb = Opnd::Val(b.add_i32(lsb, wl[3]));
+            Some(tdm_group0(b, self.psb, osb, lsb))
+        } else {
+            None
+        };
         let mut cp = amdgpu_dsl::TdmCpol::default();
         cp.th = self.th_data;
         let mut cps = amdgpu_dsl::TdmCpol::default();
         cps.th = self.th_scale;
         let (g1a, g1b, g1sa, g1sb) = (self.g1a, self.g1b, self.g1sa, self.g1sb);
         if do_a {
-            ra.write(b, |b| b.tensor_load_to_lds(Opnd::Val(g0a), Opnd::Val(g1a), None, cp));
+            ra.write(b, |b| b.tensor_load_to_lds(Opnd::Val(g0a.expect("descriptor")), Opnd::Val(g1a), None, cp));
         }
         if do_b {
-            rb.write(b, |b| b.tensor_load_to_lds(Opnd::Val(g0b), Opnd::Val(g1b), None, cp));
+            rb.write(b, |b| b.tensor_load_to_lds(Opnd::Val(g0b.expect("descriptor")), Opnd::Val(g1b), None, cp));
         }
         if do_a && !self.noscale {
-            rsa.write(b, |b| b.tensor_load_to_lds(Opnd::Val(g0sa), Opnd::Val(g1sa), None, cps));
+            rsa.write(b, |b| b.tensor_load_to_lds(Opnd::Val(g0sa.expect("descriptor")), Opnd::Val(g1sa), None, cps));
         }
         if do_b && !self.noscale {
-            rsb.write(b, |b| b.tensor_load_to_lds(Opnd::Val(g0sb), Opnd::Val(g1sb), None, cps));
+            rsb.write(b, |b| b.tensor_load_to_lds(Opnd::Val(g0sb.expect("descriptor")), Opnd::Val(g1sb), None, cps));
         }
         if let Some(t0) = stamp_t0 {
             let t1 = cyc(b);
@@ -460,13 +483,17 @@ impl TdmF4Body {
         let edge = |this: &mut TdmF4Body, b: &mut FnBuilder, kind: u8, e_op: Opnd, e_x: amdgpu_dsl::I32| {
             let xvars = this.xvars.clone();
             let accs = this.acc.clone();
+            let mut carried: Option<Frag> = None;   // the next step's first set, as SSA values inside the edge (the loop-carried variables only at the edge boundary: no register copies)
             for j in 0..4i32 {
                 let slot_j = SlotIdx::new(Opnd::I32(j), e_op);
-                let cur = Frag {
-                    fa: (0..nfa).map(|k| Opnd::Var(xvars[k])).collect(),
-                    sa: (nfa..nfa + nsa_).map(|k| Opnd::Var(xvars[k])).collect(),
-                    fb: (nfa + nsa_..nfa + nsa_ + nfb).map(|k| Opnd::Var(xvars[k])).collect(),
-                    sb: (nfa + nsa_ + nfb..xvars.len()).map(|k| Opnd::Var(xvars[k])).collect(),
+                let cur = match carried.take() {
+                    Some(f) => f,
+                    None => Frag {
+                        fa: (0..nfa).map(|k| Opnd::Var(xvars[k])).collect(),
+                        sa: (nfa..nfa + nsa_).map(|k| Opnd::Var(xvars[k])).collect(),
+                        fb: (nfa + nsa_..nfa + nsa_ + nfb).map(|k| Opnd::Var(xvars[k])).collect(),
+                        sb: (nfa + nsa_ + nfb..xvars.len()).map(|k| Opnd::Var(xvars[k])).collect(),
+                    },
                 };
                 let mut pend_y = new_pend();
                 let mut y_next = 0usize;
@@ -591,8 +618,12 @@ impl TdmF4Body {
                 }
                 if !skip_next {
                     let fx = finish(b, nextp);
-                    for (k, o) in fx.fa.iter().chain(fx.sa.iter()).chain(fx.fb.iter()).chain(fx.sb.iter()).enumerate() {
-                        b.set_var(xvars[k], *o);
+                    if j == 3 {
+                        for (k, o) in fx.fa.iter().chain(fx.sa.iter()).chain(fx.fb.iter()).chain(fx.sb.iter()).enumerate() {
+                            b.set_var(xvars[k], *o);
+                        }
+                    } else {
+                        carried = Some(fx);
                     }
                 }
             }
