@@ -14,6 +14,6 @@ run $O/a.co $KA 1 1000 KA
 for s in "4 1000" "32 2048" "128 4096" "128 8192" "512 8192"; do
   set -- $s
   for r in 1 2; do run $O/a.co $KA $1 $2 KA; run $O/b.co $KB $1 $2 KB; done
-  run $VCO $VK $1 $2 vendor
+  [ -z "${NOVENDOR:-}" ] && run $VCO $VK $1 $2 vendor
 done
 echo MLA-PAIR-OK

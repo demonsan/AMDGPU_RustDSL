@@ -1633,6 +1633,11 @@ pub fn gemm_tdm_stage_f4_ring(name: &str, sh: F4Shape, coop: bool, grouped: bool
                 let rot = b.let_(Op::AndI32(Opnd::Val(m), Opnd::I32(7)));
                 // per-lane all-ones / zero masks of the rotation bits: one v_bfi_b32 per moved dword (no compare / vcc per select)
                 let bits: Vec<ValueId> = (0..3).map(|bb| b.bind_i32(amdgpu_dsl::I32::c(0) - ((ev(rot) >> bb) & 1))).collect();
+                let cbits: Option<Vec<ValueId>> = if name.contains("_diagsel") {
+                    Some((0..3).map(|bb| { let x = b.let_(Op::AndI32(Opnd::Val(rot), Opnd::I32(1 << bb))); b.bind_cond(amdgpu_dsl::ox(Opnd::Val(x)).ne(0)) }).collect())
+                } else {
+                    None
+                };
                 // store k's address: chunk t = (k + rot) & 7 -> block t >> 1, half t & 1 -> 16-byte position 4 (t >> 1) + 2 g + (t & 1)
                 let lrow = b.add_i32(wbase, m64);
                 let addrs: Vec<ValueId> = (0..8i32)
@@ -1664,7 +1669,13 @@ pub fn gemm_tdm_stage_f4_ring(name: &str, sh: F4Shape, coop: bool, grouped: bool
                         let prev = ch.clone();
                         for tt in 0..8usize {
                             for q in 0..4usize {
-                                ch[tt][q] = b.tri(amdgpu_dsl::TriOp::BfiB32, bits[bb], prev[(tt + sh_) % 8][q], prev[tt][q]);
+                                ch[tt][q] = if let Some(cb_) = &cbits {
+                                    // `_diagsel`: the stage's 32 selects on ONE condition (backend's `selvcc` / `vopdcnd` lowering tokens: one VCC
+                                    // compare per stage, the cndmasks paired as VOPD)
+                                    b.let_(Op::Select { ty: DType::U32, cond: Opnd::Val(cb_[bb]), a: Opnd::Val(prev[(tt + sh_) % 8][q]), b: Opnd::Val(prev[tt][q]) })
+                                } else {
+                                    b.tri(amdgpu_dsl::TriOp::BfiB32, bits[bb], prev[(tt + sh_) % 8][q], prev[tt][q])
+                                };
                             }
                         }
                     }
