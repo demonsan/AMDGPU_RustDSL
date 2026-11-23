@@ -280,7 +280,63 @@ fn run_select_fold(m: &mut MFunction) -> Result<(), String> {
         dce_cmp_pairs(m);
         fuse_minmax3(m);
     }
+    // `selvcc` (gfx1250, opt-in; `selvcc@NAME`: inside the region NAME): the folded selects re-compare per select; a compare identical to
+    // the latest VCC compare of the block (same opcode and sources, no VCC / EXEC write and no source redefinition between) is dropped
+    if crate::target::cur().name == "gfx1250" && !EXACT_LOWERING.with(|e| e.get()) {
+        let names: Vec<String> = current_opts().iter().filter_map(|t| t.strip_prefix("selvcc@").map(|s| s.to_string())).collect();
+        if opt_on("selvcc") || !names.is_empty() {
+            vcc_cse(m, opt_on("selvcc"), &names);
+        }
+    }
     Ok(())
+}
+
+/// See `selvcc` in `run_select_fold`.
+fn vcc_cse(m: &mut MFunction, all: bool, names: &[String]) {
+    let regs = m.reg_hints.regions.clone();
+    let in_named = |mut r: u16| -> bool {
+        while r > 0 {
+            let Some((name, parent)) = regs.get(r as usize - 1) else { return false };
+            if names.iter().any(|n| n == name) {
+                return true;
+            }
+            r = *parent;
+        }
+        false
+    };
+    for bi in 0..m.blocks.len() {
+        let mut last: Option<(MOp, Vec<Src>)> = None;
+        let mut dead = vec![false; m.blocks[bi].insts.len()];
+        for (k, inst) in m.blocks[bi].insts.iter().enumerate() {
+            let at = crate::op_attrs::attrs(inst.op);
+            let canon_srcs: Vec<Src> = inst.srcs.iter().map(|s| if let Src::Reg(r) = s { Src::Reg(m.canon(*r)) } else { s.clone() }).collect();
+            let is_cmp = at.defines_vcc && inst.dst.is_none() && at.mnemonic.starts_with("v_cmp") && !inst.pin;
+            if is_cmp {
+                if (all || in_named(inst.region)) && last.as_ref().map_or(false, |(op, s)| *op == inst.op && *s == canon_srcs) {
+                    dead[k] = true;
+                    continue;
+                }
+                last = Some((inst.op, canon_srcs));
+                continue;
+            }
+            if at.vcc_write || at.defines_vcc || inst.op == MOp::VPtrAdd || at.mnemonic.contains("exec") || format!("{:?}", inst.op).contains("Exec") {
+                last = None;
+            }
+            if let (Some(d), Some((_, s))) = (inst.dst, last.as_ref()) {
+                let d = m.canon(d);
+                if s.iter().any(|x| matches!(x, Src::Reg(r) if *r == d)) {
+                    last = None;
+                }
+            }
+        }
+        if dead.iter().any(|d| *d) {
+            let mut k = 0;
+            m.blocks[bi].insts.retain(|_| {
+                k += 1;
+                !dead[k - 1]
+            });
+        }
+    }
 }
 /// Exact mode: the author's instructions all stay; only dead values the author did not pin are removed (values the IR keeps for the
 /// verifier only, e.g. a DMA's LDS address next to the author's `set_m0`).
@@ -677,6 +733,7 @@ impl Lowerer {
             ra_compact: opt_on("racompact"),
             vopd: opt_on("vopd"),
             vopd_cnd: opt_on("vopdcnd"),
+            vopd_cnd_regions: current_opts().iter().filter_map(|t| t.strip_prefix("vopdcnd@").map(|s| s.to_string())).collect(),
             msb_group: opt_on("msbgroup"),
             mode2: opt_on("mode2"),
             ra_lru: opt_on("ralru"),
@@ -973,6 +1030,16 @@ impl Lowerer {
             self.vcc_cond = None;
         }
         self.mir.blocks[self.cur].insts.push(inst);
+    }
+
+    /// A lowering token in effect here: on for the whole kernel (`tok`), or scoped to a weave / stage region (`tok@NAME`: inside the region
+    /// NAME or any region nested in it).
+    fn opt_here(&self, tok: &str) -> bool {
+        if opt_on(tok) {
+            return true;
+        }
+        let regs = &self.mir.reg_hints.regions;
+        self.region_stack.iter().any(|&id| regs.get(id as usize - 1).map_or(false, |(name, _)| opt_on(&format!("{tok}@{name}"))))
     }
 
     fn set_term(&mut self, t: Term) {
@@ -4700,7 +4767,7 @@ impl Lowerer {
                 // consecutive selects on one condition share its compare: VCC still holds it unless something wrote VCC since
                 // (gfx1250, opt-in lowering token `selvcc` until validated on hardware and against llvm-mc; the scheduler / hazard passes see the
                 // VCC dependence of every v_cndmask)
-                let on = crate::target::cur().name == "gfx1250" && opt_on("selvcc");
+                let on = crate::target::cur().name == "gfx1250" && self.opt_here("selvcc");
                 let reuse = on && matches!(cond, Opnd::Val(v) if self.vcc_cond == Some(*v));
                 if !reuse {
                     let zero = self.const_vreg(0);

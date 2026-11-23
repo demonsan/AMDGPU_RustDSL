@@ -945,6 +945,8 @@ pub struct MFunction {
     pub vopd: bool,
     /// gfx1250 VOPD also pairs `v_cndmask_b32` (opt-in lowering token `vopdcnd`)
     pub vopd_cnd: bool,
+    /// ... or only inside these weave / stage regions (and their sub-regions): lowering tokens `vopdcnd@NAME`
+    pub vopd_cnd_regions: Vec<String>,
     /// `msbgroup` lowering option (gfx1250): group instructions by VGPR window (target/gfx1250/msbgroup.rs)
     pub msb_group: bool,
     /// `mode2` lowering option (gfx1250): run in the relaxed scheduling mode 2 with the compiler's s_wait_alu waits (check.rs mode2_plan)
