@@ -258,7 +258,31 @@ fn lower_and_allocate_inner(f: &amdgpu_dsl::Function, extra: &[&str], inner_star
     use exact::release as rel;
     let exact_free = f.exact && (rel::released(rel::REGS) || rel::released(rel::ORDER));
     if f.exact && !exact_free {
-        return exact::finalize(f, base).map(|(m, a)| (m, a, 0));
+        let (m, a) = exact::finalize(f, base)?;
+        if !rel::released(rel::WAITS) {
+            return Ok((m, a, 0));
+        }
+        // released waits: the shared wait pass decides where the program waits, on the PHYSICAL-register view (the author's registers
+        // are shared by several values); its waits are copied into the kernel at the same positions, then converted to the gfx1250
+        // counters by the target's plan and checked by `verify_planned` like any compiled kernel
+        let mut view = exact::physical_view(&m, &a);
+        sched::waits::with_in_order_vm_waw(|| sched::waits::insert_waits(&mut view));
+        let mut m = m;
+        for (bi, vb) in view.blocks.iter().enumerate() {
+            let orig = std::mem::take(&mut m.blocks[bi].insts);
+            let mut it = orig.into_iter();
+            let mut out = Vec::with_capacity(vb.insts.len());
+            for vi in &vb.insts {
+                if vi.auto && matches!(vi.op, mir::MOp::SWaitVm | mir::MOp::SWaitLgkm | mir::MOp::SWaitTensor) {
+                    out.push(vi.clone());
+                } else if let Some(o) = it.next() {
+                    out.push(o);
+                }
+            }
+            out.extend(it);
+            m.blocks[bi].insts = out;
+        }
+        return Ok((m, a, 0));
     }
     let mut base = base;
     if exact_free && rel::released(rel::REGS) {

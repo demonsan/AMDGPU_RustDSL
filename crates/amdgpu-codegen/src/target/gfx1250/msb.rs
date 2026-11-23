@@ -154,6 +154,11 @@ pub fn window(line: &str, cur: &mut Msb, exact: bool) -> Result<Vec<String>, Str
         out.push(format!("{} :: {}", halves[0], halves[1]));
         return Ok(out);
     }
+    // raw instruction words (`.long`) carry the VGPR fields as encoded for the MSBs the author had in effect: the compiler's windows
+    // cannot re-target them, so a raw word naming a VGPR (its disassembly comment) under the compiler's windows is an error
+    if !exact && t.starts_with(".long") && t.split("//").nth(1).map_or(false, |c| c.split(|ch: char| !ch.is_ascii_alphanumeric()).any(|w| w.len() > 1 && w.starts_with('v') && w[1..].chars().all(|d| d.is_ascii_digit()))) {
+        return Err(format!("`{t}`: a raw-encoded instruction with VGPR operands under compiler-set VGPR windows (release the encoding too)"));
+    }
     let (mn, rest) = match t.find(' ') {
         Some(i) => (&t[..i], &t[i + 1..]),
         None => return Ok(vec![line.to_string()]),
@@ -213,4 +218,17 @@ pub fn window(line: &str, cur: &mut Msb, exact: bool) -> Result<Vec<String>, Str
     let indent = &line[..line.len() - line.trim_start().len()];
     out.push(format!("{indent}{mn} {}{tail}", ops.join(", ")));
     Ok(out)
+}
+#[cfg(test)]
+mod raw_word_tests {
+    /// A raw-encoded instruction naming VGPRs (its disassembly comment) cannot be re-windowed by the compiler's MSB pass: refused (the
+    /// MSB-release miscompile of the f4ps replica: verbatim WMMAs kept the author's windows while the compiler moved them).
+    #[test]
+    fn a_raw_vgpr_word_under_compiler_windows_is_refused() {
+        let mut cur = super::Msb::default();
+        assert!(super::window(".long 0x12345678, 0x9abcdef0 // v_cvt_pk_bf16_f32 v300, v1, v2", &mut cur, false).is_err());
+        // a raw SALU word (no VGPR) passes
+        let mut cur = super::Msb::default();
+        assert!(super::window(".long 0x96990c11 // s_mul_hi_u32 s25, s17, s12", &mut cur, false).is_ok());
+    }
 }
