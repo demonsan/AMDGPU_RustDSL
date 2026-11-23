@@ -61,6 +61,11 @@ int main(int argc, char** argv) {
     const int persistent = argc > 6 ? atoi(argv[6]) : 1;
     const int iters = argc > 7 ? atoi(argv[7]) : 20;
     const long deadline = argc > 8 ? atol(argv[8]) : 10000;
+    // SAFETY (backend's path-sensitive barrier-count proof, 2026-11-23): the vendor persistent (`_ps`) kernels hang a cluster when K <= 512 (a single K iteration leaves a cluster barrier phase unsignalled)
+    if (K <= 512 && (std::strstr(co, "_ps") || std::strstr(kn, "_ps"))) {
+        std::fprintf(stderr, "LAUNCH-REFUSED: the vendor persistent (_ps) GEMM kernel hangs a cluster at K <= 512 (K = %d): use one of our kernels (g1250_gemm_dispatch::vendor_ps_safe)\n", K);
+        return 2;
+    }
     if (N % 16 || K % 128 || M <= 0) FAIL("shape: N %% 16, K %% 128 and M > 0 required (got %d %d %d)", M, N, K);
 
     // launch geometry (aiter select_launch_geometry / make_launch_geometry; tile 256 x 256, 256 persistent workgroups)

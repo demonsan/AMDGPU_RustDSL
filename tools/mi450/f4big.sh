@@ -18,6 +18,7 @@ run big $K 256 256 512 256 256
 run bigacc $K 256 256 512 256 256
 run big $K 1024 1024 1024 256 256
 run bigacc $K 1024 1024 1024 256 256
+# (vendor sizes stay > 512: the vendor persistent kernel hangs a cluster at K <= 512; the vendor host refuses it too)
 for s in 4096 8192; do for r in 1 2; do
   run mid $KM $s $s $s 128 128; run big $K $s $s $s 256 256; run bigacc $K $s $s $s 256 256
   echo -n "vendor $s: "; gpurun $O/vhost $VCO $VK $s $s $s 1 50 20000 2>&1 | grep -oE '"tflops":[0-9.]+|FAIL' | head -1

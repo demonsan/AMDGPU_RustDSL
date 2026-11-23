@@ -59,7 +59,9 @@ def f4gemm(tree):
     if not (os.path.exists(host) and os.path.exists(co)):
         return []
     out = []
-    for (m, n, k) in [(256, 256, 256), (1024, 1024, 1024), (4096, 4096, 4096), (8192, 8192, 8192)]:
+    # never K <= 512: the vendor persistent (_ps) kernel hangs a cluster there (the host refuses it too)
+    for (m, n, k) in [(1024, 1024, 1024), (4096, 4096, 4096), (8192, 8192, 8192)]:
+        assert k > 512, "the vendor persistent GEMM kernel must not run at K <= 512"
         def build(side, m=m, n=n, k=k):
             return Run([], ['{host:g1250_f4gemm_host}', co, _vname(co), str(m), str(n), str(k), '1', '50', '20000'], {})
         out.append(Case(id=f'f4gemm/vendor/{m}x{n}x{k}', family='f4gemm', build=build, metric=['json_us', 'json_tflops'], line=r'^\{"host"', ok=r'"ok":\s*true', timeout=300))
