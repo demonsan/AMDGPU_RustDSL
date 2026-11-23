@@ -23,6 +23,7 @@ pub mod hzfill;
 pub mod bweave;
 pub mod lower_cf;
 pub mod cfg_thread;
+pub mod coalesce;
 pub mod exact;
 pub mod pass;
 pub mod target;
@@ -288,6 +289,14 @@ fn lower_and_allocate_inner(f: &amdgpu_dsl::Function, extra: &[&str], inner_star
     if exact_free && rel::released(rel::REGS) {
         base.reg_hints.pins_v.clear();
         base.reg_hints.pins_s.clear();
+    }
+    // (opt-in, gfx1250: `AMDC_COALESCE=1` coalesces the vector copies before scheduling / allocation; node3 paired: correct, neutral to
+    // -1 % (tools/mi450/coalesce_ab.sh), so not the default)
+    if !f.exact && crate::target::cur().name == "gfx1250" && std::env::var("AMDC_COALESCE").map_or(false, |v| v == "1") {
+        let k = coalesce::run(&mut base);
+        if std::env::var("AMDC_SCHED_VERBOSE").is_ok() {
+            eprintln!("{}: coalesce: {k} copies removed", f.name);
+        }
     }
     let sched_opts = if exact_free {
         rel::released(rel::ORDER).then(sched::Options::default)
