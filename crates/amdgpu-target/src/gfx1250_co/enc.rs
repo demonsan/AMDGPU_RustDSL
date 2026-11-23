@@ -831,6 +831,36 @@ pub fn encode_line(line: &str, pc: usize, label: &dyn Fn(&str) -> Option<usize>)
     Ok(out)
 }
 
+type Labels = std::collections::HashMap<String, usize>;
+
+/// The byte offset of every label of a function's text and its total size (the first pass of `encode_text`).
+fn layout(lines: &[&str], is_inst: &dyn Fn(&str) -> bool, align: &dyn Fn(&str) -> Option<usize>, pad: &dyn Fn(usize, usize) -> usize) -> Result<(Labels, usize), String> {
+    let mut labels = Labels::new();
+    let mut pc = 0usize;
+    for l in lines {
+        if l.ends_with(':') {
+            labels.insert(l.trim_end_matches(':').to_string(), pc);
+        } else if let Some(a) = align(l) {
+            pc += pad(pc, a);
+        } else if is_inst(l) {
+            pc += encode_line(l, pc, &|_| Some(0))?.len();
+        }
+    }
+    Ok((labels, pc))
+}
+
+/// The byte offset (from the function's first instruction) of every label in `asm` (instruction text up to `.size`), and the text's size.
+pub fn label_offsets(asm: &str) -> Result<(Labels, usize), String> {
+    let lines: Vec<&str> = asm.lines().map(|l| l.trim()).filter(|l| !l.is_empty() && !l.starts_with("//")).take_while(|l| !l.starts_with(".size")).collect();
+    let is_inst = |l: &str| !(l.ends_with(':') || (l.starts_with('.') && !l.starts_with(".long")));
+    let align = |l: &str| -> Option<usize> {
+        let n: usize = l.strip_prefix(".p2align")?.trim().split(',').next()?.trim().parse().ok()?;
+        (n <= 8).then_some(1usize << n)
+    };
+    let pad = |pc: usize, a: usize| (a - pc % a) % a;
+    layout(&lines, &is_inst, &align, &pad)
+}
+
 /// The instruction bytes of a function's assembly text (`label:` lines, instructions, `.long`; other directives are skipped). Two passes:
 /// sizes, then the branch offsets.
 pub fn encode_text(asm: &str) -> Result<Vec<u8>, String> {
@@ -843,17 +873,7 @@ pub fn encode_text(asm: &str) -> Result<Vec<u8>, String> {
         (n <= 8).then_some(1usize << n)
     };
     let pad = |pc: usize, a: usize| (a - pc % a) % a;
-    let mut labels = std::collections::HashMap::new();
-    let mut pc = 0usize;
-    for l in &lines {
-        if l.ends_with(':') {
-            labels.insert(l.trim_end_matches(':').to_string(), pc);
-        } else if let Some(a) = align(l) {
-            pc += pad(pc, a);
-        } else if is_inst(l) {
-            pc += encode_line(l, pc, &|_| Some(0))?.len();
-        }
-    }
+    let (labels, _) = layout(&lines, &is_inst, &align, &pad)?;
     let mut out = Vec::new();
     for l in &lines {
         if let Some(a) = align(l) {
