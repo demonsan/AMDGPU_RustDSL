@@ -185,6 +185,8 @@ pub struct TdmF4Body {
     /// TIMING-ONLY experiment (wrong results): the fragments of sub-step 0 of the next window are read at the END of this window (from the same slot: stale data, identical LDS traffic) and carried in `xvars` across
     /// the barrier, so the next window's first WMMAs do not wait for loads issued after the barrier (bounds what removing the window-start bubble can give)
     pub xbub: bool,
+    /// the vendor-pattern fragment schedule: the 40 loads of sub-step s + 1 are issued BETWEEN the WMMAs of sub-step s (20 spread over the first 8 WMMAs, 20 over WMMAs 16 .. 23) instead of as one burst before them
+    pub spread: bool,
     /// wide scale loads: ONE `ds_load_b128` per scale row block at the start of the window returns the scales of all four sub-steps (16 bytes per row = K / 32 for 512 K): 8 - 12 LDS instructions per window instead of 48
     pub wsc: bool,
     /// K rotation (cluster kernels): the tile's K slices are visited from a per-cluster start (physical K offset = (logical + rot) mod K): the clusters of a row / column no longer request the same A / B slice at the same time
@@ -743,6 +745,69 @@ impl PipeBody for TdmF4Body {
             }
             f
         };
+        // the same loads as `load`, one item at a time (the `spread` schedule): item order = A (16), A scales (4), B (16), B scales (4 with ROW1, else 8)
+        #[derive(Clone, Copy)]
+        enum It {
+            A(i32, i32, i32),
+            Sa(i32),
+            B(i32, i32),
+            Sb(i32),
+        }
+        struct Pend {
+            pa: Vec<Vec<Opnd>>,
+            psa: Vec<Opnd>,
+            pb: Vec<Vec<Opnd>>,
+            psb: Vec<Opnd>,
+        }
+        let items_for = |_s: i32| -> Vec<It> {
+            let mut v = Vec::new();
+            for i in 0..sh.tm {
+                for half in 0..2 {
+                    for piece in 0..2 {
+                        v.push(It::A(i, half, piece));
+                    }
+                }
+            }
+            for i in 0..sh.tm {
+                v.push(It::Sa(i));
+            }
+            for j in 0..sh.tn {
+                for piece in 0..2 {
+                    v.push(It::B(j, piece));
+                }
+            }
+            for p in 0..(if row1_c { sh.tn / 2 } else { sh.tn }) {
+                v.push(It::Sb(p));
+            }
+            v
+        };
+        let emit_item = |b: &mut FnBuilder, s: i32, it: It, pd: &mut Pend| match it {
+            It::A(i, half, piece) => ra.read(b, |b| {
+                let addr = b.bind_i32((match sb_static { Some(v) => ev(v[0]), None => ra.base() + ev(abase) }) + (if pre3_c { (i * 2 + half) * (1024 * sh.ks) + s * 1024 + piece * 512 } else { (i * 32 + half * if perm_c { 8 } else { 16 }) * arow + s * 64 + piece * 32 }));
+                pd.pa[i as usize].push(Opnd::Val(b.load_lds_b128(addr)));
+            }),
+            It::Sa(i) => rsa.read(b, |b| {
+                let st = if scale_shuf_c { 128 * s } else { 4 * s };
+                let addr = b.bind_i32((match sb_static { Some(v) => ev(v[2]), None => rsa.base() + ev(sabase) }) + i * 32 * srow_bytes + st);
+                pd.psa.push(Opnd::Val(b.load_lds_b32(addr)));
+            }),
+            It::B(j, piece) => rb.read(b, |b| {
+                let addr = b.bind_i32((match sb_static { Some(v) => ev(v[1]), None => rb.base() + ev(bbase) }) + (if pre3_c { j * (1024 * sh.ks) + s * 1024 + piece * 512 } else { j * 16 * brow + s * 64 + piece * 32 }));
+                pd.pb[j as usize].push(Opnd::Val(b.load_lds_b128(addr)));
+            }),
+            It::Sb(p) => rsb.read(b, |b| {
+                let st = if scale_shuf_c { 128 * s } else { 4 * s };
+                let (jt, step) = if row1_c { (p * 32 * srow_bytes, 0) } else if scale_shuf_c { ((p / 2) * 32 * srow_bytes + (p % 2) * 64, 0) } else { (p * 16 * srow_bytes, 0) };
+                let _ = step;
+                let addr = b.bind_i32((match sb_static { Some(v) => ev(v[3]), None => rsb.base() + ev(sbbase) }) + jt + st);
+                pd.psb.push(Opnd::Val(b.load_lds_b32(addr)));
+            }),
+        };
+        let finish = |b: &mut FnBuilder, pd: Pend| -> Frags {
+            let fa = pd.pa.iter().map(|p| Opnd::Val(b.frag_cat(p))).collect();
+            let fb = pd.pb.iter().map(|p| Opnd::Val(b.frag_cat(p))).collect();
+            Frags { fa, sa: pd.psa, fb, sb: pd.psb }
+        };
         // software pipeline inside the window: the loads of sub-step s + 1 are issued before the WMMAs of s
         if self.xpipe {
             assert!(sh.ks == 1 && sh.cx * sh.cy > 1 && sh.lock && self.slot_bases.is_empty() && !self.nowin, "xpipe: ks 1, lock cluster, dynamic slots");
@@ -859,7 +924,10 @@ impl PipeBody for TdmF4Body {
         };
         let mut pre: Option<Frags> = if self.ahead2 && sh.ks > 1 { Some(load(b, 1)) } else { None };
         for s in 0..sh.ks {
-            let next = if self.ahead2 {
+            let use_spread = self.spread && !self.ahead2 && s + 1 < sh.ks && !self.nopf && !self.hoist && !noscale_c && wsc_v.is_none();
+            let next = if use_spread {
+                None
+            } else if self.ahead2 {
                 let n = pre.take();
                 if s + 2 < sh.ks {
                     pre = Some(load(b, s + 2));
@@ -902,10 +970,44 @@ impl PipeBody for TdmF4Body {
                     }
                 }
             }
-            for (i, j) in order {
+            let mut spread_next: Option<Frags> = None;
+            let mut sp_items: Vec<It> = Vec::new();
+            let mut sp_pd = Pend { pa: vec![Vec::new(); sh.tm as usize], psa: Vec::new(), pb: vec![Vec::new(); sh.tn as usize], psb: Vec::new() };
+            let mut sp_next = 0usize;
+            if use_spread {
+                sp_items = items_for(s + 1);
+            }
+            let nw_total = order.len();
+            for (wi, (i, j)) in order.into_iter().enumerate() {
                 let acc = self.acc[(i * sh.tn + j) as usize];
                 let d = b.wmma_scaled(WmmaKind::ScaleF4_32x16x128, cur.fa[i as usize], cur.fb[j as usize], Some(Opnd::Var(acc)), WmmaScale { sa: cur.sa[i as usize], sb: cur.sb[if row1_c { (j / 2) as usize } else { j as usize }], b_row1: row1_c && j % 2 == 1 });
                 b.set_var(acc, Opnd::Val(d));
+                if use_spread {
+                    // the vendor's pattern: the first half of the items over WMMAs 0 .. 7, the second half over WMMAs 16 .. 23 (of 32): proportionally for other tile shapes
+                    let half = sp_items.len() / 2;
+                    let (g0, g1) = (nw_total / 4, nw_total / 4);
+                    // items due after WMMA wi: first batch (wi < g0): ceil((wi + 1) * half / g0); second batch (2 g0 <= wi < 3 g0): half + ceil((wi + 1 - 2 g0) * (len - half) / g1)
+                    let due = if wi < g0 {
+                        ((wi + 1) * half + g0 - 1) / g0
+                    } else if wi >= 2 * g0 && wi < 2 * g0 + g1 {
+                        half + ((wi + 1 - 2 * g0) * (sp_items.len() - half) + g1 - 1) / g1
+                    } else if wi >= 2 * g0 + g1 {
+                        sp_items.len()
+                    } else {
+                        half
+                    };
+                    while sp_next < due.min(sp_items.len()) {
+                        emit_item(b, s + 1, sp_items[sp_next], &mut sp_pd);
+                        sp_next += 1;
+                    }
+                }
+            }
+            if use_spread {
+                while sp_next < sp_items.len() {
+                    emit_item(b, s + 1, sp_items[sp_next], &mut sp_pd);
+                    sp_next += 1;
+                }
+                spread_next = Some(finish(b, sp_pd));
             }
             if s == 0 {
                 if let (true, Some((first, _))) = (self.dov, self.first_win) {
@@ -928,7 +1030,9 @@ impl PipeBody for TdmF4Body {
                     self.stage_impl(b, role, &key, &slot);
                 }
             }
-            if let Some(n) = next {
+            if let Some(n) = spread_next {
+                cur = n;
+            } else if let Some(n) = next {
                 cur = n;
             } else if s + 1 < sh.ks && !self.hoist {
                 cur = load(b, s + 1);
