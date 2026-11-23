@@ -21,6 +21,15 @@ enum Case {
     UnboundedOffset,
     /// the offset is a kernarg with a declared range that keeps the tile inside the extent
     BoundedOffset,
+    /// an 80-byte-wide tile over a 64-byte tensor row (extent 8 x 64 = 512): the tensor extent clips every row to 64 bytes (OOB writes are
+    /// dropped), so the footprint is inside (the vendor's 272-byte staging rows over a 256-byte tensor row)
+    WideTileClipped,
+    /// the same tile with the tensor row itself 80 bytes wide: the clipped footprint (7 x 64 + 80) passes the 512-byte extent
+    WideTensorPastExtent,
+    /// the tensor row width from a kernarg the contract bounds to 0..64: clipped as the constant
+    WideTileDynamicBounded,
+    /// the tensor row width from an unbounded kernarg: no clipping can be proven
+    WideTileDynamicUnbounded,
 }
 
 fn kernel(c: Case) -> Function {
@@ -33,7 +42,11 @@ fn kernel(c: Case) -> Function {
     match c {
         Case::NoExtent => {}
         Case::PastExtent => b.arg_tensor("src", Ext::c(256)),
+        Case::WideTileClipped | Case::WideTensorPastExtent | Case::WideTileDynamicBounded | Case::WideTileDynamicUnbounded => b.arg_tensor("src", Ext::c(512)),
         _ => b.arg_tensor("src", Ext::c(1024)),
+    }
+    if c == Case::WideTileDynamicBounded {
+        b.ka_range(20, 0, 64);
     }
     b.arg_tensor("other", Ext::c(1024));
     if c == Case::BoundedOffset {
@@ -45,7 +58,15 @@ fn kernel(c: Case) -> Function {
         Case::UnboundedOffset | Case::BoundedOffset => Opnd::Val(b.let_(Op::KernargI32 { offset: 16 })),
         _ => Opnd::I32(0),
     };
-    let tile = TensorTile { data_size: 1, tensor_dim: [Opnd::I32(64), Opnd::I32(8)], stride0: Opnd::I32(64), tile: [64, 8], pad: None, wg_mask: 0 };
+    let tile = match c {
+        Case::WideTileClipped => TensorTile { data_size: 1, tensor_dim: [Opnd::I32(64), Opnd::I32(8)], stride0: Opnd::I32(64), tile: [80, 8], pad: None, wg_mask: 0 },
+        Case::WideTensorPastExtent => TensorTile { data_size: 1, tensor_dim: [Opnd::I32(80), Opnd::I32(8)], stride0: Opnd::I32(64), tile: [80, 8], pad: None, wg_mask: 0 },
+        Case::WideTileDynamicBounded | Case::WideTileDynamicUnbounded => {
+            let w = b.let_(Op::KernargI32 { offset: 20 });
+            TensorTile { data_size: 1, tensor_dim: [Opnd::Val(w), Opnd::I32(8)], stride0: Opnd::I32(64), tile: [80, 8], pad: None, wg_mask: 0 }
+        }
+        _ => TensorTile { data_size: 1, tensor_dim: [Opnd::I32(64), Opnd::I32(8)], stride0: Opnd::I32(64), tile: [64, 8], pad: None, wg_mask: 0 },
+    };
     let (g0, g1) = b.tensor_desc_2d(&tile, Opnd::Val(ps), off, Opnd::I32(0));
     let g0 = match c {
         Case::ConstBase => b.let_(Op::RsrcCat { words: [Opnd::I32(1), Opnd::I32(0), Opnd::I32(0), Opnd::I32(0x8000_0000u32 as i32)] }),
@@ -76,6 +97,18 @@ fn a_tile_inside_a_declared_extent_compiles() {
     amdgpu_codegen::compile_target(&kernel(Case::Legal), "gfx1250").unwrap_or_else(|e| panic!("{e}"));
     // an offset the contract bounds so that the tile stays inside
     amdgpu_codegen::compile_target(&kernel(Case::BoundedOffset), "gfx1250").unwrap_or_else(|e| panic!("{e}"));
+}
+
+#[test]
+fn a_tile_wider_than_its_tensor_is_clipped_to_the_tensor_extent() {
+    amdgpu_codegen::compile_target(&kernel(Case::WideTileClipped), "gfx1250").unwrap_or_else(|e| panic!("{e}"));
+    amdgpu_codegen::compile_target(&kernel(Case::WideTileDynamicBounded), "gfx1250").unwrap_or_else(|e| panic!("{e}"));
+}
+
+#[test]
+fn a_tensor_extent_past_the_allocation_is_still_rejected() {
+    rejected(Case::WideTensorPastExtent, "GV-GLB-OOB");
+    rejected(Case::WideTileDynamicUnbounded, "GV-GLB-OOB");
 }
 
 #[test]
