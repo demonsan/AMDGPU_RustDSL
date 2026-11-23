@@ -194,6 +194,8 @@ pub struct TdmF4Body {
     pub vloop: bool,
     /// `vipf`: instruction prefetch of the once-per-tile code (the special / last edge and the epilogue are fetched cold every tile otherwise)
     pub vipf: bool,
+    /// `vnocarry2`: the vendor-style tile boundary of the carry-less persistent vloop: the last edge issues no dummy stage, the epilogue's stores are not waited for, the next tile refills stages 0 / 1 at once, stage 2 after the half-0 store retired, stage 3 after the half-1 store retired (counted waits)
+    pub vnocarry2: bool,
     /// wide scale loads: ONE `ds_load_b128` per scale row block at the start of the window returns the scales of all four sub-steps (16 bytes per row = K / 32 for 512 K): 8 - 12 LDS instructions per window instead of 48
     pub wsc: bool,
     /// K rotation (cluster kernels): the tile's K slices are visited from a per-cluster start (physical K offset = (logical + rot) mod K): the clusters of a row / column no longer request the same A / B slice at the same time
@@ -439,12 +441,25 @@ impl TdmF4Body {
                 b.prefetch_inst_len(pc, k * 4096, Opnd::I32(0), 31);
             }
         }
-        b.assume_trusted(nkv, amdgpu_dsl::Ext::c(if persist { 12 } else { 4 }), nkv_bound.clone(), "vloop launch contract: K a multiple of 1024 and at least 1024 (persistent: at least 3072, the special first and the carrying last edge are peeled): nkv = K / 256 is a multiple of 4, >= 4 (12)");
+        b.assume_trusted(nkv, amdgpu_dsl::Ext::c(if persist { 12 } else if self.vnocarry2 { 8 } else { 4 }), nkv_bound.clone(), "vloop launch contract: K a multiple of 1024 and at least 1024 (persistent: at least 3072, the special first and the carrying last edge are peeled): nkv = K / 256 is a multiple of 4, >= 4 (12)");
         let ks_stage = 128 * sh.ks;
         // ---- prologue. Non-persistent: the four stages of the ring (stages 0 .. 3 into slots 0 .. 3). Persistent (carry): the first tile issues its stages 0 .. 3 (two top-level markers `if`: stages 0 + 2, 1 + 3), a later tile finds stages 0 and 1
         // carried (issued in steps 0 and 1 of the previous tile's last edge) and, behind them in the tensor queue, the previous tile's two bf16 store halves; either way `wait_tensor(2)` leaves two tensor operations of the wave in flight
         // (stage 3 of the first tile / the half-0 and half-1 stores of a later tile) and stages 0 and 1 have landed
-        if persist {
+        let v2 = self.vnocarry2;
+        if v2 {
+            // the queue of the wave at a tile start: [half-0 store, half-1 store] of the previous tile (none in the first tile: the waits are then no-ops); stage 0 / 1 go into the free slots 0 / 1,
+            // stage 2 into the slot half 0 was staged in once `wait_tensor(5)` has retired that store (the oldest of 5 operations: [h0, h1, s0, s0, s1, s1] minus itself), stage 3 into half 1's slot once
+            // `wait_tensor(6)` has retired the half-1 store; every wave refills the bytes its own store read (the staging slice of wave w is the half of the slot this wave loads)
+            for st in 0..2i32 {
+                self.stage_impl(b, role, &amdgpu_dsl::I32::c(st * ks_stage), &SlotIdx::new(Opnd::I32(st), Opnd::I32(0)));
+            }
+            b.wait_tensor(5);
+            self.stage_impl(b, role, &amdgpu_dsl::I32::c(2 * ks_stage), &SlotIdx::new(Opnd::I32(2), Opnd::I32(0)));
+            b.wait_tensor(6);
+            self.stage_impl(b, role, &amdgpu_dsl::I32::c(3 * ks_stage), &SlotIdx::new(Opnd::I32(3), Opnd::I32(0)));
+            b.wait_tensor(6);
+        } else if persist {
             let first = self.first_tile.expect("first tile");
             for s_a in 0..2i32 {
                 b.begin_if(Opnd::Val(first));
@@ -534,6 +549,8 @@ impl TdmF4Body {
                     (0, 0) => 1,
                     (0, 1) | (0, 2) => 0,
                     (2, 3) => 2,
+                    (4, 1) => 2,
+                    (4, 2) | (4, 3) => 0,
                     _ => 4,
                 };
                 if kind == 0 && j == 0 {
@@ -547,7 +564,7 @@ impl TdmF4Body {
                 }
                 b.wait_lds(0);
                 b.barrier_signal(-1);
-                let skip_next = kind == 2 && j == 3;   // the last step of a persistent tile: the next tile's first fragments are read by the next tile (its prologue), nothing of this tile reads a carried stage
+                let skip_next = (kind == 2 || kind == 4) && j == 3;   // the last step of a persistent tile: the next tile's first fragments are read by the next tile (its prologue), nothing of this tile reads a carried stage
                 let mut nextp = new_pend();
                 let mut n_next = 0usize;
                 let nxt_gen: Opnd = match (kind, j) {
@@ -571,6 +588,7 @@ impl TdmF4Body {
                             this.stage_impl(b, role, &ev(key), &SlotIdx::new(Opnd::I32(j), Opnd::Val(gen1)));
                         };
                         match kind {
+                            4 => {}   // the last edge of a vnocarry2 tile issues nothing (the next tile refills its own ring)
                             0 => match j {
                                 0 | 1 => {
                                     // stage 2 / 3 of this tile into the slot the previous tile's staging half used (every tile: the first tile has only stages 0 and 1 from its prologue)
@@ -638,7 +656,30 @@ impl TdmF4Body {
             }
             b.barrier_wait(-3);
         };
-        if !persist {
+        if v2 {
+            // ---- carry-less persistent, vendor-style boundary: the steady edges 0 .. nb - 2 (a loop of kind 1), then the last edge (straight-line, kind 4: no stage issue, no drain)
+            let z = b.c_i32(0);
+            let mut inits: Vec<(DType, Opnd)> = vec![(DType::I32, Opnd::Val(z))];
+            inits.extend(state.iter().cloned());
+            let vars = b.begin_loop(&inits);
+            let ev_ = vars[0];
+            self.bind_state(&vars[1..1 + ns]);
+            b.assume_trusted(ev_, amdgpu_dsl::Ext::c(0), nkv_bound.clone(), "back-edge counter (vloop, vnocarry2): the steady edges 0 .. nkv / 4 - 2");
+            edge(self, b, 1, Opnd::Var(ev_), varx(ev_));
+            let e1 = b.bind_i32(varx(ev_) + 1);
+            b.set_var(ev_, Opnd::Val(e1));
+            let nbm1 = b.bind_i32(ev(nb) - 1);
+            let stop = b.bind_cond(!ev(e1).lt(ev(nbm1)));
+            b.break_if(stop);
+            b.end_loop();
+            let mut inits2: Vec<(DType, Opnd)> = Vec::new();
+            for k in 0..ns {
+                inits2.push((state[k].0, Opnd::Var(vars[1 + k])));
+            }
+            let vs2 = b.declare_vars(&inits2);
+            self.bind_state(&vs2);
+            edge(self, b, 4, Opnd::Var(ev_), varx(ev_));
+        } else if !persist {
             // ---- the loop over back edges (a steady edge each; the dummy stages past the end are drained afterwards)
             let z = b.c_i32(0);
             let mut inits: Vec<(DType, Opnd)> = vec![(DType::I32, Opnd::Val(z))];
