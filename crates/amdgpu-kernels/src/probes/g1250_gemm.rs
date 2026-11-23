@@ -515,7 +515,7 @@ pub fn gemm_tdm_stage_f4_256x256_ks1_cluster(name: &str) -> Function {
 /// The ks 4 two-slot tile in a lockstep multicast cluster of `cx` x `cy` workgroups (one cluster barrier per 512 K).
 pub fn gemm_tdm_stage_f4_256x256_ks4_s2_cluster(name: &str, cx: i32, cy: i32) -> Function {
     let small = name.contains("_128x128_");   // the 128 x 128 tile (2 x 4 blocks per wave) in the same pipeline
-    gemm_tdm_stage_f4_ring(name, F4Shape { wm: 2, wn: 2, tm: if small { 2 } else { 4 }, tn: if small || name.contains("_256x128_") { 4 } else { 8 }, ks: 4, relax: false, cx, cy, bf16: name.contains("_bf16") || name.contains("_dst"), lock: true, split: name.contains("_split") }, true, false, false, true, RingOpts { slots: 2, epilogue_lds: if name.contains("_dst") { 0 } else if name.contains("_bf16") { 3 } else { 2 }, swap: name.contains("_bf16") || name.contains("_dst"), preshuf: name.contains("_bf16") || name.contains("_dst"), dstore: name.contains("_dst"), pre3: name.contains("_pre3"), row1: name.contains("_row1"), roles: name.contains("_roles_"), stamps: name.ends_with("_stamps"), hoist: name.contains("_hoist"), nowin: name.contains("_nowin"), ahead2: name.contains("_ahead2"), persistent: name.contains("_persist") || name.contains("_carry"), scale_shuf: name.contains("_sshuf"), carry: name.contains("_carry"), tstamps: name.ends_with("_tst"), ..RingOpts::default() })
+    gemm_tdm_stage_f4_ring(name, F4Shape { wm: 2, wn: 2, tm: if small { 2 } else { 4 }, tn: if small || name.contains("_256x128_") { 4 } else { 8 }, ks: 4, relax: false, cx, cy, bf16: name.contains("_bf16") || name.contains("_dst"), lock: true, split: name.contains("_split") }, true, false, false, true, RingOpts { slots: 2, epilogue_lds: if name.contains("_dst") { 0 } else if name.contains("_bf16b") { 7 } else if name.contains("_bf16") { 3 } else { 2 }, swap: (name.contains("_bf16") && !name.contains("_bf16b")) || name.contains("_dst"), preshuf: (name.contains("_bf16") && !name.contains("_bf16b")) || name.contains("_dst"), dstore: name.contains("_dst"), pre3: name.contains("_pre3"), row1: name.contains("_row1"), roles: name.contains("_roles_"), stamps: name.ends_with("_stamps"), hoist: name.contains("_hoist"), nowin: name.contains("_nowin"), ahead2: name.contains("_ahead2"), persistent: name.contains("_persist") || name.contains("_carry"), scale_shuf: name.contains("_sshuf"), carry: name.contains("_carry"), tstamps: name.ends_with("_tst"), ..RingOpts::default() })
 }
 
 /// The 256 x 128 tile (waves of 128 x 64: 256 accumulator VGPRs) with K slots of 256 in a 2-slot ring: 116 KiB of ring, 131 KiB with the staged f32 epilogue aliasing it, so TWO workgroups fit
@@ -747,7 +747,7 @@ fn name_th(name: &str) -> (u8, u8) {
 }
 
 fn epi_carry_ok(epi: u8) -> bool {
-    epi == 2 || epi == 3 || epi == 0
+    epi == 2 || epi == 3 || epi == 0 || epi == 7
 }
 
 pub fn gemm_tdm_stage_f4_opts(name: &str, sh: F4Shape, coop: bool, grouped: bool, hoist_base: bool, pad: bool) -> Function {
@@ -915,7 +915,7 @@ pub fn gemm_tdm_stage_f4_ring(name: &str, sh: F4Shape, coop: bool, grouped: bool
             if epi_rot_c {
                 assert!(ring.roles, "the rotating epilogue needs the wave roles (its regions are per role)");
                 // f32 epilogue: four 32-row band slices per role; bf16 (epilogue 3): one whole-tile slice per wave (two per role)
-                let (pw, nsl) = if epi == 3 { ((wrows * epi_rs) as i64, 2u32) } else { (32 * epi_rs as i64, 4u32) };
+                let (pw, nsl) = if epi == 3 || epi == 7 { ((wrows * epi_rs) as i64, 2u32) } else { (32 * epi_rs as i64, 4u32) };
                 epi_a = Some(lds.private_over_slots("EPIA", pw, nsl, &[(&ra, 1)]));
                 epi_b = Some(lds.private_over_slots("EPIB", pw, nsl, &[(&rb, 1)]));
             } else {
@@ -1776,8 +1776,9 @@ pub fn gemm_tdm_stage_f4_ring(name: &str, sh: F4Shape, coop: bool, grouped: bool
                 // the consumed slot (nkv even: slot 1): waves 0, 1 stage into its A region, waves 2, 3 into its B region, two bands (32 rows x wcols f32) each
                 let a1 = ra.at(&SlotIdx::new(1, 1)).base();
                 let b1 = rb.at(&SlotIdx::new(1, 1)).base();
-                assert!(2 * 32 * epi_rs * 2 <= bm * row_l && 2 * 32 * epi_rs * 2 <= bn * row_l, "carry: four waves x two bands fit the slot's A and B regions");
-                b.bind_i32(ev(wid).lt(2).select_i32(a1, b1) + ((ev(wid) & 1) * (2 * 32 * epi_rs)))
+                let per_wave = if epi == 7 { wrows * epi_rs } else { 2 * 32 * epi_rs };   // epilogue 7: one whole bf16 wave tile per wave; else two f32 bands
+                assert!(2 * per_wave <= bm * row_l && 2 * per_wave <= bn * row_l, "carry: four waves x their staging fit the slot's A and B regions");
+                b.bind_i32(ev(wid).lt(2).select_i32(a1, b1) + ((ev(wid) & 1) * per_wave))
             } else {
                 b.mul_i32(wid, Opnd::I32(wrows * epi_rs))
             };
@@ -1944,7 +1945,32 @@ for q in 0..8i32 {
                     b.wait_tensor(0);   // (drain overlap: the stores stay in flight into the next tile)
                 }
             } else {
-            epi_mark(b, 0, 0, None);
+            // carry + bf16 epilogue 7: the wave's whole tile (32 KiB) in its private slice of the consumed slot's A / B region (key = the wave in its role); the addresses derive from the slice base
+            let rot7 = epi_rot_c && epi == 7;
+            let nm7 = if rot7 { if role == Role::A { "EPIA" } else { "EPIB" } } else { "" };
+            let wb7: Option<ValueId> = if rot7 {
+                let epr = if role == Role::A { epi_a.as_ref().expect("EPIA") } else { epi_b.as_ref().expect("EPIB") };
+                Some(b.bind_i32(epr.mine(wsl).base()))
+            } else {
+                None
+            };
+            if rot7 {
+                b.tile_produce(nm7, Opnd::Val(wsl), Opnd::I32(0));
+            } else {
+                epi_mark(b, 0, 0, None);
+            }
+            let (lb, lb2, wl0) = if let Some(wb) = wb7 {
+                let t1 = b.add_i32(wb, lrow);
+                let lbx = b.add_i32(t1, m4);
+                let mhx = b.let_(Op::LshrI32(Opnd::Val(m), Opnd::I32(1)));
+                let mh4x = b.let_(Op::ShlI32(Opnd::Val(mhx), Opnd::I32(2)));
+                let orx = b.mul_i32(odd, Opnd::I32(epi_rs));
+                let t2 = b.add_i32(t1, orx);
+                let lb2x = b.add_i32(t2, mh4x);
+                (lbx, lb2x, wb)
+            } else {
+                (lb, lb2, wl0)
+            };
             for i in 0..sh.tm {
                 let bi = b.add_i32(lb, Opnd::I32(i * 32 * epi_rs));
                 for j in 0..sh.tn {
@@ -2048,7 +2074,11 @@ for q in 0..8i32 {
                 let org_s = b.let_(Op::ReadFirstLane(Opnd::Val(org)));
                 let wl0_s = b.let_(Op::ReadFirstLane(Opnd::Val(wl0)));
                 let (g0, g1) = b.tensor_desc_2d(&tile, Opnd::Val(pc), Opnd::Val(org_s), Opnd::Val(wl0_s));
-                epi_mark(b, 1, 0, None);
+                if rot7 {
+                    b.tile_consume(nm7, Opnd::Val(wsl), Opnd::I32(0));
+                } else {
+                    epi_mark(b, 1, 0, None);
+                }
                 if !name.contains("_nostore") {   // (timing-only experiment)
                     b.tensor_store_from_lds(Opnd::Val(g0), Opnd::Val(g1), None, amdgpu_dsl::TdmCpol::default());
                 }
