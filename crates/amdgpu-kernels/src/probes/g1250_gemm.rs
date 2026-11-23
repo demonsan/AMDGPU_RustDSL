@@ -1711,7 +1711,14 @@ pub fn gemm_tdm_stage_f4_ring(name: &str, sh: F4Shape, coop: bool, grouped: bool
             let r0 = b.mul_i32(wj, Opnd::I32(sh.tn * 16));
             let r0 = b.add_i32(r0, row0);
             // (`_halfst`: timing-only diagnostic, wrong results: only the first half of the rows of each chunk is stored)
-            let rows3 = if name.contains("_halfst") { sh.tn * 8 } else { sh.tn * 16 };
+            // `_vsN`: the last N rows of the wave tile are written by the vector-memory path (ds_load_b128 + global_store_b128, full 256-byte row segments) in parallel with the tensor store of the first rows
+            let vs_rows: i32 = name.split("_vs").nth(1).and_then(|r| r.split('_').next()).and_then(|r| r.parse().ok()).unwrap_or(0);
+            let rows3 = if name.contains("_halfst") { sh.tn * 8 } else { sh.tn * 16 - vs_rows };
+            // `_cpol<th><scope>`: the cache policy of the tensor store (th 0 .. 7, scope 0 .. 3; legal gfx1250 hints: public LLVM MC test gfx1250_asm_vimage.s)
+            let cpol = match name.split("_cpol").nth(1).map(|r| r.chars().take(2).collect::<Vec<char>>()) {
+                Some(c) if c.len() == 2 && c[0].is_ascii_digit() && c[1].is_ascii_digit() => amdgpu_dsl::TdmCpol { th: c[0].to_digit(10).unwrap() as u8, scope: c[1].to_digit(10).unwrap() as u8, nv: false },
+                _ => amdgpu_dsl::TdmCpol::default(),
+            };
             let tile = TensorTile { data_size: 2, tensor_dim: [Opnd::I32(cw), Opnd::I32(rows3)], stride0: Opnd::Val(nn), tile: [cw as u16, rows3 as u16], pad: None, wg_mask: 0 };
             for i in 0..(sh.tm * 32 / cw) {
                 let c0 = b.mul_i32(wi, Opnd::I32(sh.tm * 32));
@@ -1724,8 +1731,40 @@ pub fn gemm_tdm_stage_f4_ring(name: &str, sh: F4Shape, coop: bool, grouped: bool
                 let lw = b.bind_i32(ev(wbase) + i * (128 * cb));
                 let lw_s = b.let_(Op::ReadFirstLane(Opnd::Val(lw)));
                 let (g0, g1) = b.tensor_desc_2d(&tile, Opnd::Val(pc), Opnd::Val(org_s), Opnd::Val(lw_s));
-                if !name.contains("_nostore") {   // (timing-only diagnostic: the staged tile is never written to C)
-                    b.tensor_store_from_lds(Opnd::Val(g0), Opnd::Val(g1), None, amdgpu_dsl::TdmCpol::default());
+                if !name.contains("_nostore") && rows3 > 0 {   // (timing-only diagnostic: the staged tile is never written to C)
+                    b.tensor_store_from_lds(Opnd::Val(g0), Opnd::Val(g1), None, cpol);
+                }
+            }
+            if vs_rows > 0 {
+                assert!(cw == 128 && vs_rows % 2 == 0 && vs_rows <= 128, "the vector split: 128-column chunks (full 256-byte rows), an even number of rows");
+                // the lane's 16-byte piece: lanes 0 .. 15 row r, lanes 16 .. 31 row r + 1 (512 contiguous LDS bytes per instruction: conflict-free; 2 x 256 contiguous global bytes)
+                let hi = b.let_(Op::LshrI32(Opnd::Val(lane), Opnd::I32(4)));
+                let lo_m = b.let_(Op::AndI32(Opnd::Val(lane), Opnd::I32(15)));
+                let lo16 = b.let_(Op::ShlI32(Opnd::Val(lo_m), Opnd::I32(4)));
+                let hi_cb = b.mul_i32(hi, Opnd::I32(cb));
+                let lds_t = b.add_i32(wbase, hi_cb);
+                let lds_lane = b.add_i32(lds_t, lo16);
+                let c0v = b.mul_i32(wi, Opnd::I32(sh.tm * 32));
+                let c0v = b.add_i32(c0v, col0);
+                let linv = b.mul_i32(r0, nn);
+                let linv = b.add_i32(linv, c0v);
+                let orgv = b.let_(Op::ShlI32(Opnd::Val(linv), Opnd::I32(1)));
+                let rowb = b.mul_i32(nn, Opnd::I32(2));
+                let hi_row = b.mul_i32(hi, rowb);
+                let goff_t = b.add_i32(orgv, hi_row);
+                let goff0 = b.add_i32(goff_t, lo16);
+                let first = sh.tn * 16 - vs_rows;
+                let mut vals: Vec<(i32, ValueId)> = Vec::new();
+                for p in 0..(vs_rows / 2) {
+                    let r = first + 2 * p;
+                    let la = b.bind_i32(ev(lds_lane) + r * cb);
+                    vals.push((r, b.load_lds_b128(la)));
+                }
+                for (r, v4) in vals {
+                    let rr = b.mul_i32(rowb, Opnd::I32(r));
+                    let off = b.add_i32(goff0, rr);
+                    let ptr = b.let_(Op::PtrAdd { base: Opnd::Val(pc), byte_off: Opnd::Val(off) });
+                    b.store_f32x4(ptr, 0, v4);
                 }
             }
             b.tile_end();
