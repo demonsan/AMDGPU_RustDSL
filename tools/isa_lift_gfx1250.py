@@ -721,6 +721,19 @@ def main():
         k = next(i for i, l in enumerate(txt) if l.startswith('var_tys')) + 1
         txt[k:k] = lines
         open(out, 'w').write('\n'.join(txt))
+    # the host contract's kernarg ranges (--ka-range OFF:LO:HI[,OFF:LO:HI..], byte offsets): a `contract` block (the verifier decides
+    # wave-uniform branches on those scalars by their range, e.g. the cluster-barrier alternation of a persistent kernel's K loop)
+    if '--ka-range' in sys.argv and '--out' in sys.argv:
+        out = sys.argv[sys.argv.index('--out') + 1]
+        rs = [tuple(int(x, 0) for x in r.split(':')) for r in sys.argv[sys.argv.index('--ka-range') + 1].split(',')]
+        ranges = ''.join(f'        (\n            {o},\n            {lo},\n            {hi},\n        ),\n' for o, lo, hi in rs)
+        blk = ('contract Contract {\n    extents: [],\n    ka_ranges: [\n' + ranges + '    ],\n    grid_defs: [],\n    ka_defs: [],\n    ka_sets: [],\n'
+               '    ka_pow2: [],\n    tiles: [],\n    tile_aliases: [],\n    tile_reuses: [],\n    tile_trust: None,\n    buf_regions: [],\n'
+               '    last_arrivers: [],\n    buf_trusts: [],\n    sym_ranges: [],\n    wg_maps: [],\n    wg_winners: [],\n}')
+        txt = open(out).read().split('\n')
+        k = next(i for i, l in enumerate(txt) if l.startswith(('reg_plan', 'values', 'body {')))
+        txt[k:k] = blk.split('\n')
+        open(out, 'w').write('\n'.join(txt))
     # the author's kernel-descriptor directives (--kd name=value,...): `kd "name" value` header lines after `exact`
     if '--kd' in sys.argv and '--out' in sys.argv:
         out = sys.argv[sys.argv.index('--out') + 1]
