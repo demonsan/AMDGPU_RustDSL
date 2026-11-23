@@ -1096,6 +1096,32 @@ fn mut_prefetch_bounds() {
 }
 
 #[test]
+/// The soffset may be a constant set in a dominating block (a hoisted constant): known only when every path sets it to that value and nothing
+/// writes it afterwards.
+#[test]
+fn mut_prefetch_soffset_across_blocks() {
+    let pre = "k:\n    s_mov_b32 s38, 0\n";
+    let pf = "BB2:\n    s_get_pc_i64 s[36:37]\n    s_prefetch_inst s[36:37], 0x0, s38, 0\n    s_endpgm\n";
+    // another value on one path
+    asm_mutation(&format!("{pre}    s_cbranch_scc1 BB2\n    s_mov_b32 s38, 31\n{pf}"), "GV-1250-PREFETCH-BOUNDS");
+    // set on one path only
+    asm_mutation(&format!("k:\n    s_cbranch_scc1 BB2\n    s_mov_b32 s38, 0\n{pf}"), "GV-1250-PREFETCH-BOUNDS");
+    // clobbered after the dominating definition
+    asm_mutation(&format!("{pre}    s_branch BB1\nBB1:\n    s_add_co_u32 s38, s38, 1\n    s_branch BB2\n{pf}"), "GV-1250-PREFETCH-BOUNDS");
+    // written by a VALU (readlane destination)
+    asm_mutation(&format!("{pre}    v_readfirstlane_b32 s38, v0\n    s_branch BB2\n{pf}"), "GV-1250-PREFETCH-BOUNDS");
+    // redefined inside a loop that reaches the prefetch through its back edge
+    asm_mutation(&format!("{pre}BB1:\n    s_get_pc_i64 s[36:37]\n    s_prefetch_inst s[36:37], 0x0, s38, 0\n    s_mov_b32 s38, 31\n    s_cbranch_scc1 BB1\n    s_endpgm\n"), "GV-1250-PREFETCH-BOUNDS");
+}
+
+#[test]
+fn pos_prefetch_soffset_across_blocks() {
+    // a constant hoisted into the entry block, reaching the prefetch on every path (through a branch and a join)
+    asm_positive("k:\n    s_mov_b32 s38, 0\n    s_cbranch_scc1 BB2\n    s_nop 0\nBB2:\n    s_get_pc_i64 s[36:37]\n    s_prefetch_inst s[36:37], 0x0, s38, 0\n    s_endpgm\n");
+    // the same constant set on both paths
+    asm_positive("k:\n    s_cbranch_scc1 BB1\n    s_mov_b32 s38, 0\n    s_branch BB2\nBB1:\n    s_mov_b32 s38, 0\nBB2:\n    s_get_pc_i64 s[36:37]\n    s_prefetch_inst s[36:37], 0x0, s38, 0\n    s_endpgm\n");
+}
+#[test]
 fn pos_prefetch_bounds() {
     // one line (128 bytes) right after the s_get_pc_i64: inside any kernel of the base stream's size
     asm_positive(&inject("tensor_load_to_lds", &["s_get_pc_i64 s[36:37]", "s_prefetch_inst s[36:37], 0x0, null, 0"]));

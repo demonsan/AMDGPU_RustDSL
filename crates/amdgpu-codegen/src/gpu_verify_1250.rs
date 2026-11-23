@@ -2946,6 +2946,10 @@ fn prefetch_rule(asm: &str, insts: &[Inst], v: &mut Vec<Violation>) {
         }
         o.strip_prefix('s').and_then(|x| x.parse::<u32>().ok()).map(|x| (x, x))
     };
+    // the SGPR constants reaching every instruction over the text's control flow (a value is known at a point when every path from the entry
+    // sets it by `s_mov_b32 sN, <constant>` to the same value and nothing writes it after): the soffset may be a hoisted constant of a
+    // dominating block. A branch to a target the text does not name disables it (the predecessors would be incomplete).
+    let reach = konst_reaching(insts, &labels, &first_sgpr);
     for (k, ins) in insts.iter().enumerate() {
         if starts.contains(&k) {
             pc.clear();
@@ -2956,7 +2960,13 @@ fn prefetch_rule(asm: &str, insts: &[Inst], v: &mut Vec<Violation>) {
             let what = format!("line {}: `{} {}`", ins.line, ins.mn, ins.ops);
             let base = first_sgpr(ops.first().copied().unwrap_or("")).and_then(|(a, _)| pc.get(&a).copied().flatten());
             let imm = ops.get(1).and_then(|o| parse_int(o));
-            let so = ops.get(2).and_then(|o| if *o == "null" { Some(0) } else { first_sgpr(o).and_then(|(a, _)| konst.get(&a).copied()).or_else(|| parse_int(o)) });
+            let so = ops.get(2).and_then(|o| {
+                if *o == "null" {
+                    Some(0)
+                } else {
+                    first_sgpr(o).and_then(|(a, _)| konst.get(&a).copied().or_else(|| reach.as_ref().and_then(|r| r[k].as_ref()).and_then(|m| m.get(&a).copied()))).or_else(|| parse_int(o))
+                }
+            });
             let sdata = ops.get(3).and_then(|o| parse_int(o));
             match (base, imm, so, sdata, size) {
                 (Some(b), Some(i), Some(s), Some(d), Some(total)) => {
@@ -2970,7 +2980,7 @@ fn prefetch_rule(asm: &str, insts: &[Inst], v: &mut Vec<Violation>) {
                     }
                 }
                 _ => {
-                    let why = if base.is_none() { "its base is not a s_get_pc_i64 of the same block".to_string() } else if so.is_none() { "its soffset is not a constant of the same block".to_string() } else if size.is_none() { format!("the code size is unknown ({})", unsized_line.clone().unwrap_or_default()) } else { "an operand is not a constant".to_string() };
+                    let why = if base.is_none() { "its base is not a s_get_pc_i64 of the same block".to_string() } else if so.is_none() { "its soffset is not `null` or a constant on every path to it".to_string() } else if size.is_none() { format!("the code size is unknown ({})", unsized_line.clone().unwrap_or_default()) } else { "an operand is not a constant".to_string() };
                     viol(v, "GV-1250-PREFETCH-BOUNDS", format!("{what}: the window is not provably inside the code: {why}"))
                 }
             }
@@ -3000,6 +3010,83 @@ fn prefetch_rule(asm: &str, insts: &[Inst], v: &mut Vec<Violation>) {
             }
         }
     }
+}
+
+/// The SGPRs whose value is a known constant at the entry of each instruction, over the text's control flow (forward, meet = agree on the
+/// value). Writes: the first operand of a scalar instruction (except the forms whose first operand is a source); every SGPR a non-scalar
+/// instruction names (a VALU's carry-out, a readlane destination: conservatively all). None when a branch target is not a label of the text.
+fn konst_reaching(insts: &[Inst], labels: &HashMap<String, usize>, first_sgpr: &dyn Fn(&str) -> Option<(u32, u32)>) -> Option<Vec<Option<HashMap<u32, i64>>>> {
+    let n = insts.len();
+    let mut succ: Vec<Vec<usize>> = Vec::with_capacity(n);
+    for (i, ins) in insts.iter().enumerate() {
+        let mut s = Vec::new();
+        let branch = ins.mn == "s_branch" || ins.mn.starts_with("s_cbranch");
+        let falls = !(ins.mn == "s_branch" || ins.mn == "s_endpgm" || ins.mn == "s_setpc_b64" || ins.mn == "s_code_end");
+        if falls && i + 1 < n {
+            s.push(i + 1);
+        }
+        if branch {
+            let target = ins.ops.split(',').next().unwrap_or("").trim();
+            s.push(*labels.get(target)?);
+        }
+        if ins.mn == "s_setpc_b64" || ins.mn == "s_swappc_b64" {
+            return None;
+        }
+        succ.push(s);
+    }
+    let transfer = |ins: &Inst, m: &mut HashMap<u32, i64>| {
+        let ops: Vec<&str> = ins.ops.split(',').map(|o| o.trim()).collect();
+        if ins.mn.starts_with("s_") {
+            let src_first = ins.mn.starts_with("s_wait") || ins.mn.starts_with("s_prefetch") || ins.mn.starts_with("s_store") || ins.mn.starts_with("s_cbranch") || ins.mn == "s_branch"
+                || ins.mn.starts_with("s_setreg") || ins.mn.starts_with("s_cmp") || ins.mn.starts_with("s_bitcmp") || ins.mn.starts_with("s_barrier") || ins.mn.starts_with("s_sleep");
+            if !src_first {
+                if let Some((a, b)) = ops.first().and_then(|o| first_sgpr(o)) {
+                    for r in a..=b {
+                        m.remove(&r);
+                    }
+                    if ins.mn == "s_mov_b32" && a == b {
+                        if let Some(x) = ops.get(1).and_then(|o| parse_int(o)) {
+                            m.insert(a, x);
+                        }
+                    }
+                }
+            }
+        } else {
+            for o in &ops {
+                if let Some((a, b)) = first_sgpr(o) {
+                    for r in a..=b {
+                        m.remove(&r);
+                    }
+                }
+            }
+        }
+    };
+    let mut inn: Vec<Option<HashMap<u32, i64>>> = vec![None; n];
+    if n == 0 {
+        return Some(inn);
+    }
+    inn[0] = Some(HashMap::default());
+    let mut work: Vec<usize> = vec![0];
+    let mut steps = 0usize;
+    while let Some(i) = work.pop() {
+        steps += 1;
+        if steps > 4_000_000 {
+            return None;
+        }
+        let mut m = inn[i].clone().unwrap_or_default();
+        transfer(&insts[i], &mut m);
+        for &s in &succ[i] {
+            let new = match &inn[s] {
+                None => m.clone(),
+                Some(old) => old.iter().filter(|(r, v)| m.get(r) == Some(v)).map(|(r, v)| (*r, *v)).collect(),
+            };
+            if inn[s].as_ref() != Some(&new) {
+                inn[s] = Some(new);
+                work.push(s);
+            }
+        }
+    }
+    Some(inn)
 }
 
 /// GV-1250-PERMPK16 (see the rule): the entry prologue, the follower, EXEC, the table sources.
