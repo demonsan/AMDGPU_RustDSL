@@ -1010,3 +1010,48 @@ pub fn probe_g1250_mcast_scan(name: &str, mask: u16) -> Function {
     f.kd.push(("cluster_dims".into(), 2));
     f
 }
+
+/// Evidence about per-wave TDM ordering (a store then a load into the same LDS bytes, no wait; node3 2026-11-23: NOT ordered under load, see tools/mi450/tdm_sl_probe.sh): each of the 4 waves of a workgroup loads its 4 KiB tile of `a` into its own
+/// LDS slice, waits, stores the slice to `dst` with a tensor store and IMMEDIATELY loads its tile of `b` into the same slice (no wait between the
+/// store and the load: only per-wave in-order TDM processing keeps the store reading `a`'s data), then waits; `REPS` times. The host checks
+/// that every stored block holds `a`'s tile (a block holding `b`'s data = the load overwrote the slice before the store read it).
+/// Kernargs: a @0 (16 KiB), b @8 (16 KiB), dst @16 (grid x 4 waves x REPS x 4 KiB). 128 work-items.
+pub const TDM_SL_REPS: u32 = 8;
+pub fn probe_g1250_tdm_store_then_load() -> Function {
+    let reps = TDM_SL_REPS as i64;
+    let mut b = FnBuilder::new("probe_g1250_tdm_store_then_load", 128);
+    b.arg("a", DType::Ptr, 0, 8);
+    b.arg("b", DType::Ptr, 8, 8);
+    b.arg("dst", DType::Ptr, 16, 8);
+    b.arg_tensor("a", Ext::c(4 * 4096));
+    b.arg_tensor("b", Ext::c(4 * 4096));
+    b.arg_tensor("dst", Ext::grid_x() * Ext::c(4 * reps * 4096));
+    b.lds(4 * 4096);
+    let pa = b.let_(Op::KernargPtr { offset: 0 });
+    let pb = b.let_(Op::KernargPtr { offset: 8 });
+    let pd = b.let_(Op::KernargPtr { offset: 16 });
+    let tid = b.let_(Op::WorkitemId);
+    let w5 = b.let_(Op::LshrI32(Opnd::Val(tid), Opnd::I32(5)));
+    let w = b.let_(Op::ReadFirstLane(Opnd::Val(w5)));
+    let wg = b.let_(Op::WorkgroupIdX);
+    let lds = b.let_(Op::ShlI32(Opnd::Val(w), Opnd::I32(12)));
+    // the wave's block index (wg x 4 + w) x REPS
+    let wg4 = b.let_(Op::ShlI32(Opnd::Val(wg), Opnd::I32(2)));
+    let blk = b.let_(Op::AddI32(Opnd::Val(wg4), Opnd::Val(w)));
+    let blk_r = b.let_(Op::MulI32(Opnd::Val(blk), Opnd::I32(reps as i32)));
+    let tile = amdgpu_dsl::TensorTile { data_size: 4, tensor_dim: [Opnd::I32(64), Opnd::I32(16)], stride0: Opnd::I32(64), tile: [64, 16], pad: None, wg_mask: 0 };
+    for r in 0..reps as i32 {
+        let (ga0, ga1) = b.tensor_desc_2d(&tile, Opnd::Val(pa), Opnd::Val(lds), Opnd::Val(lds));
+        b.tensor_load_to_lds(Opnd::Val(ga0), Opnd::Val(ga1), None, amdgpu_dsl::TdmCpol::default());
+        b.wait_tensor(0);
+        let bi = b.let_(Op::AddI32(Opnd::Val(blk_r), Opnd::I32(r)));
+        let doff = b.let_(Op::ShlI32(Opnd::Val(bi), Opnd::I32(12)));
+        let (gd0, gd1) = b.tensor_desc_2d(&tile, Opnd::Val(pd), Opnd::Val(doff), Opnd::Val(lds));
+        b.tensor_store_from_lds(Opnd::Val(gd0), Opnd::Val(gd1), None, amdgpu_dsl::TdmCpol::default());
+        // no wait: the load into the same slice right behind the store
+        let (gb0, gb1) = b.tensor_desc_2d(&tile, Opnd::Val(pb), Opnd::Val(lds), Opnd::Val(lds));
+        b.tensor_load_to_lds(Opnd::Val(gb0), Opnd::Val(gb1), None, amdgpu_dsl::TdmCpol::default());
+        b.wait_tensor(0);
+    }
+    b.finish()
+}

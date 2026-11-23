@@ -852,7 +852,8 @@ pub fn inst_lines(a: &Alloc, inst: &MInst) -> Result<Vec<String>, String> {
                     0 => format!("s_version {k:#x}"),
                     1 => format!("s_setreg_imm32_b32 {}, {k2:#x}", hw(k)),
                     2 => "s_wait_idle".to_string(),
-                    3 => format!("s_prefetch_inst s[{}:{}], {k:#x}, s{}, {k2}", regs[0], regs[0] + 1, regs[1]),
+                    // (soffset: the register, or `null` when the program gave the constant 0)
+                    3 => format!("s_prefetch_inst s[{}:{}], {k:#x}, {}, {k2}", regs[0], regs[0] + 1, regs.get(1).map_or("null".to_string(), |r| format!("s{r}"))),
                     5 => "v_nop".to_string(),
                     6 => format!("s_sleep {k}"),
                     _ => format!("global_prefetch_b8 v{}, s[{}:{}]{}", regs[0], regs[1], regs[1] + 1, if k != 0 { format!(" offset:{k}") } else { String::new() }),

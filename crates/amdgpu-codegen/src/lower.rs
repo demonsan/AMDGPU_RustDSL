@@ -3283,6 +3283,10 @@ impl Lowerer {
                     let mut inst = MInst::new(MOp::SSys).imm((*op as i64) | ((*imm as i64 & 0xffff) << 8) | ((*imm2 as i64) << 24));
                     inst.pin = true;
                     for o in reads {
+                        // (an instruction prefetch's soffset given as the constant 0: the `null` operand, no register)
+                        if matches!(op, amdgpu_dsl::SysOp::PrefetchInst) && matches!(o, Opnd::I32(0)) {
+                            continue;
+                        }
                         let r = match o {
                             Opnd::Val(v) => *self.val.get(v).ok_or("sys: operand not lowered")?,
                             Opnd::Var(w) => *self.vars.get(w.0 as usize).ok_or("sys: variable not lowered")?,
