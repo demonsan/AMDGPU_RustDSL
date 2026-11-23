@@ -676,6 +676,7 @@ impl Lowerer {
             ra_dword: opt_on("radword"),
             ra_compact: opt_on("racompact"),
             vopd: opt_on("vopd"),
+            vopd_cnd: opt_on("vopdcnd"),
             msb_group: opt_on("msbgroup"),
             mode2: opt_on("mode2"),
             ra_lru: opt_on("ralru"),
@@ -4697,9 +4698,9 @@ impl Lowerer {
                 let rc = self.as_v1(*cond)?;
                 self.touch(&[Src::Reg(rc)]);
                 // consecutive selects on one condition share its compare: VCC still holds it unless something wrote VCC since
-                // (gfx1250, default on: `noselvcc` turns it off; gfx950 keeps one compare per select - its golden asm is frozen. The scheduler / hazard
-                // passes see the VCC dependence of every v_cndmask)
-                let on = crate::target::cur().name == "gfx1250" && !opt_on("noselvcc");
+                // (gfx1250, opt-in lowering token `selvcc` until validated on hardware and against llvm-mc; the scheduler / hazard passes see the
+                // VCC dependence of every v_cndmask)
+                let on = crate::target::cur().name == "gfx1250" && opt_on("selvcc");
                 let reuse = on && matches!(cond, Opnd::Val(v) if self.vcc_cond == Some(*v));
                 if !reuse {
                     let zero = self.const_vreg(0);
