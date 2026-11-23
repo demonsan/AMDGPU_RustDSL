@@ -181,6 +181,10 @@ fn compile_inner(f: &Function, backend: &str) -> Result<crate::Compiled, String>
     }
     if replay {
         off.extend(crate::gpu_verify_1250::REPLAY_TRUSTED_ASM);
+        // (released waits are the compiler's: their relaxed-mode obligations are enforced again)
+        if crate::exact::release::released(crate::exact::release::WAITS) {
+            off.retain(|r| *r != "GV-1250-MODE2-WAIT");
+        }
     }
     if off.is_empty() {
         crate::gpu_verify_1250::enforce_asm(&f.name, &asm)?;
