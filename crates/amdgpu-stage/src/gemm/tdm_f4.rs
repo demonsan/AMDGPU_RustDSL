@@ -190,6 +190,8 @@ pub struct TdmF4Body {
     /// `spread` with the load order of the WAR rule (backend): a next-set load overwrites the registers of the set read one sub-step ago; a ds_load whose destination was read by WMMA k needs no `s_wait_alu`
     /// once WMMA k + 8 has issued (a scaled WMMA is two VA_VDST increments, the counter saturates at 15): items are sorted by the position of their destination's last reader (i-major WMMA order)
     pub spread_ord: bool,
+    /// `vloop`: the vendor-shaped loop (see `vloop`); the fragments of the next step are loop-carried (`xvars`)
+    pub vloop: bool,
     /// wide scale loads: ONE `ds_load_b128` per scale row block at the start of the window returns the scales of all four sub-steps (16 bytes per row = K / 32 for 512 K): 8 - 12 LDS instructions per window instead of 48
     pub wsc: bool,
     /// K rotation (cluster kernels): the tile's K slices are visited from a per-cluster start (physical K offset = (logical + rot) mod K): the clusters of a row / column no longer request the same A / B slice at the same time
@@ -308,6 +310,223 @@ impl TdmF4Body {
             add_to(b, self.stamp_vars[0], d);
             self.st_t1 = Some(t1);
         }
+    }
+}
+
+impl TdmF4Body {
+    /// The vendor-shaped K loop (non-persistent 4 x 4 cluster, ks 2, a 4-slot ring unrolled by 4): ONE continuous software-pipelined fragment stream across the 256-K stages, the synchronisation in the middle of
+    /// every 64-WMMA step (`s_wait_tensorcnt`: two stages still in flight, workgroup barrier split around 4 WMMAs, the step's stage issue right after it), the next stage's first fragments loaded after it, one
+    /// cluster barrier (pacing) per back edge. Slot reuse is per workgroup: the multicast load of stage k + 4 into slot k % 4 is requested by a workgroup only after ITS OWN barrier that follows its reads of stage k
+    /// (a multicast rendezvous writes a workgroup's LDS only once that workgroup has requested it). The stream carries two static fragment sets (`xvars` = the next step's sub-step 0 set).
+    pub fn vloop(&mut self, b: &mut FnBuilder, role: Role, nkv: ValueId, nkv_bound: amdgpu_dsl::Ext) {
+        use amdgpu_dsl::varx;
+        let sh = self.sh;
+        assert!(sh.ks == 2 && self.roles && sh.cx * sh.cy > 1 && sh.lock && !self.carry && !self.noscale, "vloop: ks 2, a 4-slot ring, roles, a lock cluster, no carry, scales");
+        let (arow, brow) = (64 * sh.ks + self.row_pad, 64 * sh.ks + self.row_pad);
+        let srow_bytes = 4 * sh.ks;
+        let (perm_c, scale_shuf_c, pre3_c, row1_c) = (self.perm, self.scale_shuf, self.pre3, self.row1);
+        let (abase, bbase, sabase, sbbase) = (self.abase, self.bbase, self.sabase, self.sbbase);
+        let (a_s, b_s, sa_s, sb_s) = (self.a.clone(), self.b.clone(), self.sa.clone(), self.sb.clone());
+        let slot_bases = self.slot_bases.clone();
+        let leader = self.leader;
+        let (tm, tn) = (sh.tm, sh.tn);
+        #[derive(Clone, Copy)]
+        enum It {
+            A(i32, i32, i32),
+            Sa(i32),
+            B(i32, i32),
+            Sb(i32),
+        }
+        struct Pend {
+            pa: Vec<Vec<Opnd>>,
+            psa: Vec<Opnd>,
+            pb: Vec<Vec<Opnd>>,
+            psb: Vec<Opnd>,
+        }
+        struct Frag {
+            fa: Vec<Opnd>,
+            sa: Vec<Opnd>,
+            fb: Vec<Opnd>,
+            sb: Vec<Opnd>,
+        }
+        let new_pend = || Pend { pa: vec![Vec::new(); tm as usize], psa: Vec::new(), pb: vec![Vec::new(); tn as usize], psb: Vec::new() };
+        let items: Vec<It> = {
+            let mut v = Vec::new();
+            for i in 0..tm {
+                for half in 0..2 {
+                    for piece in 0..2 {
+                        v.push(It::A(i, half, piece));
+                    }
+                }
+            }
+            for i in 0..tm {
+                v.push(It::Sa(i));
+            }
+            for j in 0..tn {
+                for piece in 0..2 {
+                    v.push(It::B(j, piece));
+                }
+            }
+            for p in 0..(if row1_c { tn / 2 } else { tn }) {
+                v.push(It::Sb(p));
+            }
+            v
+        };
+        let emit_item = |b: &mut FnBuilder, slot: &SlotIdx, s: i32, it: It, pd: &mut Pend| {
+            let sbs: Option<[ValueId; 4]> = match slot.slot {
+                Opnd::I32(k) if (k as usize) < slot_bases.len() => Some(slot_bases[k as usize]),
+                _ => None,
+            };
+            let (ra, rb, rsa, rsb) = (a_s.at(slot), b_s.at(slot), sa_s.at(slot), sb_s.at(slot));
+            match it {
+                It::A(i, half, piece) => ra.read(b, |b| {
+                    let addr = b.bind_i32((match sbs { Some(v) => ev(v[0]), None => ra.base() + ev(abase) }) + (if pre3_c { (i * 2 + half) * (1024 * sh.ks) + s * 1024 + piece * 512 } else { (i * 32 + half * if perm_c { 8 } else { 16 }) * arow + s * 64 + piece * 32 }));
+                    pd.pa[i as usize].push(Opnd::Val(b.load_lds_b128(addr)));
+                }),
+                It::Sa(i) => rsa.read(b, |b| {
+                    let st = if scale_shuf_c { 128 * s } else { 4 * s };
+                    let addr = b.bind_i32((match sbs { Some(v) => ev(v[2]), None => rsa.base() + ev(sabase) }) + i * 32 * srow_bytes + st);
+                    pd.psa.push(Opnd::Val(b.load_lds_b32(addr)));
+                }),
+                It::B(j, piece) => rb.read(b, |b| {
+                    let addr = b.bind_i32((match sbs { Some(v) => ev(v[1]), None => rb.base() + ev(bbase) }) + (if pre3_c { j * (1024 * sh.ks) + s * 1024 + piece * 512 } else { j * 16 * brow + s * 64 + piece * 32 }));
+                    pd.pb[j as usize].push(Opnd::Val(b.load_lds_b128(addr)));
+                }),
+                It::Sb(p) => rsb.read(b, |b| {
+                    let st = if scale_shuf_c { 128 * s } else { 4 * s };
+                    let jt = if row1_c { p * 32 * srow_bytes } else if scale_shuf_c { (p / 2) * 32 * srow_bytes + (p % 2) * 64 } else { p * 16 * srow_bytes };
+                    let addr = b.bind_i32((match sbs { Some(v) => ev(v[3]), None => rsb.base() + ev(sbbase) }) + jt + st);
+                    pd.psb.push(Opnd::Val(b.load_lds_b32(addr)));
+                }),
+            }
+        };
+        let finish = |b: &mut FnBuilder, pd: Pend| -> Frag {
+            let fa = pd.pa.iter().map(|p| Opnd::Val(b.frag_cat(p))).collect();
+            let fb = pd.pb.iter().map(|p| Opnd::Val(b.frag_cat(p))).collect();
+            Frag { fa, sa: pd.psa, fb, sb: pd.psb }
+        };
+        let nitems = items.len();
+        b.assume_trusted(nkv, amdgpu_dsl::Ext::c(4), nkv_bound.clone(), "vloop launch contract: K a multiple of 1024 and at least 1024 (nkv = K / 256 is a multiple of 4, >= 4)");
+        // ---- prologue: the four stages of the ring (stages 0 .. 3 into slots 0 .. 3), stage 0 landed and published, the cluster rendezvous, the first fragments (stage 0, sub-step 0)
+        for st in 0..4i32 {
+            self.stage_impl(b, role, &amdgpu_dsl::I32::c(st * 128 * sh.ks), &SlotIdx::new(Opnd::I32(st), Opnd::I32(0)));
+        }
+        b.wait_tensor(6);
+        b.wait_lds(0);
+        b.barrier();
+        b.begin_if(Opnd::Val(leader));
+        b.barrier_signal(-3);
+        b.end_if();
+        b.barrier_wait(-3);
+        let mut pd0 = new_pend();
+        let slot00 = SlotIdx::new(Opnd::I32(0), Opnd::I32(0));
+        for it in items.iter() {
+            emit_item(b, &slot00, 0, *it, &mut pd0);
+        }
+        let f0 = finish(b, pd0);
+        let (nfa, nsa_, nfb) = (tm as usize, tm as usize, tn as usize);
+        // ---- the loop over back edges (4 steps each)
+        let z = b.c_i32(0);
+        let mut inits: Vec<(DType, Opnd)> = vec![(DType::I32, Opnd::Val(z))];
+        let mut state = self.loop_state(b);
+        let nacc = (tm * tn) as usize;
+        let nst = if self.stamps { 6 } else { 0 };
+        for (k, o) in f0.fa.iter().chain(f0.sa.iter()).chain(f0.fb.iter()).chain(f0.sb.iter()).enumerate() {
+            state[nacc + nst + k].1 = *o;
+        }
+        let ns = state.len();
+        inits.extend(state);
+        let vars = b.begin_loop(&inits);
+        let ev_ = vars[0];
+        self.bind_state(&vars[1..1 + ns]);
+        b.assume_trusted(ev_, amdgpu_dsl::Ext::c(0), nkv_bound.clone(), "back-edge counter (vloop): starts at 0, the loop exits at e >= nkv / 4");
+        let xvars = self.xvars.clone();
+        let accs = self.acc.clone();
+        let row1 = row1_c;
+        let order: Vec<(i32, i32)> = (0..tm).flat_map(|i| (0..tn).map(move |j| (i, j))).collect();
+        let ks_stage = 128 * sh.ks;
+        let nsteps_m1 = b.bind_i32(ev(nkv) - 1);
+        for j in 0..4i32 {
+            let slot_j = SlotIdx::new(Opnd::I32(j), Opnd::Var(ev_));
+            let cur = Frag {
+                fa: (0..nfa).map(|k| Opnd::Var(xvars[k])).collect(),
+                sa: (nfa..nfa + nsa_).map(|k| Opnd::Var(xvars[k])).collect(),
+                fb: (nfa + nsa_..nfa + nsa_ + nfb).map(|k| Opnd::Var(xvars[k])).collect(),
+                sb: (nfa + nsa_ + nfb..xvars.len()).map(|k| Opnd::Var(xvars[k])).collect(),
+            };
+            let mut pend_y = new_pend();
+            let mut y_next = 0usize;
+            let half = nitems / 2;
+            // sub-step 0: WMMAs 0 .. 31 on the carried set, the loads of sub-step 1 (set Y) spread: the first half over WMMAs 0 .. 7, the second over 16 .. 23
+            if j == 3 {
+                b.begin_if(Opnd::Val(leader));
+                b.barrier_signal(-3);
+                b.end_if();
+            }
+            for (wi, &(i, jj)) in order.iter().enumerate() {
+                let acc = accs[(i * tn + jj) as usize];
+                let d = b.wmma_scaled(WmmaKind::ScaleF4_32x16x128, cur.fa[i as usize], cur.fb[jj as usize], Some(Opnd::Var(acc)), WmmaScale { sa: cur.sa[i as usize], sb: cur.sb[if row1 { (jj / 2) as usize } else { jj as usize }], b_row1: row1 && jj % 2 == 1 });
+                b.set_var(acc, Opnd::Val(d));
+                let due = if wi < 8 { ((wi + 1) * half + 7) / 8 } else if wi < 16 { half } else if wi < 24 { half + ((wi + 1 - 16) * (nitems - half) + 7) / 8 } else { nitems };
+                while y_next < due.min(nitems) {
+                    emit_item(b, &slot_j, 1, items[y_next], &mut pend_y);
+                    y_next += 1;
+                }
+            }
+            while y_next < nitems {
+                emit_item(b, &slot_j, 1, items[y_next], &mut pend_y);
+                y_next += 1;
+            }
+            let fy = finish(b, pend_y);
+            // ---- the synchronisation in the middle of the step: the landing of stage k + 1 (two stages, 4 tensor operations, stay in flight), every wave's reads of this slot done, the workgroup arrival
+            b.wait_tensor(4);
+            b.wait_lds(0);
+            b.barrier_signal(-1);
+            let mut nextp = new_pend();
+            let mut n_next = 0usize;
+            let nxt_slot = SlotIdx::new(Opnd::I32((j + 1) % 4), if j == 3 { Opnd::Val(b.bind_i32(varx(ev_) + 1)) } else { Opnd::Var(ev_) });
+            for (wi, &(i, jj)) in order.iter().enumerate() {
+                if wi == 4 {
+                    b.barrier_wait(-1);
+                    // the step's stage (k + 4) into this slot, right after the workgroup barrier: the stage index clamped to the last stage (a dummy reload past the end)
+                    let st = b.bind_i32((varx(ev_) << 2) + (j + 4));
+                    let stc = b.let_(Op::MinI32(Opnd::Val(st), Opnd::Val(nsteps_m1)));
+                    b.assume_trusted(stc, amdgpu_dsl::Ext::c(0), nkv_bound.clone() - amdgpu_dsl::Ext::c(1), "clamped stage index: min(4 e + j + 4, nkv - 1) in [0, nkv - 1]");
+                    let key = b.bind_i32(ev(stc) * ks_stage);
+                    b.assume_trusted(key, amdgpu_dsl::Ext::c(0), amdgpu_dsl::Ext::ka(40) - amdgpu_dsl::Ext::c(ks_stage as i64), "stage offset: min(stage, nkv - 1) x 256 K with K a multiple of the slot's K");
+                    let gen1 = b.bind_i32(varx(ev_) + 1);
+                    self.stage_impl(b, role, &ev(key), &SlotIdx::new(Opnd::I32(j), Opnd::Val(gen1)));
+                }
+                let acc = accs[(i * tn + jj) as usize];
+                let d = b.wmma_scaled(WmmaKind::ScaleF4_32x16x128, fy.fa[i as usize], fy.fb[jj as usize], Some(Opnd::Var(acc)), WmmaScale { sa: fy.sa[i as usize], sb: fy.sb[if row1 { (jj / 2) as usize } else { jj as usize }], b_row1: row1 && jj % 2 == 1 });
+                b.set_var(acc, Opnd::Val(d));
+                // the next stage's first fragments (slot (j + 1) % 4), after the barrier: spread over WMMAs 8 .. 31 of the sub-step (items due: (wi - 7) x nitems / 24)
+                if wi >= 8 {
+                    let due = (((wi - 7) * nitems) + 23) / 24;
+                    while n_next < due.min(nitems) {
+                        emit_item(b, &nxt_slot, 0, items[n_next], &mut nextp);
+                        n_next += 1;
+                    }
+                }
+            }
+            while n_next < nitems {
+                emit_item(b, &nxt_slot, 0, items[n_next], &mut nextp);
+                n_next += 1;
+            }
+            let fx = finish(b, nextp);
+            for (k, o) in fx.fa.iter().chain(fx.sa.iter()).chain(fx.fb.iter()).chain(fx.sb.iter()).enumerate() {
+                b.set_var(xvars[k], *o);
+            }
+        }
+        b.barrier_wait(-3);
+        let e1 = b.bind_i32(varx(ev_) + 1);
+        b.set_var(ev_, Opnd::Val(e1));
+        let nb = b.bind_i32(ev(nkv).lshr(2));
+        let stop = b.bind_cond(!ev(e1).lt(ev(nb)));
+        b.break_if(stop);
+        b.end_loop();
+        // the dummy stages past the end are still in flight (four per wave pair): drained before the LDS is reused
+        b.wait_tensor(0);
     }
 }
 
@@ -527,7 +746,7 @@ impl PipeBody for TdmF4Body {
             } else {
                 Vec::new()
             })
-            .chain(if self.xpipe || self.xbub {
+            .chain(if self.xpipe || self.xbub || self.vloop {
                 let (tm, tn) = (self.sh.tm, self.sh.tn);
                 let nsb = if self.row1 { tn / 2 } else { tn };
                 let mut v: Vec<(DType, Opnd)> = Vec::new();

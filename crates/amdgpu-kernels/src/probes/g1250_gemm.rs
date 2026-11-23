@@ -834,7 +834,7 @@ pub fn gemm_tdm_stage_f4_ring(name: &str, sh: F4Shape, coop: bool, grouped: bool
     } else {
         Ext::sym("K128")
     };
-    b.sym_range("K128", (ring.slots as i64 - 1) * sh.ks as i64, 1 << 13);   // at least `slots - 1` K slots: the prologue stages tiles 0 .. slots - 2 as real tiles
+    b.sym_range("K128", (ring.slots as i64 - if name.contains("_vloop") { 0 } else { 1 }) * sh.ks as i64, 1 << 13);   // (vloop: all `slots` stages of the ring are real tiles of the prologue)   // at least `slots - 1` K slots: the prologue stages tiles 0 .. slots - 2 as real tiles
     b.ka_is(40, k128e.clone() * Ext::c(128));
     // (persistent: the tile counts are symbols TX / TY, N = TX * BN, kernarg tiles_y = TY; the grid is any number of workgroups)
     let (m_rows, n_cols) = if persistent && sh.cx * sh.cy > 1 {
@@ -1348,7 +1348,7 @@ pub fn gemm_tdm_stage_f4_ring(name: &str, sh: F4Shape, coop: bool, grouped: bool
 
     let ovl_ctx = ovl_vars.as_ref().map(|(hp, ptrs, prev)| amdgpu_stage::gemm::tdm_f4::Ovl { ptrs: ptrs.clone(), hp: *hp, prev: prev.clone(), groups: ring.ovl as i32 / 2, burst: ring.ovl_burst });
     let mut emit = |b: &mut FnBuilder, role: Role| {
-        let mut body = TdmF4Body { sh, a: ra.clone(), b: rb.clone(), sa: rsa.clone(), sb: rsb.clone(), pa, pb, psa, psb, a_org, b_org, sa_org, sb_org, g1a, g1b, g1sa, g1sb, abase, bbase, sabase, sbbase, wl, acc: Vec::new(), steady: false, leader, depth: 3, roles: ring.roles, stamps: ring.stamps, nopf: ring.nopf, hoist: ring.hoist, nowin: ring.nowin, ahead2: ring.ahead2, defer: name.contains("_defer"), pending: None, dov: name.contains("_dov"), pre3: ring.pre3, row1: ring.row1, xpipe: name.contains("_xpipe"), xbub: name.contains("_xbub"), spread: name.contains("_spread"), spread_ord: name.contains("_spreadord"), rcarry: ring.rcarry, xnocopy: name.contains("_xnocopy"), xnowmma: name.contains("_xnowmma"), xnoload: name.contains("_xnoload"), xpair: name.contains("_xpipe2"), xpar: 2, xnext: Vec::new(), xvars: Vec::new(), noscale: name.contains("_noscale"), wsc: name.contains("_wsc"), krot: None, th_data: name_th(name).0, th_scale: name_th(name).1, wmma_order: if name.contains("_ord1") { 1 } else if name.contains("_ord2") { 2 } else { 0 }, dov_stores: if name.contains("_bf16") { 128 / (if name.contains("_cw128") { 128 } else if name.contains("_cw64") { 64 } else { 32 }) } else { sh.tm }, first_win: None, slot_bases: Vec::new(), ovl: ovl_ctx.clone(), pc_c: pc, perm: ring.perm(), stamp_vars: Vec::new(), st_t1: None, st_t2: None, carry: ring.carry, first_tile: first_cond, next_orgs: carry_next, next_live: next_live_c, row_pad, scale_shuf: ring.scale_shuf };
+        let mut body = TdmF4Body { sh, a: ra.clone(), b: rb.clone(), sa: rsa.clone(), sb: rsb.clone(), pa, pb, psa, psb, a_org, b_org, sa_org, sb_org, g1a, g1b, g1sa, g1sb, abase, bbase, sabase, sbbase, wl, acc: Vec::new(), steady: false, leader, depth: 3, roles: ring.roles, stamps: ring.stamps, nopf: ring.nopf, hoist: ring.hoist, nowin: ring.nowin, ahead2: ring.ahead2, defer: name.contains("_defer"), pending: None, dov: name.contains("_dov"), pre3: ring.pre3, row1: ring.row1, xpipe: name.contains("_xpipe"), xbub: name.contains("_xbub"), spread: name.contains("_spread"), spread_ord: name.contains("_spreadord"), vloop: name.contains("_vloop"), rcarry: ring.rcarry, xnocopy: name.contains("_xnocopy"), xnowmma: name.contains("_xnowmma"), xnoload: name.contains("_xnoload"), xpair: name.contains("_xpipe2"), xpar: 2, xnext: Vec::new(), xvars: Vec::new(), noscale: name.contains("_noscale"), wsc: name.contains("_wsc"), krot: None, th_data: name_th(name).0, th_scale: name_th(name).1, wmma_order: if name.contains("_ord1") { 1 } else if name.contains("_ord2") { 2 } else { 0 }, dov_stores: if name.contains("_bf16") { 128 / (if name.contains("_cw128") { 128 } else if name.contains("_cw64") { 64 } else { 32 }) } else { sh.tm }, first_win: None, slot_bases: Vec::new(), ovl: ovl_ctx.clone(), pc_c: pc, perm: ring.perm(), stamp_vars: Vec::new(), st_t1: None, st_t2: None, carry: ring.carry, first_tile: first_cond, next_orgs: carry_next, next_live: next_live_c, row_pad, scale_shuf: ring.scale_shuf };
         if name.contains("_krot") && clustered {
             // per-cluster K start: cid = (3 x cluster column + cluster row) & 3, rot = cid x (K / 2048) x 512 K elements (a whole number of 512-K slots below K)
             let (cxid, cyid) = cl_ids.expect("cluster ids");
@@ -1371,7 +1371,11 @@ pub fn gemm_tdm_stage_f4_ring(name: &str, sh: F4Shape, coop: bool, grouped: bool
             }
         }
         let ts_a = if ring.tstamps { Some(cyc_now(b)) } else { None };
-        pipe.run(b, role, &mut body);
+        if name.contains("_vloop") {
+            body.vloop(b, role, nkv, Ext::ka(40).ceil_div(kdiv));
+        } else {
+            pipe.run(b, role, &mut body);
+        }
         let ts_b = if ring.tstamps { Some(cyc_now(b)) } else { None };
         let t_post = if ring.stamps {
             let c = b.shader_cycles();
