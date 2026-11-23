@@ -20,7 +20,9 @@ pub fn kernel_by_name(name: &str) -> Option<amdgpu_dsl::Function> {
 
 pub fn kernel_by_name_raw(name: &str) -> Option<amdgpu_dsl::Function> {
     // (temporary, placement study: kernel-opt's stamped diag / diagsel kernels)
-    if name.starts_with("exp_gemm_g1250_tdm_stage_f4_256x256_ks4_s2_epit_roles_c4x4_lock_bf16_cw128_diag") && name.ends_with("_stamps") {
+    if (name.starts_with("exp_gemm_g1250_tdm_stage_f4_256x256_ks4_s2_epit_roles_c4x4_lock_bf16_cw128_diag") && name.ends_with("_stamps"))
+        || (name.starts_with("exp_gemm_g1250_tdm_stage_f4_256x256_ks4_s2_epit_roles_c4x4_lock_persist_carry_bf16_cw128_diag") && name.contains("_diagsel"))
+    {
         return Some(crate::probes::g1250_gemm_skinny::gemm_diag_tokens(name));
     }
     // the MLA per-phase microbenchmarks (any mask: `mla_g1250_qh16_ph_<hex>`)
