@@ -36,7 +36,7 @@ for al in $ALIGNS; do AMDC_LOOP_ALIGN=$al KS="$KS mla_g1250_qh16_ws" cargo test 
 rm -f crates/amdgpu-kernels/tests/zz_enc_align.rs
 export PROBE_WATCHDOG_S=60 CLUSTER=4,4 SCALE_SHUF=1 CHECK_ROWS=16
 for k in $KS; do
-  case $k in *bf16*) export OUT_BF16=1;; *) unset OUT_BF16;; esac
+  case $k in *bf16*) export OUT_BF16=1 BPRESHUF=1;; *) unset OUT_BF16 BPRESHUF;; esac
   for al in $ALIGNS; do
     AMDC_LOOP_ALIGN=$al $A emit $k --target gfx1250 --backend=own --out $O/$k.$al.s >/dev/null 2>$O/err || { echo "$k a$al: emit failed $(tail -1 $O/err)"; exit 4; }
     $A hang-scan $O/$k.$al.s >/dev/null 2>&1 || { echo "$k a$al: hang-scan findings"; exit 4; }
@@ -51,7 +51,7 @@ for k in $KS; do
     echo "${k:44:60} a$al 8192: $(gpurun $O/own_host $O/$k.$al.co $k 8192 8192 8192 20 256 256 128 2>&1 | grep -oE '"bad":[0-9]+|"us":[0-9.]+' | tr '\n' ' ')"
   done; done
 done
-unset OUT_BF16
+unset OUT_BF16 BPRESHUF
 for al in 6 7; do
   echo "== mla_g1250_qh16_ws: A align 0, B align $al"
   NOVENDOR=1 KA=mla_g1250_qh16_ws KB=mla_g1250_qh16_ws A_ENV="X=1" B_ENV="AMDC_LOOP_ALIGN=$al" bash tools/mi450/mla_pair.sh 2>&1 | grep -E "^(KA|KB) |STOP|MLA-PAIR-OK|MLA_FAIL|HANG" | head -26
