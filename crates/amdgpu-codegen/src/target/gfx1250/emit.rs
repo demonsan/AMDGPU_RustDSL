@@ -44,10 +44,82 @@ pub const KD_DIRECTIVES: &[&str] = &[
     "launch_abi", "split_ws_bytes", "split_ctr_bytes", "b_preshuffle", "scale_preshuffle", "persistent_grid", "split_k",
 ];
 
+/// The line indices of the loop heads (labels targeted by a branch below them), in text order.
+fn loop_heads(lines: &[&str]) -> Vec<usize> {
+    let mut heads = std::collections::BTreeSet::new();
+    let mut seen: std::collections::HashMap<&str, usize> = std::collections::HashMap::new();
+    for (i, l) in lines.iter().enumerate() {
+        let s = l.trim();
+        if let Some(lab) = s.strip_suffix(':') {
+            if !lab.contains(' ') {
+                seen.insert(lab, i);
+            }
+            continue;
+        }
+        if s.starts_with("s_cbranch_") || s.starts_with("s_branch ") {
+            if let Some(&h) = s.split_whitespace().nth(1).and_then(|tgt| seen.get(tgt)) {
+                heads.insert(h);
+            }
+        }
+    }
+    heads.into_iter().collect()
+}
+
+/// `s_nop 0` padding of `pads` = (loop-head index, bytes) before those loop heads.
+pub fn loop_pad(asm: &str, pads: &[(usize, usize)]) -> String {
+    let lines: Vec<&str> = asm.lines().collect();
+    let heads = loop_heads(&lines);
+    let mut out = String::with_capacity(asm.len() + 64);
+    for (i, l) in lines.iter().enumerate() {
+        if let Some(k) = heads.iter().position(|&h| h == i) {
+            for &(_, p) in pads.iter().filter(|(j, _)| *j == k) {
+                for _ in 0..p / 4 {
+                    out.push_str("    s_nop 0\n");
+                }
+            }
+        }
+        out.push_str(l);
+        out.push('\n');
+    }
+    out
+}
+
+/// Loop-head alignment: `.p2align n` before every label targeted by a branch BELOW it (a back edge).
+pub fn loop_align(asm: &str, n: u32) -> String {
+    let lines: Vec<&str> = asm.lines().collect();
+    let mut heads = std::collections::HashSet::new();
+    let mut seen: std::collections::HashMap<&str, usize> = std::collections::HashMap::new();
+    for (i, l) in lines.iter().enumerate() {
+        let s = l.trim();
+        if let Some(lab) = s.strip_suffix(':') {
+            if !lab.contains(' ') {
+                seen.insert(lab, i);
+            }
+            continue;
+        }
+        if s.starts_with("s_cbranch_") || s.starts_with("s_branch ") {
+            if let Some(tgt) = s.split_whitespace().nth(1) {
+                if seen.contains_key(tgt) {
+                    heads.insert(seen[tgt]);
+                }
+            }
+        }
+    }
+    let mut out = String::with_capacity(asm.len() + heads.len() * 16);
+    for (i, l) in lines.iter().enumerate() {
+        if heads.contains(&i) {
+            out.push_str(&format!("    .p2align {n}\n"));
+        }
+        out.push_str(l);
+        out.push('\n');
+    }
+    out
+}
+
 /// `emit` with the author's descriptor directives (`kd`) replacing the emitter's.
 pub fn emit_kd(m: &MFunction, a: &Alloc, kd: &[(String, i64)]) -> Result<String, String> {
     for (k, _) in kd {
-        if !KD_DIRECTIVES.contains(&k.as_str()) && !k.starts_with("g5:") && k != "xnack" && k != "wmma_reuse" && k != "interleave_density" {
+        if !KD_DIRECTIVES.contains(&k.as_str()) && !k.starts_with("g5:") && k != "xnack" && k != "wmma_reuse" && k != "interleave_density" && k != "loop_align" {
             return Err(format!("{}: kernel-descriptor directive `{k}` is not settable (known: {})", m.name, KD_DIRECTIVES.join(", ")));
         }
     }
@@ -348,6 +420,18 @@ pub fn emit_kd(m: &MFunction, a: &Alloc, kd: &[(String, i64)]) -> Result<String,
     // the next instruction in program order is one (G5 GV-1250-PERMPK16 checks the result)
     if !m.exact {
         out = permpk16_pad(&out);
+    }
+    // loop-head alignment (opt-in: kd `loop_align` = N or `AMDC_LOOP_ALIGN=N`, N = log2 bytes, 2..=8): every label that a LATER branch
+    // targets starts on a 2^N-byte boundary (`.p2align N`: the assembler pads with `s_nop 0`, executed once on the fall-through entry)
+    let la = kdv("loop_align").or_else(|| std::env::var("AMDC_LOOP_ALIGN").ok().and_then(|v| v.parse().ok())).unwrap_or(0);
+    if !m.exact && (2..=8).contains(&la) {
+        out = loop_align(&out, la as u32);
+    }
+    // loop placement experiments (opt-in `AMDC_LOOP_PAD=i:P[,j:Q..]`): P bytes of `s_nop 0` (P a multiple of 4) before the i-th loop head
+    // (back-edge target, in text order; executed once per entry on the fall-through path)
+    if let (false, Ok(spec)) = (m.exact, std::env::var("AMDC_LOOP_PAD")) {
+        let pads: Vec<(usize, usize)> = spec.split(',').filter_map(|x| { let (i, p) = x.split_once(':')?; Some((i.trim().parse().ok()?, p.trim().parse().ok()?)) }).collect();
+        out = loop_pad(&out, &pads);
     }
     for _ in 0..kdv("code_end_pad").unwrap_or(0) {
         out.push_str("    s_code_end\n");

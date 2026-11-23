@@ -76,8 +76,21 @@ pub fn select(m: &MFunction, a: &Alloc) {
     if !enabled(m) || m.exact {
         return;
     }
+    // `v_cndmask_b32` pairs on request only: the whole kernel (`vopdcnd`) or the instructions of named regions (`vopdcnd@NAME`)
+    let regs = &m.reg_hints.regions;
+    let in_named = |mut r: u16| -> bool {
+        while r > 0 {
+            let Some((name, parent)) = regs.get(r as usize - 1) else { return false };
+            if m.vopd_cnd_regions.iter().any(|n| n == name) {
+                return true;
+            }
+            r = *parent;
+        }
+        false
+    };
+    let cnd_ok = |i: &MInst| m.vopd_cnd || (!m.vopd_cnd_regions.is_empty() && in_named(i.region));
     let ok1 = |i: &MInst| -> bool {
-        kind(i.op, m.vopd_cnd).is_some() && !i.pin && i.neg == 0 && !i.e64 && i.words.is_none() && i.dst.is_some() && (i.srcs.len() <= 2 || i.op == MOp::VFmaF32)
+        kind(i.op, cnd_ok(i)).is_some() && !i.pin && i.neg == 0 && !i.e64 && i.words.is_none() && i.dst.is_some() && (i.srcs.len() <= 2 || i.op == MOp::VFmaF32)
             && (i.op != MOp::VFmaF32 || match (&i.srcs.get(2), i.dst) {
                 (Some(Src::Reg(c)), Some(d)) => phys(m, a, *c).map(|x| x.1) == phys(m, a, d).map(|x| x.1) && phys(m, a, d).is_some(),
                 _ => false,
@@ -89,7 +102,7 @@ pub fn select(m: &MFunction, a: &Alloc) {
             let mut i = 0;
             while i + 1 < b.insts.len() {
                 let (x, y) = (&b.insts[i], &b.insts[i + 1]);
-                let good = ok1(x) && ok1(y) && kind(x.op, m.vopd_cnd).unwrap().0 && kind(y.op, m.vopd_cnd).unwrap().1 && {
+                let good = ok1(x) && ok1(y) && kind(x.op, cnd_ok(x)).unwrap().0 && kind(y.op, cnd_ok(y)).unwrap().1 && {
                     let dx = phys(m, a, x.dst.unwrap());
                     let dy = phys(m, a, y.dst.unwrap());
                     match (dx, dy) {
