@@ -54,6 +54,8 @@ fn kind(op: MOp) -> Option<(bool, bool)> {
         // an FMA whose addend is its destination: `v_dual_fmac_f32`
         MOp::VFmaF32 => (true, true),
         MOp::VAddU32 | MOp::VSubU32 => (false, true),
+        // `v_cndmask_b32_e32 d, s0, v1, vcc_lo` = `v_dual_cndmask_b32 d, s0, v1` (VCC implicit, in both components)
+        MOp::VCndmask => (true, true),
         _ => return None,
     })
 }
@@ -139,6 +141,9 @@ pub fn merge(x: &str, y: &str) -> Option<String> {
         let base = if mn == "v_fma_f32" && ops.len() == 4 && ops[3] == ops[0] {
             ops.pop();
             "v_fmac_f32"
+        } else if mn == "v_cndmask_b32_e32" && ops.len() == 4 && ops[3] == "vcc_lo" {
+            ops.pop();
+            "v_cndmask_b32"
         } else {
             mn.strip_suffix("_e32")?
         };
@@ -146,8 +151,8 @@ pub fn merge(x: &str, y: &str) -> Option<String> {
     };
     let (mx, ox) = parse(x)?;
     let (my, oy) = parse(y)?;
-    let xs = ["v_mul_f32", "v_add_f32", "v_sub_f32", "v_max_num_f32", "v_min_num_f32", "v_mov_b32", "v_fmac_f32"];
-    let ys = ["v_mul_f32", "v_add_f32", "v_sub_f32", "v_max_num_f32", "v_min_num_f32", "v_mov_b32", "v_fmac_f32", "v_add_nc_u32", "v_sub_nc_u32"];
+    let xs = ["v_mul_f32", "v_add_f32", "v_sub_f32", "v_max_num_f32", "v_min_num_f32", "v_mov_b32", "v_fmac_f32", "v_cndmask_b32"];
+    let ys = ["v_mul_f32", "v_add_f32", "v_sub_f32", "v_max_num_f32", "v_min_num_f32", "v_mov_b32", "v_fmac_f32", "v_cndmask_b32", "v_add_nc_u32", "v_sub_nc_u32"];
     if !xs.contains(&mx.as_str()) || !ys.contains(&my.as_str()) {
         return None;
     }
