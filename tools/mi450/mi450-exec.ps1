@@ -8,6 +8,7 @@
 #   $IDLE_GPU   index of an idle GPU picked by the bootstrap (amd-smi: no process, GFX activity low, VRAM nearly empty), or empty when none is idle / -NoGpu
 #   gpurun CMD  runs CMD on that GPU with HIP_VISIBLE_DEVICES=$IDLE_GPU and a hard `timeout -s KILL $GPU_TIMEOUT`; on node2 it goes through /usr/local/bin/gpu-lock
 #               (the lock is taken exactly once, at this leaf: never nest gpurun, never lock builds). On a hang (exit 137 / 124) it prints a HANG line and exits: do NOT retry blindly.
+# Docker (node3 default, -NoDocker to opt out): gpurun runs its command inside the pinned ROCm container (lock + GPU selection on the host).
 # Hard limits: the whole payload runs under `timeout -s KILL <TimeoutSec>` (its own process group, so children die too); gpurun has its own limit (-GpuTimeoutSec, default 120).
 # Output: only what the payload prints (the node's login banner is filtered); the exit code of the payload is the exit code of this script (250 = ssh / sync failure, 251 = no idle GPU).
 param(
@@ -25,6 +26,8 @@ param(
     [string]$Repo = '',
     [int]$MemGiB = 64,     # address-space limit of -NoGpu payloads / memory cgroup of GPU payloads (GiB)
     [int]$CargoJobs = 32,  # CARGO_BUILD_JOBS of the payload (the payload may override it)
+    [switch]$NoDocker,   # node3: run gpurun's command on the host instead of inside the pinned container (the default there is docker: user rule 2026-11-24)
+    [string]$DockerImage = '<node-image>',
     [string]$Tag = 'sched'   # session name: the work dir (src, target, logs) is $BASE/ws/<Tag>; the toolchain (cargo, rustup) is shared at $BASE. Two sessions must use two tags (one account on the node).
 )
 $ErrorActionPreference = 'Stop'
@@ -35,7 +38,7 @@ $cfg = @{
     node2 = @{ host = 'gpu-node.example.invalid'; work = '$HOME/amdrustdsl'; lock = $true; pergpu = $true }   # the per-GPU gpu-lock (-g) since 2026-11-22
     # node4 (gpu-node.example.invalid): key login as user; shared node (other users): the node's gpu-lock is the old whole-node one (no -g)
     node4 = @{ host = 'gpu-node.example.invalid'; work = '/data/user/amdrustdsl'; lock = $true }
-    node3 = @{ host = '192.0.2.3'; user = 'amd'; work = '/data/user/amdrustdsl'; lock = $true; pergpu = $true; password = $true; extra = 'export HIPCC_COMPILE_FLAGS_APPEND=--gcc-install-dir=/usr/lib/gcc/x86_64-linux-gnu/15 CCC_OVERRIDE_OPTIONS=+--gcc-install-dir=/usr/lib/gcc/x86_64-linux-gnu/15' }   # Ubuntu 26.04: gcc 16 has no libstdc++ headers; clang must use gcc 15
+    node3 = @{ host = '192.0.2.3'; user = 'amd'; work = '/data/user/amdrustdsl'; lock = $true; pergpu = $true; password = $true; docker = $true; extra = 'export HIPCC_COMPILE_FLAGS_APPEND=--gcc-install-dir=/usr/lib/gcc/x86_64-linux-gnu/15 CCC_OVERRIDE_OPTIONS=+--gcc-install-dir=/usr/lib/gcc/x86_64-linux-gnu/15' }   # Ubuntu 26.04: gcc 16 has no libstdc++ headers; clang must use gcc 15
 }[$Node]
 $user = if ($cfg.user) { $cfg.user } else { 'user' }
 $key = Join-Path $env:USERPROFILE '.ssh\id_ed25519'
@@ -114,12 +117,20 @@ if ($PayloadFile) { $Payload = Get-Content -Raw -LiteralPath $PayloadFile }
 if (-not $Payload.Trim()) { if ($Sync) { exit 0 } else { Write-Error 'no payload'; exit 2 } }
 
 $lockCmd = if ($cfg.pergpu) { '/usr/local/bin/gpu-lock -g $IDLE_GPU ' } elseif ($cfg.lock) { '/usr/local/bin/gpu-lock ' } else { '' }
+# docker mode (node3 by default): builds stay on the host; every gpurun leaf runs its command INSIDE the pinned container. The GPU lock and
+# HIP_VISIBLE_DEVICES are taken on the HOST, then `docker run` (one named container per leaf, listed in $W/.mx_containers so the deadline's
+# tree kill also kills it; a leaf timeout `docker kill`s its own). The container sees /data/user at the same path (host-built binaries and
+# their inputs), runs as the host user (files stay writable on the host) with the video / render groups, and gets the leaf's environment
+# except the host's PATH / HOME / library paths. The image's ROCm lives under /root (root-only), so the container runs as root with the image's
+# entrypoint; every file it leaves under the session's work dir is handed back to the host user afterwards.
+$useDocker = if ($cfg.docker -and -not $NoDocker) { 1 } else { 0 }
 $noGpuFlag = if ($NoGpu) { 1 } else { 0 }
 $envLines = ($Env | ForEach-Object { $kv = $_ -split '=', 2; "export $($kv[0])='$($kv[1])'" }) -join "`n"
 $boot = @"
 export BASE=$($cfg.work)
 export W=`$BASE/ws/$Tag
 mkdir -p `$W
+: > `$W/.mx_containers
 export SRC=`$W/src CARGO_TARGET_DIR=`$W/target
 export CARGO_HOME=`$BASE/cargo RUSTUP_HOME=`$BASE/rustup
 export PATH=`$CARGO_HOME/bin:/opt/rocm/bin:`$PATH
@@ -153,10 +164,45 @@ export IDLE_GPU
 if [ -n "`$IDLE_GPU" ]; then export HIP_VISIBLE_DEVICES=`$IDLE_GPU; fi
 export PERF_AB_GPU_WRAP="${lockCmd}timeout -s KILL `$GPU_TIMEOUT"
 $envLines
+export MX_DOCKER=$useDocker MX_IMAGE='$DockerImage'
+# the container leaf: `mx_docker CMD..` (inside gpu-lock + timeout on the host)
+mx_docker() {
+  local name=mx-$Tag-`$`$-`$RANDOM
+  local envf=`$(mktemp `$W/.mx_env.XXXXXXXX)
+  env | grep -vE '^(PATH|HOME|HOSTNAME|PWD|OLDPWD|SHLVL|_|LD_LIBRARY_PATH|TERM|USER|LOGNAME|SHELL|MAIL|SSH_[A-Z_]*|XDG_[A-Z_]*|DBUS_[A-Z_]*|BASH_FUNC_[^=]*|LS_COLORS|LANG|LC_[A-Z_]*|CARGO_HOME|RUSTUP_HOME|MOTD_SHOWN|CCC_OVERRIDE_OPTIONS|HIPCC_COMPILE_FLAGS_APPEND)=' | grep -E '^[A-Za-z_][A-Za-z0-9_]*=' > `$envf
+  echo `$name >> `$W/.mx_containers
+  local gv=`$(getent group video | cut -d: -f3) gr=`$(getent group render | cut -d: -f3)
+  docker run --rm --name `$name --device=/dev/kfd --device=/dev/dri --group-add `${gv:-video} `${gr:+--group-add `$gr} --ipc=host --security-opt seccomp=unconfined     -v /data/user:/data/user -w "`$PWD" --env-file `$envf -e HIP_VISIBLE_DEVICES=`$HIP_VISIBLE_DEVICES -e MX_UG=`$(id -u):`$(id -g) -e MX_W=`$W "`$MX_IMAGE" \
+    bash -c '"`$@"; rc=`$?; find "`$MX_W" -xdev -user 0 -exec chown -h "`$MX_UG" {} + 2>/dev/null; exit `$rc' mx "`$@" &
+  local dp=`$!
+  # the leaf's timeout kills this shell with KILL: the trap cannot run then, so the container is killed by name from the caller (gpurun)
+  wait `$dp
+  local rc=`$?
+  rm -f `$envf
+  sed -i "/^`$name`$/d" `$W/.mx_containers 2>/dev/null
+  return `$rc
+}
+export -f mx_docker
+# mxbuild CMD..: a BUILD step inside the container (no GPU device, no lock): host programs that link the HIP runtime must be built against the
+# container's ROCm (the host's libamdhip64 is another version); e.g. `mxbuild /opt/rocm/bin/amdclang++ -x hip ... -o `$O/host`
+mxbuild() {
+  if [ "`$MX_DOCKER" != 1 ]; then "`$@"; return; fi
+  timeout -s KILL 600 docker run --rm -v /data/user:/data/user -w "`$PWD" -e MX_UG=`$(id -u):`$(id -g) -e MX_W=`$W "`$MX_IMAGE" \
+    bash -c '"`$@"; rc=`$?; find "`$MX_W" -xdev -user 0 -exec chown -h "`$MX_UG" {} + 2>/dev/null; exit `$rc' mx "`$@"
+}
+export -f mxbuild
 gpurun() {
   if [ -z "`$IDLE_GPU" ]; then echo "NO-IDLE-GPU: refusing to run `$*" >&2; return 251; fi
-  HIP_VISIBLE_DEVICES=`$IDLE_GPU ${lockCmd}timeout -s KILL `$GPU_TIMEOUT "`$@"
-  local rc=`$?
+  if [ "`$MX_DOCKER" = 1 ]; then
+    local before=`$(cat `$W/.mx_containers 2>/dev/null)
+    HIP_VISIBLE_DEVICES=`$IDLE_GPU ${lockCmd}timeout -s KILL `$GPU_TIMEOUT bash -c 'mx_docker "`$@"' mx "`$@"
+    local rc=`$?
+    # a killed leaf leaves its container running: kill the containers it registered (not the ones another leaf had before)
+    for n in `$(cat `$W/.mx_containers 2>/dev/null); do echo "`$before" | grep -qx "`$n" || { docker kill `$n >/dev/null 2>&1; sed -i "/^`$n`$/d" `$W/.mx_containers; }; done
+  else
+    HIP_VISIBLE_DEVICES=`$IDLE_GPU ${lockCmd}timeout -s KILL `$GPU_TIMEOUT "`$@"
+    local rc=`$?
+  fi
   if [ `$rc -eq 137 ] || [ `$rc -eq 124 ]; then echo "HANG: `$* exceeded `${GPU_TIMEOUT}s on GPU `$IDLE_GPU (killed). Stop, report, do not retry blindly." >&2; fi
   return `$rc
 }
@@ -181,6 +227,9 @@ pg=`$!
 cat > `$W/.mx_tree.sh <<'MX_TREE_EOF'
 # kill_tree ROOT: every descendant of ROOT (collected before any kill, so none is reparented first), then ROOT's group
 r=`$1
+# the payload's containers first (their processes are not in the payload's tree)
+for n in `$(cat `$W/.mx_containers 2>/dev/null); do docker kill `$n >/dev/null 2>&1; done
+: > `$W/.mx_containers
 pids=`$(ps -e -o pid=,ppid= | awk -v r="`$r" '{p[`$1]=`$2} END {a[r]=1; ch=1; while (ch) {ch=0; for (x in p) if (!(x in a) && (p[x] in a)) {a[x]=1; ch=1}} for (x in a) print x}')
 kill -KILL `$pids 2>/dev/null
 kill -KILL -- -"`$r" 2>/dev/null

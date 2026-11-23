@@ -196,6 +196,8 @@ pub struct TdmF4Body {
     pub vipf: bool,
     /// `vnocarry2`: the vendor-style tile boundary of the carry-less persistent vloop: the last edge issues no dummy stage, the epilogue's stores are not waited for, the next tile refills stages 0 / 1 at once, stage 2 after the half-0 store retired, stage 3 after the half-1 store retired (counted waits)
     pub vnocarry2: bool,
+    /// `vfour`: the persistent vloop with ALL FOUR ring stages carried across tiles (the staging is outside the ring: `_vchunk`): the last edge issues the next tile's stages 0 .. 3 (its steps 0 .. 3), no special edge
+    pub vfour: bool,
     /// wide scale loads: ONE `ds_load_b128` per scale row block at the start of the window returns the scales of all four sub-steps (16 bytes per row = K / 32 for 512 K): 8 - 12 LDS instructions per window instead of 48
     pub wsc: bool,
     /// K rotation (cluster kernels): the tile's K slices are visited from a per-cluster start (physical K offset = (logical + rot) mod K): the clusters of a row / column no longer request the same A / B slice at the same time
@@ -433,7 +435,8 @@ impl TdmF4Body {
             Frag { fa, sa: pd.psa, fb, sb: pd.psb }
         };
         let nitems = items.len();
-        let persist = self.carry && self.first_tile.is_some();
+        let persist = self.carry && self.first_tile.is_some() && !self.vfour;
+        let v4 = self.vfour && self.carry && self.first_tile.is_some();
         if self.vipf && persist {
             // the code of the tile that follows this point (the prologue, the special first edge): 16 KiB ahead of the program counter
             let pc = b.get_pc();
@@ -441,13 +444,27 @@ impl TdmF4Body {
                 b.prefetch_inst_len(pc, k * 4096, Opnd::I32(0), 31);
             }
         }
-        b.assume_trusted(nkv, amdgpu_dsl::Ext::c(if persist { 12 } else if self.vnocarry2 { 8 } else { 4 }), nkv_bound.clone(), "vloop launch contract: K a multiple of 1024 and at least 1024 (persistent: at least 3072, the special first and the carrying last edge are peeled): nkv = K / 256 is a multiple of 4, >= 4 (12)");
+        b.assume_trusted(nkv, amdgpu_dsl::Ext::c(if persist { 12 } else if self.vnocarry2 || v4 { 8 } else { 4 }), nkv_bound.clone(), "vloop launch contract: K a multiple of 1024 and at least 1024 (persistent: at least 3072, the special first and the carrying last edge are peeled): nkv = K / 256 is a multiple of 4, >= 4 (12)");
         let ks_stage = 128 * sh.ks;
         // ---- prologue. Non-persistent: the four stages of the ring (stages 0 .. 3 into slots 0 .. 3). Persistent (carry): the first tile issues its stages 0 .. 3 (two top-level markers `if`: stages 0 + 2, 1 + 3), a later tile finds stages 0 and 1
         // carried (issued in steps 0 and 1 of the previous tile's last edge) and, behind them in the tensor queue, the previous tile's two bf16 store halves; either way `wait_tensor(2)` leaves two tensor operations of the wave in flight
         // (stage 3 of the first tile / the half-0 and half-1 stores of a later tile) and stages 0 and 1 have landed
         let v2 = self.vnocarry2;
-        if v2 {
+        if v4 {
+            // persistent, four carried stages: the first tile issues stages 0 .. 3 (one top-level marker `if` each); a later tile finds them carried, behind them in the queue the previous tile's last chunk stores
+            let first = self.first_tile.expect("first tile");
+            for s_a in 0..4i32 {
+                b.begin_if(Opnd::Val(first));
+                self.stage_impl(b, role, &amdgpu_dsl::I32::c(s_a * ks_stage), &SlotIdx::new(Opnd::I32(s_a), Opnd::I32(0)));
+                b.end_if();
+            }
+            // stage 0 landed: first tile [s0 .. s3] (8 operations of the wave): leave 6; later tile [s0 .. s3, last chunk stores (2)]: leave 8
+            b.begin_if(Opnd::Val(first));
+            b.wait_tensor(6);
+            b.else_();
+            b.wait_tensor(8);
+            b.end_if();
+        } else if v2 {
             // the queue of the wave at a tile start: [half-0 store, half-1 store] of the previous tile (none in the first tile: the waits are then no-ops); stage 0 / 1 go into the free slots 0 / 1,
             // stage 2 into the slot half 0 was staged in once `wait_tensor(5)` has retired that store (the oldest of 5 operations: [h0, h1, s0, s0, s1, s1] minus itself), stage 3 into half 1's slot once
             // `wait_tensor(6)` has retired the half-1 store; every wave refills the bytes its own store read (the staging slice of wave w is the half of the slot this wave loads)
@@ -564,7 +581,7 @@ impl TdmF4Body {
                 }
                 b.wait_lds(0);
                 b.barrier_signal(-1);
-                let skip_next = (kind == 2 || kind == 4) && j == 3;   // the last step of a persistent tile: the next tile's first fragments are read by the next tile (its prologue), nothing of this tile reads a carried stage
+                let skip_next = (kind == 2 || kind == 4 || kind == 5) && j == 3;   // the last step of a persistent tile: the next tile's first fragments are read by the next tile (its prologue), nothing of this tile reads a carried stage
                 let mut nextp = new_pend();
                 let mut n_next = 0usize;
                 let nxt_gen: Opnd = match (kind, j) {
@@ -589,6 +606,25 @@ impl TdmF4Body {
                         };
                         match kind {
                             4 => {}   // the last edge of a vnocarry2 tile issues nothing (the next tile refills its own ring)
+                            5 => {
+                                // vfour: the next tile's stage j (its origins) into the static slot j; behind the last tile a dummy (the origins are clamped to the last tile row), both arms issue it
+                                let n = this.next_orgs.expect("carry: the next tile's origins");
+                                let saved = (this.a_org, this.b_org, this.sa_org, this.sb_org);
+                                (this.a_org, this.b_org, this.sa_org, this.sb_org) = (n[0], n[1], n[2], n[3]);
+                                let gen_c = b.bind_i32(e_x.clone() + 1);
+                                let sj = SlotIdx::new(Opnd::I32(j), Opnd::Val(gen_c));
+                                let key = amdgpu_dsl::I32::c(j * ks_stage);
+                                if let Some(live) = this.next_live {
+                                    b.begin_if(Opnd::Val(live));
+                                    this.stage_impl(b, role, &key, &sj);
+                                    b.else_();
+                                    this.stage_impl(b, role, &key, &sj);
+                                    b.end_if();
+                                } else {
+                                    this.stage_impl(b, role, &key, &sj);
+                                }
+                                (this.a_org, this.b_org, this.sa_org, this.sb_org) = saved;
+                            }
                             0 => match j {
                                 0 | 1 => {
                                     // stage 2 / 3 of this tile into the slot the previous tile's staging half used (every tile: the first tile has only stages 0 and 1 from its prologue)
@@ -656,7 +692,7 @@ impl TdmF4Body {
             }
             b.barrier_wait(-3);
         };
-        if v2 {
+        if v2 || v4 {
             // ---- carry-less persistent, vendor-style boundary: the steady edges 0 .. nb - 2 (a loop of kind 1), then the last edge (straight-line, kind 4: no stage issue, no drain)
             let z = b.c_i32(0);
             let mut inits: Vec<(DType, Opnd)> = vec![(DType::I32, Opnd::Val(z))];
@@ -678,7 +714,7 @@ impl TdmF4Body {
             }
             let vs2 = b.declare_vars(&inits2);
             self.bind_state(&vs2);
-            edge(self, b, 4, Opnd::Var(ev_), varx(ev_));
+            edge(self, b, if v4 { 5 } else { 4 }, Opnd::Var(ev_), varx(ev_));
         } else if !persist {
             // ---- the loop over back edges (a steady edge each; the dummy stages past the end are drained afterwards)
             let z = b.c_i32(0);
