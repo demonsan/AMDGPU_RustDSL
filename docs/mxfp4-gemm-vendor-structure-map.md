@@ -1,0 +1,75 @@
+# Structure map: the vendor `f4gemm` 256 x 256 persistent kernel against our PCC-S
+
+Static comparison for designing the replica ladder (one property of the vendor kernel released at a time to our compiler). Counts and classes only, produced by
+`tools/vendor_map.py` on `llvm-objdump -d --mcpu=gfx1250` listings (the listings themselves stay on the node: nothing of the vendor's instruction stream is copied here).
+Kernels: the vendor `f4gemm_bf16_mxfp4_BpreShuffle_256x256_4x4_ps.co`; ours `gemm_g1250_tdm_stage_f4_256x256_ks4_s2_epit_roles_c4x4_lock_persist_carry_sshuf_row1`
+(PCC-S, f32 output) and its bf16 sibling `..._persist_carry_bf16_cw128_diag_sshuf_row1`. Both are 4 waves (128 threads), 1,024 VGPRs, one workgroup per CU, 4 x 4 clusters;
+every wave owns a 128 x 128 output block = 32 WMMAs (`v_wmma_scale_f32_32x16x128_f4`) per 128-K sub-step. Timing facts for the same kernels: PCC-S loop ~2.12 k cycles per
+512-K window (LDS-bandwidth-bound: 262 KiB of fragment reads + 147 KiB of stage writes per window), vendor all-in ~85 us at 8192^3 against our 95 us (bf16) / 100 us (f32).
+
+## 1. What one K-loop iteration is
+
+| | vendor | PCC-S |
+|---|---|---|
+| WMMAs per loop iteration (per wave) | 256 (= 1,024-K, eight 128-K sub-steps) | 256 (= two 512-K windows) |
+| stage size (K per ring slot) | **256-K**: a workgroup barrier every **64 WMMAs** | 512-K: a barrier pair every 128 WMMAs |
+| stages (tensor-load pairs) per iteration | 4 (2 tensor ops per wave per stage, issued right after the barrier wait) | 2 (2 per wave per window, issued after the barrier pair, before the load burst) |
+| cluster barrier | **one wait per 1,024-K iteration** (plus the signal in the stream) | one signal + wait per 512-K window |
+| LDS | 327,680 B (all of it) | 294,912 B |
+| loop instructions per iteration | **762** | 871 |
+| classes per iteration | ds_load 320 (256 b128 + 64 b32), s_wait 24, barrier 9, s_set_vgpr_msb 68, SALU 68, VALU 4 | ds_load 320 (256 + 64), s_wait 43, barrier 12, s_set_vgpr_msb 110, SALU 107, VALU 8 |
+| before / after the loop | 5,081 (with 512 WMMAs, 1,280 ds_loads, 256 `v_wmma_ld_scale_paired_b32`: the peeled pipeline fill) / 775 | 749 / ~4,450 (role arms and peeled windows duplicated) |
+
+## 2. The order of operations in one stage (one 64-WMMA barrier interval, vendor)
+
+`... D(0x14) | W (L L) W (L L) W (L x6) WW (L x6) WW (L x4) W | D | W x8 | D | the same 20 + 8 pattern for the second 128-K sub-step | D C(tensor 2) S(signal -1) | W x4 | B(wait -1) | W | T x2 (the next stage) | W (L L) ...`
+
+* **Fragment loads are spread**: per 32-WMMA sub-step 40 loads in two bursts of 20, each burst interleaved with ~8 WMMAs (one load group every 1 - 2 WMMAs), followed by 8 WMMAs without loads;
+  the wait counts are `s_wait_dscnt 0x14` (20 loads may stay in flight) and `0x8`: the loads of sub-step s + 1 are in flight while sub-step s computes. Per group of 8 WMMAs: [20, 0, 20, 0, 4, 16, 20, 0, ...] loads.
+  Ours: bursts of 80 / 40 / 40 loads at the start of the sub-steps with no WMMA between them, waits at 0x2b .. 0x28 (all loads) and 0 before the barrier.
+* **The workgroup barrier is split and hidden**: `s_wait_tensorcnt 2` (the next stage's landing; the following stage stays in flight), `s_barrier_signal -1`, **4 WMMAs**, `s_barrier_wait`, one more WMMA, then the 2 tensor loads of the stage after next.
+  Ours: `s_wait_tensorcnt 0`, signal, wait, signal, wait, wait (cluster) back to back with no WMMA between them (the window's WMMAs are all finished), then the stage issue and the 80-load burst.
+* Per 256 WMMAs: vendor 4 x (signal, wait) + 1 cluster wait; ours 4 x (signal, wait) + 2 x (cluster signal, wait).
+
+## 3. Register file (physical VGPRs, resolved through `s_set_vgpr_msb`; four 256-register banks)
+
+| | vendor | PCC-S |
+|---|---|---|
+| accumulators | 512 registers = 32 blocks of 16, **128 in each of the 4 banks** (v100 .. v227 within every bank) | 512, banks {1: 240, 2: 256, 3: 16} (concentrated in two banks) |
+| A fragments | 9 blocks of 16 regs (4 per set x 2 sets + 1) = 144 regs | 8 blocks of 16 = 128 regs (2 sets) |
+| B fragments | 16 blocks of 8 regs = 128 regs (2 sets) | 16 blocks of 8 = 128 regs (2 sets) |
+| scales | 8 + 8 registers (`ds_load_b32` into 16 regs; two sets) | 9 + 11 registers |
+| touched per bank | {208, 202, 202, 192} (balanced) | {32, 248, 256, 256} |
+| `s_set_vgpr_msb` per iteration | 68 (0.27 per WMMA) | 110 (0.43 per WMMA) |
+| WMMA operands | 6 vector operands (dst, A, B, C, scale A, scale B); the peeled code uses the `v_wmma_ld_scale_paired_b32` form (256 in the prologue, none in the loop) | 6 vector operands, same form |
+| WMMA modifiers | `matrix_a_reuse` on 144 / 256, `matrix_b_reuse` on 80 / 256, `ROW1` on 128 / 256 | `matrix_a_reuse` 160 / 256, no b_reuse, `ROW1` 128 / 256 |
+
+## 4. LDS reads
+
+* Both: 256 `ds_load_b128` + 64 `ds_load_b32` per 256 WMMAs, i.e. 40 loads (32 + 8) per 128-K sub-step (A: 4 fragments x 4 pieces = 16, B: 8 x 2 = 16, scales 8).
+* Addressing: vendor 16 distinct address registers for the b128 loads (per-stage bases) and 4 for the b32, immediate offsets up to 16,224 (b128, strides 32 / 512 / 416 / 256 / 160) and 7,040 (b32, stride 128);
+  ours 2 address registers and offsets up to 30,688 (b128, strides 32 / 4,128) and 1,920 (b32, stride 128): a stage layout with padded rows (our 4,128 = 16 rows x 258 B) against the vendor's pre-shuffled tiles.
+
+## 5. Epilogue (bf16 output)
+
+| | vendor | ours (`_bf16_cw128_diag_sshuf_row1`) |
+|---|---|---|
+| after the loop | 775 instructions: **cvt 260, `ds_store_b128` 64**, VALU 48, SALU 351, barriers 5 | the epilogue is inside ~5,700 instructions of peeled windows + staging: **cvt 512, `ds_store` 128, VALU 2,278** |
+| reading | the accumulator pairs go through `v_cvt_pk_bf16_f32` (~256) and straight into 64 b128 stores: no lane exchange, no permute | per-lane diagonal rotation + byte permutes (the conflict-free staging layout): ~6 x the VALU of the vendor's |
+
+(The vendor output layout needs the operand-swapped WMMA mapping with B pre-shuffled; ours uses the same swap plus the diagonal staging.)
+
+## 6. Candidate ladder steps (one property each; measured effect on the loop in the last column is what to verify)
+
+1. **Register-file layout**: spread the accumulators over the four banks (128 per bank), keep fragments / scales in the other half of each bank: expect `s_set_vgpr_msb` 110 -> ~68 per 256 WMMAs and fewer SALU.
+2. **Fragment-load spreading + wait counts**: two bursts of 20 loads interleaved with 8 WMMAs each; `s_wait_dscnt 0x14` / `0x8` instead of all-outstanding: the LDS-bound loop may gain only a few percent, but this is what the vendor's schedule looks like (backend's sweave `GL/GW` = 20 / 8 is the same shape).
+3. **Split barrier hidden under 4 WMMAs, stage issue right after the wait**, per 256-K (or per 512-K) stage: our `xpipe` window does this for 128-K stages; at 512-K the window needs the sub-step structure.
+4. **One cluster barrier per 1,024-K** instead of per 512-K (needs a 4-stage ring of 256-K stages or a deeper lag; the ring is 327,680 B in the vendor kernel).
+5. **256-K stages** (vendor) vs 512-K (ours): 128 KiB less per stage in flight; the barrier count doubles but each is hidden under 4 WMMAs.
+6. **WMMA reuse hints** (`matrix_b_reuse` on 80 / 256 in addition to `matrix_a_reuse`): `AMDC_WMMA_REUSE` alone was neutral on PCC; try with the new register layout.
+7. **Epilogue**: `cvt_pk` + 64 `ds_store_b128` without lane permutes (needs the vendor's output mapping; saves ~1,800 VALU per tile of ~40 k cycles of which the VALU staging is ~2.1 - 2.7 k).
+8. **Prologue**: the vendor peels the first stages (512 WMMAs + 256 scale-pair instructions before the loop) so the loop starts in steady state.
+9. **Address registers**: 16 per-stage base registers with immediate offsets instead of 2 bases (frees SALU / VALU slots; our loop has ~40 more SALU per iteration).
+
+Open points that the byte-identical replica should settle: what the vendor's tensor descriptors and stage ring look like (slots, per-slot layout, multicast masks), where the 256-K stage's scales live, and whether its stage issue uses
+the same two tensor ops per wave as ours (2 per stage, per role).
