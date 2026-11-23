@@ -206,3 +206,62 @@ work-item counts, SQ / GUI busy cycles, and L2 / memory traffic (read / write se
   - `SQ_INSTS_SALU` = 10 per wave;
   - `SQ_INSTS_SMEM` = 0 (the kernargs are preloaded).
 - **Now counting:** `SQ_INSTS_LDS`, `SQ_INSTS_VEC32_VALU_WMMA`, `SQ_INST_CYCLES_VALU_WMMA`, `SQ_INST_CYCLES_LDS`, `SQ_WAIT_ANY`, `SQ_WAIT_INST_ANY` and `SQ_WAVE_CYCLES` (MLA `_ws2` values in `tools/mi450/pmc_sq_retry.sh` output).
+## 7b. rocprofiler-compute on node3 (`tools/mi450/rpc_run.sh`, 2026-11-24)
+
+**Available, works for gfx1250, with caveats.** The pinned image (§7) ships `rocprof-compute` **3.10.0** (git e99c9df0e9, the same
+rocprofiler-sdk 1.4.1) in `/root/venv/rocm-venv`, with the gfx1250 SoC model (`rocprof_compute_soc/soc_gfx1250.py`) and the gfx1250
+analysis configs (panels 0 top stats, 1 system, 2 SoL, 5 CPC, 6 SPI, 7 WGP, 8 TXA, 9 GL0 + LDS, 10 TXD, 11 GL1, 12 GLARB, 13 GL2, 14 EA,
+15 CH, 16 UTCL1, 17 GRBM). No clone of develop was needed.
+
+```
+RPC_OPTS="-k <kernel substring>" bash tools/mi450/rpc_run.sh <tag> <gpu> profile <app> [args]   # whole-node gpu-lock, inside the image
+bash tools/mi450/rpc_run.sh <tag> <gpu> analyze [-k <top-kernel index>] [-b <blocks>]          # no GPU; text report
+```
+
+- **Rules:** as `pmc_run.sh` (§7): whole-node `gpu-lock` for `profile`, hard timeouts inside and outside the container, `--rm --network
+  none`, only `/data/user` mounted, the GPU as `HIP_VISIBLE_DEVICES`; SPM / PC sampling / thread trace / roofline / PME options refused;
+  `--no-roof` always; PME only checked (read only; GPU 0 is armed, §7). Run it from an `mi450-exec -NoGpu` payload (no nested lock).
+- **Analyze mode needs python packages the image lacks** (dash, textual, plotext, sqlalchemy, tabulate, and the pinned numpy 1.26.4 /
+  pandas 2.2.3): installed once with `pip --target /data/user/rpc_pydeps` in a throw-away container (network on, no GPU) and put first on
+  `PYTHONPATH` by the script. Profile mode needs none of them.
+- **Cost:** one profile = about 20 application replays (counter passes); our hosts and code objects built on the host run unchanged
+  inside the image. Output: `/data/user/amdrustdsl/rpc/<tag>/workload/` (rocpd + CSV), `analyze` writes text.
+- **`-k`** in `analyze` is the index in the "Top Kernels" table, not a name; `--name` is ignored with `-d` (the script uses `-d`).
+
+**Smoke (`probe_g1250_add`, 1 workgroup):** the instruction mix is exact (7.5: 264 instructions per dispatch of 8 waves = 17 VALU + 10
+SALU + ... per wave, VMEM 32), so the SQ counters work with PME armed. **Known-bad formulas in 3.10.0 for gfx1250** (do not quote them):
+- `2.1.16 Active WGPs` / `2.1.17 IPC` read 0 for a 1-workgroup kernel, and `7.12.3 Pipeline Utilization - XDL` exceeds 100 % (111 %)
+  on our GEMM;
+- `9.4.1-9.4.3 LDS Utilization - Load / Store / Atomics` give values far above 100 % for a kernel with no LDS instructions;
+- the SPI busy metrics fail (`NameError: ammolite__SE_NUM`), so panel 6's busy rows are empty;
+- panel 7.11 (instruction issue stalls) has only the TDM issue stall rate: there is no stall-reason breakdown for gfx1250 in this
+  version.
+
+**First comparison: our bf16 PCC-S vs the vendor ps, 16384² x 8192 (one profile each, GPU 0; per-dispatch averages; profiled
+durations are diagnostic only):**
+
+| metric (panel) | ours | vendor |
+|---|---|---|
+| Wave Life (7.4.0), cycles | 16.3 M | 12.9 M |
+| Total instructions (7.5.0) | 166.5 M | 144.6 M |
+| VALU incl. WMMA (7.5.2) | 80.6 M | 71.9 M |
+| Internal (waits, nops, barriers: 7.5.1) | **25.4 M** | **13.8 M** |
+| SMEM (7.5.4) | 72 704 | 1 024 |
+| LDS instructions (7.7.0) | 43.0 M | 43.0 M |
+| TDM instructions (7.6.14) | 557 k | 592 k |
+| WMMA FP4 ops (7.10.6) | 268.4 M | 268.4 M |
+| LDS utilization (9.4.0) | 59 % | 77 % |
+| **LDS stall rate (9.4.10)** | **29.8 %** | **7.6 %** |
+| **Segment conflict stall rate - LDS (9.4.9)** | **29.7 %** | **3.5 %** |
+| LDS bank conflict stall rate (9.4.4) | 0 | 0 |
+| GL2 hit rate (2.1.25) | 76.9 % | 83.5 % |
+| EA stalled by SDP (14.4.0) | 15.4 % | 0.9 % |
+| DRAM write outstanding (14.3.4) | 13.7 | 5.5 |
+| VGPRs / LDS allocation (7.2) | 504 / 294 912 B | 512 / 327 680 B |
+
+Reading: the same work (identical WMMA, LDS-instruction and TDM counts within 6 %) but ours spends **8x the LDS "segment conflict"
+stall** of the vendor (29.7 % vs 3.5 %; no bank conflicts in either), 1.8x the internal (wait / barrier / nop) instructions and 70x the
+SMEM instructions, and its epilogue writes stall at the memory side (EA stalled by SDP 15 % vs 1 %). The segment conflict (TDM writes
+into an LDS segment that the waves' `ds_load`s read at the same time, or the ring / staging layout mapping several streams onto one LDS
+segment) is the first lead for the vendor's shorter waits; the formula and the LDS segment geometry are not documented, so it needs a
+targeted A/B (e.g. the ring slot placement / pad) before it is trusted.
