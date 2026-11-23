@@ -34,14 +34,62 @@ struct Pending {
     xlate: bool,
 }
 
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, PartialEq)]
 struct State {
-    /// vector-memory queue (Load / Store), oldest first, and whether older unknown operations may precede it
+    /// vector-memory queue (Load / Store), oldest first, and the classes older unknown operations may have (bit per `Kind`)
     vm: Vec<Pending>,
-    vm_unknown: bool,
+    vm_unk: u8,
     /// LDS + scalar queue (Ds / Km)
     lg: Vec<Pending>,
-    lg_unknown: bool,
+    lg_unk: u8,
+}
+
+fn bit(k: Kind) -> u8 {
+    match k {
+        Kind::Load => 1,
+        Kind::Store => 2,
+        Kind::Ds => 4,
+        Kind::Km => 8,
+    }
+}
+
+/// The join of two queue states: the longest common suffix (by class) stays known (a translation still pending on either path stays
+/// pending, its registers the union); everything older becomes unknown, with the classes it may have.
+fn join_queue(a: &[Pending], au: u8, b: &[Pending], bu: u8) -> (Vec<Pending>, u8) {
+    let mut n = 0;
+    while n < a.len() && n < b.len() && a[a.len() - 1 - n].kind == b[b.len() - 1 - n].kind {
+        n += 1;
+    }
+    let mut unk = au | bu;
+    for p in a[..a.len() - n].iter().chain(b[..b.len() - n].iter()) {
+        unk |= bit(p.kind);
+    }
+    let q: Vec<Pending> = (0..n)
+        .rev()
+        .map(|i| {
+            let (x, y) = (&a[a.len() - 1 - i], &b[b.len() - 1 - i]);
+            let mut srcs = x.srcs.clone();
+            for r in &y.srcs {
+                if !srcs.contains(r) {
+                    srcs.push(*r);
+                }
+            }
+            Pending { kind: x.kind, srcs, xlate: x.xlate || y.xlate }
+        })
+        .collect();
+    (q, unk)
+}
+
+fn join_state(a: &State, b: &State) -> State {
+    let (vm, vm_unk) = join_queue(&a.vm, a.vm_unk, &b.vm, b.vm_unk);
+    let (lg, lg_unk) = join_queue(&a.lg, a.lg_unk, &b.lg, b.lg_unk);
+    State { vm, vm_unk, lg, lg_unk }
+}
+
+impl PartialEq for Pending {
+    fn eq(&self, o: &Pending) -> bool {
+        self.kind == o.kind && self.srcs == o.srcs && self.xlate == o.xlate
+    }
 }
 
 const LOAD_MAX: u32 = 63;
@@ -77,8 +125,13 @@ pub struct Plan {
     pub end: std::collections::HashMap<usize, Vec<String>>,
 }
 
-/// Bound for class `k` among the youngest `n` operations of `q` (positions beyond the known suffix count fully when `unknown`).
-fn bound(q: &[Pending], unknown: bool, n: usize, k: Kind) -> u32 {
+/// Bound for class `k` among the youngest `n` operations of `q`. Positions beyond the known suffix count as class `k` only when the
+/// unknown older operations can be of no other class (`unk` = exactly `k`): then they are exactly such operations.
+fn bound(q: &[Pending], unk: u8, n: usize, k: Kind) -> u32 {
+    if unk == bit(k) && n > q.len() {
+        return (q.iter().filter(|p| p.kind == k).count() + (n - q.len())) as u32;
+    }
+    let unknown = unk != 0;
     // Beyond the known suffix (`unknown`: the operations before this block's entry) the kinds are not known: counting them as class `k`
     // would allow MORE outstanding operations of that class than there are younger ones, i.e. too weak a wait (an older load waited
     // with a count that included younger stores: the MLA `_wsstd_nowait` loop). The safe bound counts only the known ones: every
@@ -107,29 +160,90 @@ fn complete(q: &mut Vec<Pending>, k: Kind, keep: u32) {
 }
 
 pub fn plan(m: &MFunction, a: &Alloc) -> Plan {
-    let mut plan = Plan::default();
-    // the state flows into the next block only when that block's sole predecessor is this one (falling through or by its branch)
-    let mut preds = vec![0usize; m.blocks.len()];
+    // (`AMDC_WAIT_JOIN_OLD`: the former per-block entry - a block with several predecessors starts with everything unknown; A/B only)
+    let old = std::env::var("AMDC_WAIT_JOIN_OLD").is_ok();
+    let nb = m.blocks.len();
     let idx: std::collections::HashMap<u32, usize> = m.blocks.iter().enumerate().map(|(i, b)| (b.label, i)).collect();
-    let mut sole_pred: Vec<Option<usize>> = vec![None; m.blocks.len()];
-    for (bi, b) in m.blocks.iter().enumerate() {
-        let succ: Vec<usize> = match &b.term {
+    let succs: Vec<Vec<usize>> = m
+        .blocks
+        .iter()
+        .map(|b| match &b.term {
             Term::Goto(t) => vec![idx[t]],
             Term::CondGoto { target, fall, .. } => vec![idx[target], idx[fall]],
             Term::Endpgm => vec![],
-        };
-        for s in succ {
-            preds[s] += 1;
-            sole_pred[s] = Some(bi);
+        })
+        .collect();
+    let all = State { vm_unk: bit(Kind::Load) | bit(Kind::Store), lg_unk: bit(Kind::Ds) | bit(Kind::Km), ..Default::default() };
+    // the entry state of every block: the join of its predecessors' exit states over the whole control-flow graph (back edges and several
+    // entries included), to a fixpoint; the join only shrinks known suffixes and grows the unknown classes, so it terminates
+    let mut entry: Vec<Option<State>> = vec![None; nb];
+    if nb > 0 {
+        entry[0] = Some(State::default());
+    }
+    if old {
+        let mut preds = vec![0usize; nb];
+        let mut sole: Vec<Option<usize>> = vec![None; nb];
+        for (bi, ss) in succs.iter().enumerate() {
+            for &s in ss {
+                preds[s] += 1;
+                sole[s] = Some(bi);
+            }
+        }
+        let mut outs: Vec<Option<State>> = vec![None; nb];
+        for bi in 0..nb {
+            let st = match (bi, preds[bi], sole[bi]) {
+                (0, 0, _) => State::default(),
+                (_, 1, Some(p)) if p < bi => outs[p].clone().unwrap_or(all.clone()),
+                _ => all.clone(),
+            };
+            entry[bi] = Some(st.clone());
+            let mut scratch = Plan::default();
+            outs[bi] = Some(run_block(m, a, bi, st, &mut scratch));
+        }
+    } else {
+        for _round in 0..64 {
+            let mut changed = false;
+            for bi in 0..nb {
+                let Some(st) = entry[bi].clone() else { continue };
+                let mut scratch = Plan::default();
+                let out = run_block(m, a, bi, st, &mut scratch);
+                for &s in &succs[bi] {
+                    let new = match &entry[s] {
+                        None => out.clone(),
+                        Some(e) => join_state(e, &out),
+                    };
+                    if entry[s].as_ref() != Some(&new) {
+                        entry[s] = Some(new);
+                        changed = true;
+                    }
+                }
+            }
+            if !changed {
+                break;
+            }
+            if _round == 63 {
+                // (no fixpoint: every block that has predecessors starts unknown - the conservative entry)
+                for (bi, e) in entry.iter_mut().enumerate() {
+                    if bi > 0 {
+                        *e = Some(all.clone());
+                    }
+                }
+            }
         }
     }
-    let mut out_state: Vec<Option<State>> = vec![None; m.blocks.len()];
-    for (bi, b) in m.blocks.iter().enumerate() {
-        let mut st = match (bi, preds[bi], sole_pred[bi]) {
-            (0, 0, _) => State::default(),
-            (_, 1, Some(p)) if p < bi => out_state[p].clone().unwrap_or(State { vm_unknown: true, lg_unknown: true, ..Default::default() }),
-            _ => State { vm_unknown: true, lg_unknown: true, ..Default::default() },
-        };
+    let mut plan = Plan::default();
+    for bi in 0..nb {
+        let st = entry[bi].clone().unwrap_or(all.clone());
+        run_block(m, a, bi, st, &mut plan);
+    }
+    plan
+}
+
+/// One block's waits from its entry state (the plan's lines for it), and its exit state.
+fn run_block(m: &MFunction, a: &Alloc, bi: usize, st: State, plan: &mut Plan) -> State {
+    let b = &m.blocks[bi];
+    {
+        let mut st = st;
         for (ii, inst) in b.insts.iter().enumerate() {
             let e = effects(m, inst);
             // the gfx950 waits -> split counters
@@ -142,43 +256,49 @@ pub fn plan(m: &MFunction, a: &Alloc) -> Plan {
             if matches!(inst.op, MOp::SWaitVm | MOp::SWaitLgkm | MOp::SWaitCnt) {
                 let mut lines = Vec::new();
                 if let Some(n) = vm {
-                    if st.vm.len() > n || st.vm_unknown {
+                    if st.vm.len() > n || st.vm_unk != 0 {
                         let k = st.vm.len();
-                        let l = bound(&st.vm, st.vm_unknown, n, Kind::Load).min(LOAD_MAX);
-                        let s = bound(&st.vm, st.vm_unknown, n, Kind::Store).min(STORE_MAX);
+                        let l = bound(&st.vm, st.vm_unk, n, Kind::Load).min(LOAD_MAX);
+                        let s = bound(&st.vm, st.vm_unk, n, Kind::Store).min(STORE_MAX);
                         let (ql, qs) = (st.vm.iter().filter(|p| p.kind == Kind::Load).count() as u32, st.vm.iter().filter(|p| p.kind == Kind::Store).count() as u32);
-                        if st.vm_unknown || ql > l {
+                        // (a class the unknown older operations cannot have needs a wait only for its known operations)
+                        let (ul, us) = (st.vm_unk & bit(Kind::Load) != 0, st.vm_unk & bit(Kind::Store) != 0);
+                        if ul || ql > l {
                             lines.push(format!("s_wait_loadcnt {l:#x}"));
                         }
-                        if st.vm_unknown || qs > s {
+                        if us || qs > s {
                             lines.push(format!("s_wait_storecnt {s:#x}"));
                         }
                         complete(&mut st.vm, Kind::Load, l);
                         complete(&mut st.vm, Kind::Store, s);
-                        // the unknown older operations are older than the youngest n: complete when n <= the known suffix
+                        // the unknown older operations are older than the youngest n: complete when n <= the known suffix (otherwise some of
+                        // them are among the youngest n and still pending)
                         if n <= k {
-                            st.vm_unknown = false;
+                            st.vm_unk = 0;
                         }
                     }
                 }
                 if let Some(n) = lg {
-                    if st.lg.len() > n || st.lg_unknown {
+                    if st.lg.len() > n || st.lg_unk != 0 {
                         let k = st.lg.len();
-                        let d = bound(&st.lg, st.lg_unknown, n, Kind::Ds).min(DS_MAX);
+                        let d = bound(&st.lg, st.lg_unk, n, Kind::Ds).min(DS_MAX);
                         let qd = st.lg.iter().filter(|p| p.kind == Kind::Ds).count() as u32;
-                        if st.lg_unknown || qd > d {
+                        let ud = st.lg_unk & bit(Kind::Ds) != 0;
+                        if ud || qd > d {
                             lines.push(format!("s_wait_dscnt {d:#x}"));
                         }
-                        // scalar loads complete out of order: any among the older operations -> wait for all of them
+                        // scalar loads complete out of order: any among the older operations (known, or possibly among the unknown ones)
+                        // -> wait for all of them
                         let older = st.lg.len().saturating_sub(n);
-                        let km_older = st.lg_unknown || st.lg[..older].iter().any(|p| p.kind == Kind::Km);
+                        let km_older = st.lg_unk & bit(Kind::Km) != 0 || st.lg[..older].iter().any(|p| p.kind == Kind::Km);
                         if km_older {
                             lines.push("s_wait_kmcnt 0x0".to_string());
                             st.lg.retain(|p| p.kind != Kind::Km);
+                            st.lg_unk &= !bit(Kind::Km);
                         }
                         complete(&mut st.lg, Kind::Ds, d);
-                        if km_older && n <= k {
-                            st.lg_unknown = false;
+                        if n <= k {
+                            st.lg_unk = 0;
                         }
                     }
                 }
@@ -191,11 +311,32 @@ pub fn plan(m: &MFunction, a: &Alloc) -> Plan {
             // explicit split waits
             if inst.op == MOp::SWaitCtr {
                 let (c, n) = ((inst.imm >> 8) as usize, (inst.imm & 0xff) as u32);
+                // (an explicit wait leaving at most n of a class: the unknown older ones of that class are done when the known ones of
+                // the class already number n or more)
+                let known = |q: &Vec<Pending>, k: Kind| q.iter().filter(|p| p.kind == k).count() as u32;
                 match c {
-                    0 => complete(&mut st.vm, Kind::Load, n),
-                    1 => complete(&mut st.vm, Kind::Store, n),
-                    2 => complete(&mut st.lg, Kind::Ds, n),
-                    3 if n == 0 => st.lg.retain(|p| p.kind != Kind::Km),
+                    0 => {
+                        if known(&st.vm, Kind::Load) >= n {
+                            st.vm_unk &= !bit(Kind::Load);
+                        }
+                        complete(&mut st.vm, Kind::Load, n)
+                    }
+                    1 => {
+                        if known(&st.vm, Kind::Store) >= n {
+                            st.vm_unk &= !bit(Kind::Store);
+                        }
+                        complete(&mut st.vm, Kind::Store, n)
+                    }
+                    2 => {
+                        if known(&st.lg, Kind::Ds) >= n {
+                            st.lg_unk &= !bit(Kind::Ds);
+                        }
+                        complete(&mut st.lg, Kind::Ds, n)
+                    }
+                    3 if n == 0 => {
+                        st.lg.retain(|p| p.kind != Kind::Km);
+                        st.lg_unk &= !bit(Kind::Km);
+                    }
                     _ => {}
                 }
                 continue;
@@ -262,7 +403,6 @@ pub fn plan(m: &MFunction, a: &Alloc) -> Plan {
                 p.xlate = false;
             }
         }
-        out_state[bi] = Some(st);
+        st
     }
-    plan
 }
