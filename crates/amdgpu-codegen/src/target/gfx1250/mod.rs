@@ -12,7 +12,7 @@ pub mod msbgroup;
 
 /// The relaxed scheduling mode 2 for the compiler's own code: the kernel's `mode2` token or `AMDC_MODE2` (`AMDC_NO_MODE2` off).
 pub fn mode2_enabled(m: &crate::mir::MFunction) -> bool {
-    !m.exact && std::env::var("AMDC_NO_MODE2").is_err() && (m.mode2 || std::env::var("AMDC_MODE2").is_ok())
+    (!m.exact || crate::exact::release::released(crate::exact::release::WAITS)) && std::env::var("AMDC_NO_MODE2").is_err() && (m.mode2 || (!m.exact && std::env::var("AMDC_MODE2").is_ok()))
 }
 pub mod emit;
 pub mod hazards;
@@ -63,7 +63,8 @@ pub fn compile_with(f: &Function, backend: &str) -> Result<crate::Compiled, Stri
     // tail, every kernarg dword up to 16
     let pre = if f.exact || backend != "own" || f.kd.iter().any(|(k, _)| k == "user_sgpr_kernarg_preload_length") { 0 } else { f.kernarg_size.div_ceil(4).min(16) };
     let oldp = PRELOAD.with(|c| c.replace(pre));
-    let mut r = compile_inner(f, backend);
+    // (an exact kernel's released properties, the replica ladder: crate::exact::release)
+    let mut r = crate::exact::release::with(f, || compile_inner(f, backend));
     // the preloaded dwords are reserved SGPRs: a kernel that runs out of SGPRs compiles again without the preload (scalar loads instead)
     if pre > 0 && matches!(&r, Err(e) if e.contains("out of SGPRs")) {
         PRELOAD.with(|c| c.set(0));
@@ -127,7 +128,7 @@ fn compile_inner(f: &Function, backend: &str) -> Result<crate::Compiled, String>
         }
     }
     // the compiler's waits, checked with the gfx1250 counters themselves (independent of the shared pass's model)
-    if backend == "own" && !m.exact {
+    if backend == "own" && (!m.exact || crate::exact::release::released(crate::exact::release::WAITS)) {
         let plan = waits::plan(&m, &alloc);
         let errs = check::verify_planned(&m, &alloc, &plan);
         // (`AMDC_WAIT_CHECK_WARN`: report and continue, to inspect the code of a failing kernel; never for code that runs)

@@ -253,10 +253,48 @@ fn lower_and_allocate_inner(f: &amdgpu_dsl::Function, extra: &[&str], inner_star
         b
     };
     // exact authored mode: no scheduling, no allocation, no inserted waits / nops; the author's code is verified (docs/exact-mode.md)
-    if f.exact {
-        return exact::finalize(f, base).map(|(m, a)| (m, a, 0));
+    // (the replica ladder: a released register assignment / order goes through the compiler's own back half: pins dropped, the
+    // allocator, the scheduler when the order is released; the result is verified like any compiled kernel)
+    use exact::release as rel;
+    let exact_free = f.exact && (rel::released(rel::REGS) || rel::released(rel::ORDER));
+    if f.exact && !exact_free {
+        let (m, a) = exact::finalize(f, base)?;
+        if !rel::released(rel::WAITS) {
+            return Ok((m, a, 0));
+        }
+        // released waits: the shared wait pass decides where the program waits, on the PHYSICAL-register view (the author's registers
+        // are shared by several values); its waits are copied into the kernel at the same positions, then converted to the gfx1250
+        // counters by the target's plan and checked by `verify_planned` like any compiled kernel
+        let mut view = exact::physical_view(&m, &a);
+        sched::waits::with_in_order_vm_waw(|| sched::waits::insert_waits(&mut view));
+        let mut m = m;
+        for (bi, vb) in view.blocks.iter().enumerate() {
+            let orig = std::mem::take(&mut m.blocks[bi].insts);
+            let mut it = orig.into_iter();
+            let mut out = Vec::with_capacity(vb.insts.len());
+            for vi in &vb.insts {
+                if vi.auto && matches!(vi.op, mir::MOp::SWaitVm | mir::MOp::SWaitLgkm | mir::MOp::SWaitTensor) {
+                    out.push(vi.clone());
+                } else if let Some(o) = it.next() {
+                    out.push(o);
+                }
+            }
+            out.extend(it);
+            m.blocks[bi].insts = out;
+        }
+        return Ok((m, a, 0));
     }
-    let sched_opts = scheduler_options(f).map(|mut o| {
+    let mut base = base;
+    if exact_free && rel::released(rel::REGS) {
+        base.reg_hints.pins_v.clear();
+        base.reg_hints.pins_s.clear();
+    }
+    let sched_opts = if exact_free {
+        rel::released(rel::ORDER).then(sched::Options::default)
+    } else {
+        scheduler_options(f)
+    };
+    let sched_opts = sched_opts.map(|mut o| {
         // weave regions: the strategies declared by name, mapped onto the region ids lowering stamped (one id per scope instance; an undeclared region inherits its parent's strategy)
         if !declared_regions(f).is_empty() {
             o.region_of = region_strategies(f, &base);

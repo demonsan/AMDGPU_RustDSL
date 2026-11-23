@@ -653,3 +653,47 @@ pub fn verify_planned(m: &MFunction, a: &Alloc, plan: &super::waits::Plan) -> Ve
     }
     verify(&m2, a).into_iter().filter(|(_, hazard, _)| !hazard).map(|(_, _, msg)| msg).collect()
 }
+
+#[cfg(test)]
+mod release_tests {
+    use amdgpu_dsl::{DType, Ext, FnBuilder, MemTy, Op, Opnd};
+
+    fn lds_kernel() -> amdgpu_dsl::Function {
+        let mut b = FnBuilder::new("wait_check_probe", 64);
+        b.arg("out", DType::Ptr, 0, 8);
+        b.arg_tensor("out", Ext::c(64 * 4));
+        b.lds(256);
+        let po = b.let_(Op::KernargPtr { offset: 0 });
+        let tid = b.let_(Op::WorkitemId);
+        let a = b.bind_i32(amdgpu_dsl::ev(tid) * 4);
+        b.store_lds_b32(a, tid);
+        b.barrier();
+        let v = b.load_lds_b32(a);
+        let w = b.bind_i32(amdgpu_dsl::ev(v) + 1);
+        let q = b.let_(Op::PtrAdd { base: Opnd::Val(po), byte_off: Opnd::Val(a) });
+        b.store_global(q, 0, w, MemTy::B32, false);
+        b.finish()
+    }
+
+    /// The independent wait check (`verify_planned`) catches a DS load whose use is not waited: the plan of a small kernel with its
+    /// `s_wait_dscnt` removed (the form the released-waits miscompile of the f4ps replica had: every DS load -> use unwaited).
+    #[test]
+    fn verify_planned_catches_a_missing_dscnt() {
+        let t = amdgpu_target::by_name("gfx1250").unwrap();
+        crate::target::with_target(t, || {
+            let f = lds_kernel();
+            let (m, a) = crate::lower_and_allocate(&f).expect("compiles");
+            let plan = super::super::waits::plan(&m, &a);
+            assert!(super::verify_planned(&m, &a, &plan).is_empty(), "the compiler's own plan is complete");
+            let mut bad = plan;
+            let mut removed = 0;
+            for v in bad.before.values_mut().chain(bad.replace.values_mut()).chain(bad.end.values_mut()) {
+                let n = v.len();
+                v.retain(|l| !l.trim_start().starts_with("s_wait_dscnt"));
+                removed += n - v.len();
+            }
+            assert!(removed > 0, "the plan waits for the LDS load");
+            assert!(!super::verify_planned(&m, &a, &bad).is_empty(), "a DS load used without its wait must be reported");
+        });
+    }
+}

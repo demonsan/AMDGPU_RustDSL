@@ -834,6 +834,8 @@ fn mut_tdm_drain() {
     asm_mutation(&format!("k:\nBB0:\n{T}    s_cbranch_scc1 BB0\n    s_endpgm\n"), "GV-1250-TDM-DRAIN");
     // a wait that leaves more than 10 does not drain enough, and in a loop the bound grows past 10
     asm_mutation(&format!("k:\nBB0:\n{T}    s_wait_tensorcnt 0xb\n    s_cbranch_scc1 BB0\n    s_endpgm\n"), "GV-1250-TDM-DRAIN");
+    // a tensor operation printed as verbatim words (an exact replay's `.long .. // <instruction>`) is visible to the rules: undrained at the end
+    asm_mutation("k:\n    .long 0xd0b00000, 0x00000000 // tensor_store_from_lds s[8:11], s[12:19] (verbatim words)\n    s_endpgm\n", "GV-1250-TDM-DRAIN");
     // one path of an if accumulates 6, the join continues with 6 more: the 12th op on that path sees 11
     asm_mutation(&format!("k:\n    s_cbranch_scc1 BB2\n{}BB2:\n{}    s_endpgm\n", T.repeat(6), T.repeat(6)), "GV-1250-TDM-DRAIN");
     // the program ends with a copy into LDS still in flight (the last steady iteration of a pipeline stages a tile nothing waits for)

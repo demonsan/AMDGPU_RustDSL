@@ -3108,8 +3108,10 @@ impl Lowerer {
                 if !self.exact {
                     return Err("author words outside exact mode".into());
                 }
-                // (several in a row: the next statement's instructions take them in order)
-                self.author_words.push_back(words.clone().into_boxed_slice());
+                // (several in a row: the next statement's instructions take them in order; dropped when the encoding is released)
+                if !crate::exact::release::released(crate::exact::release::ENCODING) {
+                    self.author_words.push_back(words.clone().into_boxed_slice());
+                }
             }
             Stmt::GotoIf { cond, key } => {
                 if !self.exact {
@@ -3170,6 +3172,21 @@ impl Lowerer {
                     }
                     self.push(MInst::new(MOp::SWaitTensor).imm(*count as i64));
                 }
+                // released waits (the replica ladder): the author's REGISTER-dependency waits go (the compiler's wait plan computes those);
+                // the memory-protocol waits stay - every tensor-counter wait and the waits right before a barrier / tensor operation (they
+                // complete LDS / global traffic another wave or the tensor engine depends on, which no register scoreboard sees)
+                Stmt::WaitCounter { .. } | Stmt::WaitAlu { .. }
+                    if self.exact && crate::exact::release::released(crate::exact::release::WAITS) && !protocol_wait(f, self.cur_stmt as usize - 1) => {}
+                // (the author's scheduling mode stays the kernel's: mode 2 through the compiler's own mode-2 plan and its prologue write)
+                Stmt::SetSchedMode { mode } if self.exact && crate::exact::release::released(crate::exact::release::WAITS) => {
+                    if *mode == 2 {
+                        self.mir.mode2 = true;
+                    } else if *mode != 0 {
+                        return Err(format!("released waits: the author's scheduling mode {mode} (the compiler models 0 and 2)"));
+                    }
+                }
+                Stmt::SetVgprMsb { .. } if self.exact && crate::exact::release::released(crate::exact::release::MSB) => {}
+                Stmt::SNop { .. } if self.exact && crate::exact::release::released(crate::exact::release::HAZARDS) => {}
                 Stmt::WaitCounter { counter, count } => {
                     tdm_target()?;
                     // the counter's width (load / store / ds / x / async / tensor 6 bits, km 5): a larger immediate never blocks
@@ -4467,7 +4484,7 @@ impl Lowerer {
                     self.touch(&[Src::Reg(sa), Src::Reg(sb)]);
                     inst = inst.srcreg(sa).srcreg(sb).imm(s.b_row1 as i64);
                 }
-                if let Some(w) = raw {
+                if let (Some(w), false) = (raw, crate::exact::release::released(crate::exact::release::ENCODING)) {
                     // exact replay: the author's words (imm bit 1), after the register operands
                     if !self.exact {
                         return Err("wmma: instruction words outside exact mode".into());
@@ -7556,4 +7573,24 @@ fn tdm_target() -> Result<(), String> {
     } else {
         Err(format!("tensor (TDM) operations need --target gfx1250 (compiling for {})", crate::target::cur().name))
     }
+}
+
+/// Released waits (crate::exact::release::WAITS): is the author's wait at statement `i` a memory-protocol wait? A tensor-counter wait, or a
+/// wait followed (through other waits / MSB / nop / words / layout statements only) by a barrier or a tensor operation. Unknown positions
+/// count as protocol waits (kept).
+fn protocol_wait(f: &Function, i: usize) -> bool {
+    let st = f.stmts();
+    match st.get(i) {
+        Some(Stmt::WaitCounter { counter, .. }) if format!("{counter:?}") == "Tensor" => return true,
+        Some(Stmt::WaitCounter { .. } | Stmt::WaitAlu { .. }) => {}
+        _ => return true,
+    }
+    for s in &st[i + 1..] {
+        match s {
+            Stmt::WaitCounter { .. } | Stmt::WaitAlu { .. } | Stmt::SetVgprMsb { .. } | Stmt::SNop { .. } | Stmt::AuthorWords { .. } | Stmt::LayoutKey { .. } => continue,
+            Stmt::BarrierSignal { .. } | Stmt::BarrierWait { .. } | Stmt::Barrier | Stmt::ClusterBarrier | Stmt::TensorLoadToLds { .. } | Stmt::TensorStoreFromLds { .. } => return true,
+            _ => return false,
+        }
+    }
+    false
 }
