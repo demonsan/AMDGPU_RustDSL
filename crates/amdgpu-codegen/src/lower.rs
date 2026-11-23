@@ -599,6 +599,9 @@ struct Lowerer {
     if_snaps: Vec<((Vec<VReg>, Vec<VReg>, Vec<VReg>), bool)>,
     /// `v_readfirstlane` results of the current block (LDS-DMA bases), keyed by the vector source register.
     rfl_cache: HashMap<VReg, VReg>,
+    /// the select condition whose `v_cmp_ne_i32 vcc, c, 0` is the latest VCC write of this block (a following select on the same
+    /// condition reuses VCC instead of comparing again); cleared by any other VCC writer and at block starts
+    vcc_cond: Option<ValueId>,
     cur: usize,
     next_label: u32,
     defs: HashMap<ValueId, Op>,
@@ -673,6 +676,7 @@ impl Lowerer {
             ra_dword: opt_on("radword"),
             ra_compact: opt_on("racompact"),
             vopd: opt_on("vopd"),
+            vopd_cnd: opt_on("vopdcnd"),
             msb_group: opt_on("msbgroup"),
             mode2: opt_on("mode2"),
             ra_lru: opt_on("ralru"),
@@ -724,6 +728,7 @@ impl Lowerer {
             if_stack: Vec::new(),
             if_snaps: Vec::new(),
             rfl_cache: HashMap::new(),
+            vcc_cond: None,
             cur: 0,
             next_label: 1,
             defs,
@@ -963,6 +968,10 @@ impl Lowerer {
         if let Some(w) = self.author_words.pop_front() {
             inst.words = Some(w);
         }
+        let at = crate::op_attrs::attrs(inst.op);
+        if at.vcc_write || at.defines_vcc || inst.op == MOp::VPtrAdd {
+            self.vcc_cond = None;
+        }
         self.mir.blocks[self.cur].insts.push(inst);
     }
 
@@ -1066,6 +1075,7 @@ impl Lowerer {
 
     fn start_block(&mut self, label: u32) {
         self.rfl_cache.clear();
+        self.vcc_cond = None;
         let mut b = Block::new(label);
         b.cold = self.cold_depth > 0;
         b.place = self.place_active.last().copied();
@@ -4686,9 +4696,19 @@ impl Lowerer {
             }
             Op::Select { ty, cond, a, b } => {
                 let rc = self.as_v1(*cond)?;
-                let zero = self.const_vreg(0);
                 self.touch(&[Src::Reg(rc)]);
-                self.push(MInst::new(MOp::VCmpNeI32).srcreg(rc).srcreg(zero));
+                // consecutive selects on one condition share its compare: VCC still holds it unless something wrote VCC since
+                // (gfx1250, opt-in lowering token `selvcc` until validated on hardware and against llvm-mc; the scheduler / hazard passes see the
+                // VCC dependence of every v_cndmask)
+                let on = crate::target::cur().name == "gfx1250" && opt_on("selvcc");
+                let reuse = on && matches!(cond, Opnd::Val(v) if self.vcc_cond == Some(*v));
+                if !reuse {
+                    let zero = self.const_vreg(0);
+                    self.push(MInst::new(MOp::VCmpNeI32).srcreg(rc).srcreg(zero));
+                    if let Opnd::Val(v) = cond {
+                        self.vcc_cond = Some(*v);
+                    }
+                }
                 let ra = match ty {
                     DType::Ptr => return Err("select of pointers is not supported".to_string()),
                     _ => self.as_v1(*a)?,

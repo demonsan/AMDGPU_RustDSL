@@ -47,13 +47,15 @@ pub fn break_pair(b: usize, first: usize) {
     PAIRS.with(|p| p.borrow_mut().remove(&(b, first)));
 }
 
-/// (is an X component, is a Y component)
-fn kind(op: MOp) -> Option<(bool, bool)> {
+/// (is an X component, is a Y component); `cnd`: `v_cndmask_b32` too (opt-in `vopdcnd`)
+fn kind(op: MOp, cnd: bool) -> Option<(bool, bool)> {
     Some(match op {
         MOp::VMulF32 | MOp::VAddF32 | MOp::VSubF32 | MOp::VMaxF32 | MOp::VMinF32 | MOp::VMovB32 | MOp::VMovFromS => (true, true),
         // an FMA whose addend is its destination: `v_dual_fmac_f32`
         MOp::VFmaF32 => (true, true),
         MOp::VAddU32 | MOp::VSubU32 => (false, true),
+        // `v_cndmask_b32_e32 d, s0, v1, vcc_lo` = `v_dual_cndmask_b32 d, s0, v1` (VCC implicit, in both components)
+        MOp::VCndmask if cnd => (true, true),
         _ => return None,
     })
 }
@@ -75,7 +77,7 @@ pub fn select(m: &MFunction, a: &Alloc) {
         return;
     }
     let ok1 = |i: &MInst| -> bool {
-        kind(i.op).is_some() && !i.pin && i.neg == 0 && !i.e64 && i.words.is_none() && i.dst.is_some() && (i.srcs.len() <= 2 || i.op == MOp::VFmaF32)
+        kind(i.op, m.vopd_cnd).is_some() && !i.pin && i.neg == 0 && !i.e64 && i.words.is_none() && i.dst.is_some() && (i.srcs.len() <= 2 || i.op == MOp::VFmaF32)
             && (i.op != MOp::VFmaF32 || match (&i.srcs.get(2), i.dst) {
                 (Some(Src::Reg(c)), Some(d)) => phys(m, a, *c).map(|x| x.1) == phys(m, a, d).map(|x| x.1) && phys(m, a, d).is_some(),
                 _ => false,
@@ -87,7 +89,7 @@ pub fn select(m: &MFunction, a: &Alloc) {
             let mut i = 0;
             while i + 1 < b.insts.len() {
                 let (x, y) = (&b.insts[i], &b.insts[i + 1]);
-                let good = ok1(x) && ok1(y) && kind(x.op).unwrap().0 && kind(y.op).unwrap().1 && {
+                let good = ok1(x) && ok1(y) && kind(x.op, m.vopd_cnd).unwrap().0 && kind(y.op, m.vopd_cnd).unwrap().1 && {
                     let dx = phys(m, a, x.dst.unwrap());
                     let dy = phys(m, a, y.dst.unwrap());
                     match (dx, dy) {
@@ -139,6 +141,9 @@ pub fn merge(x: &str, y: &str) -> Option<String> {
         let base = if mn == "v_fma_f32" && ops.len() == 4 && ops[3] == ops[0] {
             ops.pop();
             "v_fmac_f32"
+        } else if mn == "v_cndmask_b32_e32" && ops.len() == 4 && ops[3] == "vcc_lo" {
+            ops.pop();
+            "v_cndmask_b32"
         } else {
             mn.strip_suffix("_e32")?
         };
@@ -146,8 +151,8 @@ pub fn merge(x: &str, y: &str) -> Option<String> {
     };
     let (mx, ox) = parse(x)?;
     let (my, oy) = parse(y)?;
-    let xs = ["v_mul_f32", "v_add_f32", "v_sub_f32", "v_max_num_f32", "v_min_num_f32", "v_mov_b32", "v_fmac_f32"];
-    let ys = ["v_mul_f32", "v_add_f32", "v_sub_f32", "v_max_num_f32", "v_min_num_f32", "v_mov_b32", "v_fmac_f32", "v_add_nc_u32", "v_sub_nc_u32"];
+    let xs = ["v_mul_f32", "v_add_f32", "v_sub_f32", "v_max_num_f32", "v_min_num_f32", "v_mov_b32", "v_fmac_f32", "v_cndmask_b32"];
+    let ys = ["v_mul_f32", "v_add_f32", "v_sub_f32", "v_max_num_f32", "v_min_num_f32", "v_mov_b32", "v_fmac_f32", "v_cndmask_b32", "v_add_nc_u32", "v_sub_nc_u32"];
     if !xs.contains(&mx.as_str()) || !ys.contains(&my.as_str()) {
         return None;
     }
