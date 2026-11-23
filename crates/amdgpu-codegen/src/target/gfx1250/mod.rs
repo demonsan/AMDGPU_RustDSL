@@ -171,10 +171,20 @@ fn compile_inner(f: &Function, backend: &str) -> Result<crate::Compiled, String>
     // the relaxed scheduling mode is allowed only as the exact-mode statement the exact verifier models (check.rs); any other write of the
     // mode register stays a GV-1250-SCHED-MODE error
     let modeled = f.exact && f.stmts().iter().any(|s| matches!(s, amdgpu_dsl::Stmt::SetSchedMode { .. }));
+    // an exact REPLAY trusted on the author's binary (`g5:exact_replay_trust`, listed by trusted_items): the asm-level rules in
+    // REPLAY_TRUSTED_ASM are not enforced either (the relaxed scheduling mode's VALU -> memory waits are an open modelling question)
+    let replay = f.exact && f.kd.iter().any(|(k, v)| k == "g5:exact_replay_trust" && *v != 0);
+    let mut off: Vec<&str> = Vec::new();
     if modeled {
-        crate::gpu_verify_1250::with_rules_disabled(&["GV-1250-SCHED-MODE"], || crate::gpu_verify_1250::enforce_asm(&f.name, &asm))?;
-    } else {
+        off.push("GV-1250-SCHED-MODE");
+    }
+    if replay {
+        off.extend(crate::gpu_verify_1250::REPLAY_TRUSTED_ASM);
+    }
+    if off.is_empty() {
         crate::gpu_verify_1250::enforce_asm(&f.name, &asm)?;
+    } else {
+        crate::gpu_verify_1250::with_rules_disabled(&off, || crate::gpu_verify_1250::enforce_asm(&f.name, &asm))?;
     }
     Ok(crate::Compiled { asm, vgpr: alloc.max_v, sgpr: alloc.max_s })
 }
