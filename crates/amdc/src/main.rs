@@ -840,6 +840,68 @@ fn main() -> ExitCode {
             }
             ExitCode::SUCCESS
         }
+        "loop-heads" => {
+            // amdc loop-heads <kernel>... | --shipped [--check FILE | --write FILE]: the loop heads of gfx1250 kernels (index, label, byte offset,
+            // loop bytes). Loop speed depends on the code's placement (docs/mxfp4-gemm-gfx1250-plan.md, "loop placement"), so a shipped kernel
+            // whose loops moved must be re-tuned (tools/mi450/place_tune.sh) before its golden entry is rewritten.
+            let flag = |n: &str| args.windows(2).find(|w| w[0] == n).map(|w| w[1].clone());
+            let mut names: Vec<String> = args.iter().skip(1).filter(|a| !a.starts_with("--")).filter(|a| Some(*a) != flag("--check").as_ref() && Some(*a) != flag("--write").as_ref()).cloned().collect();
+            if args.iter().any(|a| a == "--shipped") {
+                // the dispatchable GEMM kernels and the production MLA kernels
+                names = amdgpu_kernels::probes::g1250_gemm_dispatch::shipped_kernel_names().iter().map(|k| k.to_string()).collect();
+                names.extend(["mla_g1250_qh16_ws", "mla_g1250_qh16_ws2", "mla_g1250_qh16_ws4"].iter().map(|k| k.to_string()));
+            }
+            let mut rows = Vec::new();
+            for k in &names {
+                let Some(f) = amdgpu_kernels::kernel_by_name(k) else {
+                    eprintln!("unknown kernel {k}");
+                    return ExitCode::from(2);
+                };
+                let c = match amdgpu_codegen::compile_target(&f, "gfx1250") {
+                    Ok(c) => c,
+                    Err(e) => {
+                        eprintln!("{k}: {e}");
+                        return ExitCode::from(2);
+                    }
+                };
+                match amdgpu_codegen::target::gfx1250::emit::loop_head_report(&c.asm) {
+                    Ok(hs) => {
+                        for (i, (lab, at, len)) in hs.iter().enumerate() {
+                            rows.push(format!("{k}\t{i}\t{lab}\t{at:#x}\t{len}"));
+                        }
+                    }
+                    Err(e) => {
+                        eprintln!("{k}: {e}");
+                        return ExitCode::from(2);
+                    }
+                }
+            }
+            let text = rows.join("\n") + "\n";
+            if let Some(w) = flag("--write") {
+                if let Err(e) = std::fs::write(&w, &text) {
+                    eprintln!("{w}: {e}");
+                    return ExitCode::from(2);
+                }
+                println!("wrote {} loop heads of {} kernels to {w}", rows.len(), names.len());
+            } else if let Some(c) = flag("--check") {
+                let want = std::fs::read_to_string(&c).unwrap_or_default().replace("\r\n", "\n");
+                let have: std::collections::BTreeSet<&str> = text.lines().collect();
+                let gold: std::collections::BTreeSet<&str> = want.lines().collect();
+                let moved: Vec<&&str> = have.symmetric_difference(&gold).collect();
+                if moved.is_empty() {
+                    println!("{} loop heads, 0 moved against {c}", rows.len());
+                } else {
+                    println!("{} loop-head line(s) differ from {c} (a loop MOVED: re-tune its placement with tools/mi450/place_tune.sh, then --write):", moved.len());
+                    for m in moved.iter().take(20) {
+                        println!("  {m}");
+                    }
+                    return ExitCode::from(1);
+                }
+            } else {
+                print!("{text}");
+            }
+            ExitCode::SUCCESS
+        }
         "hang-scan" => {
             // amdc hang-scan [--show N] <file>...: the gfx1250 hang-safety asm rules (docs/gfx1250-hang-rules.md) over instruction text: our emitted asm or a disassembly of any
             // code object (the disassembler's address / encoding comments are ignored). Prints the violations per rule; exit 1 when there are any.

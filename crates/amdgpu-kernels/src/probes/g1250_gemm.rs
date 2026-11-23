@@ -915,7 +915,7 @@ pub fn gemm_tdm_stage_f4_ring(name: &str, sh: F4Shape, coop: bool, grouped: bool
             if epi_rot_c {
                 assert!(ring.roles, "the rotating epilogue needs the wave roles (its regions are per role)");
                 // f32 epilogue: four 32-row band slices per role; bf16 (epilogue 3): one whole-tile slice per wave (two per role)
-                let (pw, nsl) = if epi == 3 || epi == 7 { ((wrows * epi_rs) as i64, 2u32) } else { (32 * epi_rs as i64, 4u32) };
+                let (pw, nsl) = if epi == 3 && name.contains("_hv") { (64 * 256, 4u32) } else if epi == 3 && (name.contains("_pad272") || name.contains("_pad272b")) { (64 * 272, 4u32) } else if epi == 3 || epi == 7 { ((wrows * epi_rs) as i64, 2u32) } else { (32 * epi_rs as i64, 4u32) };
                 epi_a = Some(lds.private_over_slots("EPIA", pw, nsl, &[(&ra, 1)]));
                 epi_b = Some(lds.private_over_slots("EPIB", pw, nsl, &[(&rb, 1)]));
             } else {
@@ -1578,6 +1578,149 @@ pub fn gemm_tdm_stage_f4_ring(name: &str, sh: F4Shape, coop: bool, grouped: bool
             if persistent {
                 b.wait_lds(0);
                 b.barrier();
+            }
+        } else if epi == 3 && name.contains("_hv") {
+            // `_hv`: the diagonal-rotation staging in TWO halves of 64 rows (two private slices of 16 KiB per wave): stage half 0, tensor-store it, stage half 1 while the first store drains, tensor-store it
+            // (the vendor's epilogue shape: 2 x [128 cvt, 32 ds_store_b128, wait, tensor store])
+            assert!(epi_rot_c && sh.tm == 4 && sh.tn == 8 && sh.bf16 && name.contains("_diag") && name.contains("_cw128"), "_hv: the carry epilogue, cw128 diag layout, 128 x 128 wave tiles, bf16");
+            let cb: i32 = 256;
+            let nm = if role == Role::A { "EPIA" } else { "EPIB" };
+            let epr = if role == Role::A { epi_a.as_ref().expect("EPIA") } else { epi_b.as_ref().expect("EPIB") };
+            let m64 = b.mul_i32(m, Opnd::I32(cb));
+            let rot = b.let_(Op::AndI32(Opnd::Val(m), Opnd::I32(7)));
+            let bits: Vec<ValueId> = (0..3).map(|bb| b.bind_i32(amdgpu_dsl::I32::c(0) - ((ev(rot) >> bb) & 1))).collect();
+            for half in 0..2i32 {
+                let key = b.bind_i32(ev(wsl) * 2 + half);
+                let wbh = b.bind_i32(epr.mine(key).base());
+                b.tile_produce(nm, Opnd::Val(key), Opnd::I32(0));
+                let lrow = b.add_i32(wbh, m64);
+                let addrs: Vec<ValueId> = (0..8i32)
+                    .map(|k| {
+                        let tt = b.bind_i32((ev(rot) + k) & 7);
+                        b.bind_i32(ev(lrow) + (((ev(tt) >> 1) << 6) + (ev(g) << 5) + ((ev(tt) & 1) << 4)))
+                    })
+                    .collect();
+                for jj in 0..4i32 {
+                    let j = half * 4 + jj;
+                    let mut ch: Vec<Vec<ValueId>> = (0..8i32)
+                        .map(|tt| {
+                            let (i, h) = (tt >> 1, tt & 1);
+                            let acc = body.acc[(i * sh.tn + j) as usize];
+                            (0..4i32)
+                                .map(|q| {
+                                    let x0 = b.frag_slice(Opnd::Var(acc), (h * 8 + 2 * q) as u8, 1);
+                                    let x1 = b.frag_slice(Opnd::Var(acc), (h * 8 + 2 * q + 1) as u8, 1);
+                                    let f0 = b.bitcast_f32(x0);
+                                    let f1 = b.bitcast_f32(x1);
+                                    b.let_(Op::CvtPkBf16F32(Opnd::Val(f0), Opnd::Val(f1)))
+                                })
+                                .collect()
+                        })
+                        .collect();
+                    for bb in 0..3usize {
+                        let sh_ = 1usize << bb;
+                        let prev = ch.clone();
+                        for tt in 0..8usize {
+                            for q in 0..4usize {
+                                ch[tt][q] = b.tri(amdgpu_dsl::TriOp::BfiB32, bits[bb], prev[(tt + sh_) % 8][q], prev[tt][q]);
+                            }
+                        }
+                    }
+                    for k in 0..8usize {
+                        let v4 = b.frag_cat(&ch[k].iter().map(|&x| Opnd::Val(x)).collect::<Vec<_>>());
+                        let a = b.bind_i32(ev(addrs[k]) + jj * 16 * cb);
+                        b.store_lds_b128(a, v4);
+                    }
+                }
+                b.tile_end();
+                b.wait_lds(0);
+                b.tile_consume(nm, Opnd::Val(key), Opnd::I32(0));
+                let r0 = b.mul_i32(wj, Opnd::I32(sh.tn * 16));
+                let r0 = b.add_i32(r0, row0);
+                let r0 = b.add_i32(r0, Opnd::I32(half * 64));
+                let c0 = b.mul_i32(wi, Opnd::I32(sh.tm * 32));
+                let c0 = b.add_i32(c0, col0);
+                let lin = b.mul_i32(r0, nn);
+                let lin = b.add_i32(lin, c0);
+                let org = b.let_(Op::ShlI32(Opnd::Val(lin), Opnd::I32(1)));
+                let org_s = b.let_(Op::ReadFirstLane(Opnd::Val(org)));
+                let lw_s = b.let_(Op::ReadFirstLane(Opnd::Val(wbh)));
+                let tile = TensorTile { data_size: 2, tensor_dim: [Opnd::I32(128), Opnd::I32(64)], stride0: Opnd::Val(nn), tile: [128, 64], pad: None, wg_mask: 0 };
+                let (g0, g1) = b.tensor_desc_2d(&tile, Opnd::Val(pc), Opnd::Val(org_s), Opnd::Val(lw_s));
+                if !name.contains("_nostore") {
+                    b.tensor_store_from_lds(Opnd::Val(g0), Opnd::Val(g1), None, amdgpu_dsl::TdmCpol::default());
+                }
+                b.tile_end();
+            }
+            if !ring.rcarry {
+                b.wait_tensor(0);
+                if persistent {
+                    b.wait_lds(0);
+                    b.barrier();
+                }
+            }
+        } else if epi == 3 && (name.contains("_pad272") || name.contains("_pad272b")) {
+            let padb = name.contains("_pad272b");
+            // the vendor's staging (static analysis of its epilogue: one address register, immediate offsets, 64 `ds_store_b128` per wave, no lane exchange): rows of 272 bytes (256 + 16 of padding, so the 16 rows of a
+            // block land on different 16-byte bank groups), the wave tile staged and stored in TWO halves of 64 rows (the first half drains while the second is staged), the tensor store with the same LDS
+            // padding the loads use (interval 64 dwords, 4 dwords of padding)
+            assert!(epi_rot_c && sh.tm == 4 && sh.tn == 8 && sh.bf16 && !name.contains("_diag"), "_pad272: the carry epilogue, 128 x 128 wave tiles, bf16");
+            let rowp: i32 = 272;
+            let nm = if role == Role::A { "EPIA" } else { "EPIB" };
+            let epr = if role == Role::A { epi_a.as_ref().expect("EPIA") } else { epi_b.as_ref().expect("EPIB") };
+            let g32 = b.let_(Op::ShlI32(Opnd::Val(g), Opnd::I32(5)));
+            let m_r = b.mul_i32(m, Opnd::I32(rowp));
+            for half in 0..2i32 {
+                let key = b.bind_i32(ev(wsl) * 2 + half);
+                let wbh = b.bind_i32(epr.mine(key).base());
+                b.tile_produce(nm, Opnd::Val(key), Opnd::I32(0));
+                let l0 = b.add_i32(wbh, m_r);
+                let l0 = b.add_i32(l0, g32);
+                for jj in 0..4i32 {
+                    let j = half * 4 + jj;
+                    for i in 0..sh.tm {
+                        let acc = body.acc[(i * sh.tn + j) as usize];
+                        for h in 0..2i32 {
+                            let mut parts: Vec<Opnd> = Vec::new();
+                            for q in 0..4i32 {
+                                let x0 = b.frag_slice(Opnd::Var(acc), (h * 8 + 2 * q) as u8, 1);
+                                let x1 = b.frag_slice(Opnd::Var(acc), (h * 8 + 2 * q + 1) as u8, 1);
+                                let f0 = b.bitcast_f32(x0);
+                                let f1 = b.bitcast_f32(x1);
+                                parts.push(Opnd::Val(b.let_(Op::CvtPkBf16F32(Opnd::Val(f0), Opnd::Val(f1)))));
+                            }
+                            let v4 = b.frag_cat(&parts);
+                            let addr = b.bind_i32(ev(l0) + (jj * 16 * rowp + i * 64 + (if padb { (i >> 1) * 8 } else { 0 }) + h * 16));
+                            b.store_lds_b128(addr, v4);
+                        }
+                    }
+                }
+                b.tile_end();
+                b.wait_lds(0);
+                b.tile_consume(nm, Opnd::Val(key), Opnd::I32(0));
+                let r0 = b.mul_i32(wj, Opnd::I32(sh.tn * 16));
+                let r0 = b.add_i32(r0, row0);
+                let r0 = b.add_i32(r0, Opnd::I32(half * 64));
+                let c0 = b.mul_i32(wi, Opnd::I32(sh.tm * 32));
+                let c0 = b.add_i32(c0, col0);
+                let lin = b.mul_i32(r0, nn);
+                let lin = b.add_i32(lin, c0);
+                let org = b.let_(Op::ShlI32(Opnd::Val(lin), Opnd::I32(1)));
+                let org_s = b.let_(Op::ReadFirstLane(Opnd::Val(org)));
+                let lw_s = b.let_(Op::ReadFirstLane(Opnd::Val(wbh)));
+                let tile = TensorTile { data_size: 2, tensor_dim: [Opnd::I32(128), Opnd::I32(64)], stride0: Opnd::Val(nn), tile: [128, 64], pad: Some(if padb { (32, 2) } else { (64, 4) }), wg_mask: 0 };
+                let (g0, g1) = b.tensor_desc_2d(&tile, Opnd::Val(pc), Opnd::Val(org_s), Opnd::Val(lw_s));
+                if !name.contains("_nostore") {
+                    b.tensor_store_from_lds(Opnd::Val(g0), Opnd::Val(g1), None, amdgpu_dsl::TdmCpol::default());
+                }
+                b.tile_end();
+            }
+            if !ring.rcarry {
+                b.wait_tensor(0);
+                if persistent {
+                    b.wait_lds(0);
+                    b.barrier();
+                }
             }
         } else if epi == 3 {
             // the staged bf16 epilogue: the lane's 16 contiguous columns of a row go to LDS as two 16-byte stores into 64-byte-wide column chunks (one per 32 columns), which the tensor store

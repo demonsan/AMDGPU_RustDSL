@@ -2,4 +2,4 @@
 
 pub mod enc;
 pub mod tables;
-pub use enc::{encode_line, encode_text};
+pub use enc::{encode_line, encode_text, label_offsets};
