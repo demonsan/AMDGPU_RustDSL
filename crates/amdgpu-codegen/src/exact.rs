@@ -283,6 +283,18 @@ pub fn check_registers_with(m: &MFunction, a: &crate::regalloc::Alloc, entry: &[
                     reads.retain(|x| !dst.contains(&(x / 2)));
                 }
             }
+            // a value pinned to SCC / VCC (an author's raw instruction whose result is its condition, e.g. the borrow of
+            // `s_sub_co_ci_u32` read by a following `s_cselect`) writes that special register itself: the implicit SCC / VCC
+            // contents it replaces are not clobbered by it, they are overwritten
+            if let Some(d) = i.dst {
+                if a.scalar.get(d as usize).copied().unwrap_or(false) {
+                    match a.phys.get(d as usize).copied() {
+                        Some(p) if p == crate::mir::SCC_PIN => writes.extend([u32::MAX - 3, u32::MAX - 2]),
+                        Some(p) if p == crate::mir::VCC_PIN => writes.extend([u32::MAX - 1, u32::MAX]),
+                        _ => {}
+                    }
+                }
+            }
             (reads, writes)
         }).collect())
         .collect();
