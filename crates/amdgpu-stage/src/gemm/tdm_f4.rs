@@ -160,6 +160,8 @@ pub struct TdmF4Body {
     /// A and B pre-shuffled in 16 x 16-byte tiles (host `BPRESHUF=3`, the vendor's ABpreShuffle layout): memory [row group g][K chunk c][row r][16 bytes], a stage slice = ONE contiguous run per group
     /// (4096 bytes for 512 K): long tensor rows, and the fragment loads (lane m reads the 16 bytes of row m of a chunk) are bank-conflict free with NO row padding
     pub pre3: bool,
+    /// `pre3` for the B ring too (false with `b_rowmajor`: only the A ring is in 16 x 16-byte tiles)
+    pub pre3b: bool,
     /// cache-policy `th` of the operand loads and of the scale loads (0 = default; the vendor kernel uses 2 and 5 on its two kinds of loads)
     pub th_data: u8,
     /// ROW1 scale packing (`matrix_b_scale:MATRIX_SCALE_ROW1`): ONE B-scale VGPR per PAIR of B fragments (lanes 0 .. 15 = the scales of fragment 2 p, lanes 16 .. 31 those of fragment 2 p + 1): half the B-scale loads and registers;
@@ -279,13 +281,14 @@ impl TdmF4Body {
         let kb = b.bind_i32(key0.clone().lshr(1));
         // the scales' K byte offset: K / 32 bytes per row, or (preshuffled) K / 128 tiles of 128 bytes = K bytes
         let ks = if self.scale_shuf { b.bind_i32(key0.clone()) } else { b.bind_i32(key0.clone().lshr(5)) };
-        let kb = if self.pre3 { b.let_(Op::ShlI32(Opnd::Val(kb), Opnd::I32(4))) } else { kb };
+        let kb_a = if self.pre3 { b.let_(Op::ShlI32(Opnd::Val(kb), Opnd::I32(4))) } else { kb };
+        let kb_b = if self.pre3 && self.pre3b { kb_a } else { kb };
         // only the descriptors this role issues (the other role's four scalar descriptor builds were dead code that the scalar pipeline kept)
         let (ra, rb, rsa, rsb) = (self.a.at(slot), self.b.at(slot), self.sa.at(slot), self.sb.at(slot));
         let lds = |b: &mut FnBuilder, r: &amdgpu_tile::shared::SlotRef<'_>| Opnd::Val(b.bind_i32(r.base()));
         let wl = self.wl;
         let g0a = if do_a {
-            let oa = b.add_i32(self.a_org, kb);
+            let oa = b.add_i32(self.a_org, kb_a);
             let la = lds(b, &ra);
             let la = Opnd::Val(b.add_i32(la, wl[0]));
             Some(tdm_group0(b, self.pa, oa, la))
@@ -293,7 +296,7 @@ impl TdmF4Body {
             None
         };
         let g0b = if do_b {
-            let ob = b.add_i32(self.b_org, kb);
+            let ob = b.add_i32(self.b_org, kb_b);
             let lb = lds(b, &rb);
             let lb = Opnd::Val(b.add_i32(lb, wl[1]));
             Some(tdm_group0(b, self.pb, ob, lb))
@@ -354,6 +357,7 @@ impl TdmF4Body {
         let (arow, brow) = (64 * sh.ks + self.row_pad, 64 * sh.ks + self.row_pad);
         let srow_bytes = 4 * sh.ks;
         let (perm_c, scale_shuf_c, pre3_c, row1_c) = (self.perm, self.scale_shuf, self.pre3, self.row1);
+        let pre3b_c = self.pre3 && self.pre3b;
         let (abase, bbase, sabase, sbbase) = (self.abase, self.bbase, self.sabase, self.sbbase);
         let (a_s, b_s, sa_s, sb_s) = (self.a.clone(), self.b.clone(), self.sa.clone(), self.sb.clone());
         let slot_bases = self.slot_bases.clone();
@@ -418,7 +422,7 @@ impl TdmF4Body {
                     pd.psa.push(Opnd::Val(b.load_lds_b32(addr)));
                 }),
                 It::B(j, piece) => rb.read(b, |b| {
-                    let addr = b.bind_i32((match sbs { Some(v) => ev(v[1]), None => rb.base() + ev(bbase) }) + (if pre3_c { j * (1024 * sh.ks) + s * 1024 + piece * 512 } else { j * 16 * brow + s * 64 + piece * 32 }));
+                    let addr = b.bind_i32((match sbs { Some(v) => ev(v[1]), None => rb.base() + ev(bbase) }) + (if pre3b_c { j * (1024 * sh.ks) + s * 1024 + piece * 512 } else { j * 16 * brow + s * 64 + piece * 32 }));
                     pd.pb[j as usize].push(Opnd::Val(b.load_lds_b128(addr)));
                 }),
                 It::Sb(p) => rsb.read(b, |b| {

@@ -509,7 +509,7 @@ pub fn gemm_tdm_stage_f4_skinny(name: &str) -> Function {
 pub fn gemm_tdm_stage_f4_256x256_ks1_cluster(name: &str) -> Function {
     let ks: i32 = if name.contains("_ks2_s") { 2 } else { 1 };
     let slots: u8 = name.split(if ks == 2 { "_ks2_s" } else { "_ks1_s" }).nth(1).and_then(|r| r.chars().next()).and_then(|c| c.to_digit(10)).unwrap_or(5) as u8;
-    gemm_tdm_stage_f4_ring(name, F4Shape { wm: 2, wn: 2, tm: 4, tn: 8, ks, relax: name.contains("_relax"), cx: 4, cy: 4, bf16: name.contains("_bf16"), lock: true, split: name.contains("_split") }, true, false, false, true, RingOpts { slots, epilogue_lds: if name.contains("_bf16") { 3 } else { 2 }, swap: name.contains("_bf16"), preshuf: name.contains("_bf16"), roles: true, persistent: name.contains("_persist") || name.contains("_rcarry") || name.contains("_vcarry") || name.contains("_vfour"), carry: name.contains("_rcarry") || name.contains("_vcarry") || name.contains("_vfour"), rcarry: name.contains("_rcarry") || name.contains("_vcarry") || name.contains("_vfour"), epi_rot: name.contains("_vcarry") || name.contains("_vnocarry"), lazy: name.contains("_rcarry"), tstamps: name.ends_with("_tst"), scale_shuf: name.contains("_sshuf"), pre3: name.contains("_pre3"), stamps: name.ends_with("_stamps"), ..RingOpts::default() })
+    gemm_tdm_stage_f4_ring(name, F4Shape { wm: 2, wn: 2, tm: 4, tn: 8, ks, relax: name.contains("_relax"), cx: 4, cy: 4, bf16: name.contains("_bf16"), lock: true, split: name.contains("_split") }, true, false, false, true, RingOpts { slots, epilogue_lds: if name.contains("_bf16") { 3 } else { 2 }, swap: name.contains("_bf16"), preshuf: name.contains("_bf16"), roles: true, persistent: name.contains("_persist") || name.contains("_rcarry") || name.contains("_vcarry") || name.contains("_vfour"), carry: name.contains("_rcarry") || name.contains("_vcarry") || name.contains("_vfour"), rcarry: name.contains("_rcarry") || name.contains("_vcarry") || name.contains("_vfour"), epi_rot: name.contains("_vcarry") || name.contains("_vnocarry"), lazy: name.contains("_rcarry"), b_rowmajor: name.contains("_brm"), tstamps: name.ends_with("_tst"), scale_shuf: name.contains("_sshuf"), pre3: name.contains("_pre3"), stamps: name.ends_with("_stamps"), ..RingOpts::default() })
 }
 
 /// The ks 4 two-slot tile in a lockstep multicast cluster of `cx` x `cy` workgroups (one cluster barrier per 512 K).
@@ -673,6 +673,8 @@ pub struct RingOpts {
     pub row1: bool,
     /// A and B pre-shuffled in 16 x 16-byte tiles (host `BPRESHUF=3`; metadata `.amdc_b_preshuffle: 3`): see `TdmF4Body::pre3`
     pub pre3: bool,
+    /// `b_rowmajor` (with `pre3`): the B RING (in the swapped bf16 kernels the activations) keeps the row-major padded layout, only the A ring (the weights) is in 16 x 16-byte tiles (host `BPRESHUF=5`)
+    pub b_rowmajor: bool,
     /// the multi-stage carry of the R-slot cross-stage kernels (`slots - 1` stages of the next tile in flight at the back edge, dedicated bf16 staging region, stores drained behind the next tile): see `Pipeline::carry`
     pub rcarry: bool,
     /// direct bf16 stores from the registers (no LDS staging, no tensor store) with the column-contiguous pre-shuffle (`BPRESHUF=2`): within every 128-row group of B the (block, lane-group) order is exchanged so that
@@ -725,7 +727,7 @@ impl RingOpts {
 
 impl Default for RingOpts {
     fn default() -> Self {
-        RingOpts { slots: SLOTS as u8, roles: false, persistent: false, scale_shuf: false, rcarry: false, epilogue_lds: 0, swizzle: 0, lazy: false, iprefetch: 0, stamps: false, swap: false, preshuf: false, row1: false, pre3: false, dstore: false, stagger: 0, wave_order: 0, ovl: 0, ovl_burst: false, epi_bands: 0, nopf: false, hoist: false, nowin: false, ahead2: false, pitch: false, racompact: false, lds_pad: 0, carry: false, epi_rot: false, tstamps: false, splitk: 0 }
+        RingOpts { slots: SLOTS as u8, roles: false, persistent: false, scale_shuf: false, rcarry: false, epilogue_lds: 0, swizzle: 0, lazy: false, iprefetch: 0, stamps: false, swap: false, preshuf: false, row1: false, pre3: false, b_rowmajor: false, dstore: false, stagger: 0, wave_order: 0, ovl: 0, ovl_burst: false, epi_bands: 0, nopf: false, hoist: false, nowin: false, ahead2: false, pitch: false, racompact: false, lds_pad: 0, carry: false, epi_rot: false, tstamps: false, splitk: 0 }
     }
 }
 
@@ -765,8 +767,10 @@ pub fn gemm_tdm_stage_f4_ring(name: &str, sh: F4Shape, coop: bool, grouped: bool
     // the output tile: the swap mode reads the B matrix as the A operand, so its tile is bn rows (M) by bm columns (N)
     let (tile_m, tile_n) = if ring.swap { (bn, bm) } else { (bm, bn) };
     // A / B rows in LDS: 64 ks bytes + the TDM padding (`pad`: planner-chosen, conflict-free fragment reads)
-    let row_pad = if ring.pre3 { 0 } else if pad { if ring.perm() { f4_row_pad_perm(sh.ks) } else { f4_row_pad(sh.ks) } } else { 0 };
-    let row_l = 64 * sh.ks + row_pad;
+    let row_pad_plain = if pad { if ring.perm() { f4_row_pad_perm(sh.ks) } else { f4_row_pad(sh.ks) } } else { 0 };
+    let row_pad = if ring.pre3 && !ring.b_rowmajor { 0 } else { row_pad_plain };   // the B ring's row padding (`b_rowmajor`: the A ring is in tiles, the B ring keeps its pad)
+    let row_l = 64 * sh.ks + if ring.pre3 { 0 } else { row_pad };   // the A ring's row length
+    let row_l_b = 64 * sh.ks + row_pad;
     let mut b = FnBuilder::new(name, (sh.waves() * 32) as u32);
     for (i, n) in ["a", "b", "sa", "sb", "c"].iter().enumerate() {
         b.arg(n, DType::Ptr, 8 * i as u32, 8);
@@ -884,9 +888,9 @@ pub fn gemm_tdm_stage_f4_ring(name: &str, sh: F4Shape, coop: bool, grouped: bool
     let sega = name.contains("_sega");   // the A ring starts at 30,720: its two row halves (A_0 | A_1 of slot 0) straddle the 64 KiB segment boundary exactly (A_0 in segment 0, A_1 in segment 1)
     let segs = name.contains("_segs");
     let (ra, rb, rsa, rsb) = if segs {
-        let slot_bytes = ((bm + bn) * row_l + (bm + bn) * 4 * sh.ks) as i64;
+        let slot_bytes = (bm * row_l + bn * row_l_b + (bm + bn) * 4 * sh.ks) as i64;
         assert!(slot_bytes <= 163840, "_segs: a slot must fit in 160 KiB");
-        let [ra, rb, rsa, rsb, _pad] = lds.ring_group(ring.slots as u32, [("A", (bm * row_l) as i64, Layout::Linear), ("B", (bn * row_l) as i64, Layout::Linear), ("SA", (bm * 4 * sh.ks) as i64, Layout::Linear), ("SB", (bn * 4 * sh.ks) as i64, Layout::Linear), ("SEGPAD", 163840 - slot_bytes, Layout::Linear)]);
+        let [ra, rb, rsa, rsb, _pad] = lds.ring_group(ring.slots as u32, [("A", (bm * row_l) as i64, Layout::Linear), ("B", (bn * row_l_b) as i64, Layout::Linear), ("SA", (bm * 4 * sh.ks) as i64, Layout::Linear), ("SB", (bn * 4 * sh.ks) as i64, Layout::Linear), ("SEGPAD", 163840 - slot_bytes, Layout::Linear)]);
         (ra, rb, rsa, rsb)
     } else if segb || sega {
         let lead: i64 = if sega { 30720 } else { 0 };
@@ -899,17 +903,17 @@ pub fn gemm_tdm_stage_f4_ring(name: &str, sh: F4Shape, coop: bool, grouped: bool
             assert!(a_bytes <= 163840, "_segb: the A ring must fit in 160 KiB");
             let _ = lds.ring("SEGPAD", 163840 - a_bytes, 1, Layout::Linear);
         }
-        let rb = lds.ring("B", (bn * row_l) as i64, ring.slots as u32, Layout::Linear);
+        let rb = lds.ring("B", (bn * row_l_b) as i64, ring.slots as u32, Layout::Linear);
         let rsa = lds.ring("SA", (bm * 4 * sh.ks) as i64, ring.slots as u32, Layout::Linear);
         let rsb = lds.ring("SB", (bn * 4 * sh.ks) as i64, ring.slots as u32, Layout::Linear);
         (ra, rb, rsa, rsb)
     } else if grouped {
-        let [ra, rb, rsa, rsb] = lds.ring_group(ring.slots as u32, [("A", (bm * row_l) as i64, Layout::Linear), ("B", (bn * row_l) as i64, Layout::Linear), ("SA", (bm * 4 * sh.ks) as i64, Layout::Linear), ("SB", (bn * 4 * sh.ks) as i64, Layout::Linear)]);
+        let [ra, rb, rsa, rsb] = lds.ring_group(ring.slots as u32, [("A", (bm * row_l) as i64, Layout::Linear), ("B", (bn * row_l_b) as i64, Layout::Linear), ("SA", (bm * 4 * sh.ks) as i64, Layout::Linear), ("SB", (bn * 4 * sh.ks) as i64, Layout::Linear)]);
         (ra, rb, rsa, rsb)
     } else {
         (
             lds.ring("A", (bm * row_l) as i64, ring.slots as u32, Layout::Linear),
-            lds.ring("B", (bn * row_l) as i64, ring.slots as u32, Layout::Linear),
+            lds.ring("B", (bn * row_l_b) as i64, ring.slots as u32, Layout::Linear),
             lds.ring("SA", (bm * 4 * sh.ks) as i64, ring.slots as u32, Layout::Linear),
             lds.ring("SB", (bn * 4 * sh.ks) as i64, ring.slots as u32, Layout::Linear),
         )
@@ -929,7 +933,7 @@ pub fn gemm_tdm_stage_f4_ring(name: &str, sh: F4Shape, coop: bool, grouped: bool
     // so its staging rows are unpadded)
     let epi_rs = if epi == 3 || epi == 4 || epi == 5 || epi == 6 || epi == 7 { wcols * 2 } else if epi == 2 { wcols * 4 } else { wcols * 4 + 16 };
     if epi > 0 {
-        let ring_bytes = ring.slots as i64 * ((bm * row_l + bn * row_l + bm * 4 * sh.ks + bn * 4 * sh.ks) as i64);
+        let ring_bytes = ring.slots as i64 * ((bm * row_l + bn * row_l_b + bm * 4 * sh.ks + bn * 4 * sh.ks) as i64);
         let need = (sh.waves() * wrows * epi_rs) as i64;
         if ring.lds_pad > 0 {
             let _ = lds.ring("PADLDS", ring.lds_pad as i64, 1, Layout::Linear);
@@ -957,7 +961,7 @@ pub fn gemm_tdm_stage_f4_ring(name: &str, sh: F4Shape, coop: bool, grouped: bool
                     epi_b = Some(lds.private_over_slots("EPIB", pw, nsl, &[(&rb, 1)]));
                 }
             } else if name.contains("_vchunk") {
-                epi_c = Some(lds.private("EPIC", 16 * 272, 8, &[]));
+                epi_c = Some(if name.contains("_vchunk2") { lds.private("EPIC", 16 * 144, 12, &[]) } else { lds.private("EPIC", 16 * 272, 8, &[]) });
             } else {
                 // rcarry: a DEDICATED staging region (no overlay: the ring holds the carried stages)
                 let mut ov: Vec<&amdgpu_tile::shared::Shared> = if ring.rcarry { Vec::new() } else { vec![&ra, &rb, &rsa, &rsb] };
@@ -1178,7 +1182,7 @@ pub fn gemm_tdm_stage_f4_ring(name: &str, sh: F4Shape, coop: bool, grouped: bool
     };
     let wl = [
         b.mul_i32(rowa_w, Opnd::I32(row_l)),
-        b.mul_i32(rowb_w, Opnd::I32(row_l)),
+        b.mul_i32(rowb_w, Opnd::I32(row_l_b)),
         b.mul_i32(rowa_w, Opnd::I32(4 * sh.ks)),
         b.mul_i32(rowb_w, Opnd::I32(4 * sh.ks)),
     ];
@@ -1210,9 +1214,9 @@ pub fn gemm_tdm_stage_f4_ring(name: &str, sh: F4Shape, coop: bool, grouped: bool
     };
     let b_row = b.let_(Op::MulI32(Opnd::Val(wj), Opnd::I32(sh.tn * 16)));
     let b_row_m = b.add_i32(b_row, m);
-    let bbase = b.mul_i32(b_row_m, Opnd::I32(row_l));
+    let bbase = b.mul_i32(b_row_m, Opnd::I32(row_l_b));
     let bbase = b.add_i32(bbase, h16);
-    let bbase = if ring.pre3 {
+    let bbase = if ring.pre3 && !ring.b_rowmajor {
         let gb = b.mul_i32(wj, Opnd::I32(sh.tn * 1024 * sh.ks));
         let m16 = b.let_(Op::ShlI32(Opnd::Val(m), Opnd::I32(4)));
         let g256 = b.let_(Op::ShlI32(Opnd::Val(g), Opnd::I32(8)));
@@ -1278,7 +1282,14 @@ pub fn gemm_tdm_stage_f4_ring(name: &str, sh: F4Shape, coop: bool, grouped: bool
     let (mask_row, mask_col) = if ring.swap { (mask_col, mask_row) } else { (mask_row, mask_col) };
     let k128 = b.let_(Op::LshrI32(Opnd::Val(kk), Opnd::I32(7)));
     let rpad = (row_pad > 0).then(|| ((16 * sh.ks) as u16, (row_pad / 4) as u16));
-    let (g1a, g1b) = if ring.pre3 {
+    let (g1a, g1b) = if ring.pre3 && ring.b_rowmajor {
+        let p16 = b.mul_i32(pitch, Opnd::I32(16));
+        let slice = 64 * sh.ks * 16;
+        (
+            g1(&mut b, pa, a_org, 1, Opnd::I32(slice), rpa / 16, Opnd::Val(p16), slice as u16, mask_row, None),
+            g1(&mut b, pb, b_org, 1, Opnd::I32(64 * sh.ks), rpb, Opnd::Val(pitch), (64 * sh.ks) as u16, mask_col, rpad),
+        )
+    } else if ring.pre3 {
         // 16-row groups: one tensor row = the 4096 bytes of a stage slice of a group (16 rows x 16 chunks x 16 bytes), the stride between groups 16 pitches
         let p16 = b.mul_i32(pitch, Opnd::I32(16));
         let slice = 64 * sh.ks * 16;
@@ -1388,7 +1399,7 @@ pub fn gemm_tdm_stage_f4_ring(name: &str, sh: F4Shape, coop: bool, grouped: bool
 
     let ovl_ctx = ovl_vars.as_ref().map(|(hp, ptrs, prev)| amdgpu_stage::gemm::tdm_f4::Ovl { ptrs: ptrs.clone(), hp: *hp, prev: prev.clone(), groups: ring.ovl as i32 / 2, burst: ring.ovl_burst });
     let mut emit = |b: &mut FnBuilder, role: Role| {
-        let mut body = TdmF4Body { sh, a: ra.clone(), b: rb.clone(), sa: rsa.clone(), sb: rsb.clone(), pa, pb, psa, psb, a_org, b_org, sa_org, sb_org, g1a, g1b, g1sa, g1sb, abase, bbase, sabase, sbbase, wl, acc: Vec::new(), steady: false, leader, depth: 3, roles: ring.roles, stamps: ring.stamps, nopf: ring.nopf, hoist: ring.hoist, nowin: ring.nowin, ahead2: ring.ahead2, defer: name.contains("_defer"), pending: None, dov: name.contains("_dov"), pre3: ring.pre3, row1: ring.row1, xpipe: name.contains("_xpipe"), xbub: name.contains("_xbub"), spread: name.contains("_spread"), spread_ord: name.contains("_spreadord"), vloop: name.contains("_vloop"), vipf: name.contains("_vipf"), vnocarry2: name.contains("_vnocarry2"), vfour: name.contains("_vfour"), rcarry: ring.rcarry, xnocopy: name.contains("_xnocopy"), xnowmma: name.contains("_xnowmma"), xnoload: name.contains("_xnoload"), xpair: name.contains("_xpipe2"), xpar: 2, xnext: Vec::new(), xvars: Vec::new(), noscale: name.contains("_noscale"), wsc: name.contains("_wsc"), krot: None, th_data: name_th(name).0, th_scale: name_th(name).1, wmma_order: if name.contains("_ord1") { 1 } else if name.contains("_ord2") { 2 } else { 0 }, dov_stores: if name.contains("_bf16") { 128 / (if name.contains("_cw128") { 128 } else if name.contains("_cw64") { 64 } else { 32 }) } else { sh.tm }, first_win: None, slot_bases: Vec::new(), ovl: ovl_ctx.clone(), pc_c: pc, perm: ring.perm(), stamp_vars: Vec::new(), st_t1: None, st_t2: None, carry: ring.carry, first_tile: first_cond, next_orgs: carry_next, next_live: next_live_c, row_pad, scale_shuf: ring.scale_shuf };
+        let mut body = TdmF4Body { sh, a: ra.clone(), b: rb.clone(), sa: rsa.clone(), sb: rsb.clone(), pa, pb, psa, psb, a_org, b_org, sa_org, sb_org, g1a, g1b, g1sa, g1sb, abase, bbase, sabase, sbbase, wl, acc: Vec::new(), steady: false, leader, depth: 3, roles: ring.roles, stamps: ring.stamps, nopf: ring.nopf, hoist: ring.hoist, nowin: ring.nowin, ahead2: ring.ahead2, defer: name.contains("_defer"), pending: None, dov: name.contains("_dov"), pre3: ring.pre3, pre3b: ring.pre3 && !ring.b_rowmajor, row1: ring.row1, xpipe: name.contains("_xpipe"), xbub: name.contains("_xbub"), spread: name.contains("_spread"), spread_ord: name.contains("_spreadord"), vloop: name.contains("_vloop"), vipf: name.contains("_vipf"), vnocarry2: name.contains("_vnocarry2"), vfour: name.contains("_vfour"), rcarry: ring.rcarry, xnocopy: name.contains("_xnocopy"), xnowmma: name.contains("_xnowmma"), xnoload: name.contains("_xnoload"), xpair: name.contains("_xpipe2"), xpar: 2, xnext: Vec::new(), xvars: Vec::new(), noscale: name.contains("_noscale"), wsc: name.contains("_wsc"), krot: None, th_data: name_th(name).0, th_scale: name_th(name).1, wmma_order: if name.contains("_ord1") { 1 } else if name.contains("_ord2") { 2 } else { 0 }, dov_stores: if name.contains("_bf16") { 128 / (if name.contains("_cw128") { 128 } else if name.contains("_cw64") { 64 } else { 32 }) } else { sh.tm }, first_win: None, slot_bases: Vec::new(), ovl: ovl_ctx.clone(), pc_c: pc, perm: ring.perm(), stamp_vars: Vec::new(), st_t1: None, st_t2: None, carry: ring.carry, first_tile: first_cond, next_orgs: carry_next, next_live: next_live_c, row_pad, scale_shuf: ring.scale_shuf };
         if name.contains("_krot") && clustered {
             // per-cluster K start: cid = (3 x cluster column + cluster row) & 3, rot = cid x (K / 2048) x 512 K elements (a whole number of 512-K slots below K)
             let (cxid, cyid) = cl_ids.expect("cluster ids");
@@ -1574,7 +1585,7 @@ pub fn gemm_tdm_stage_f4_ring(name: &str, sh: F4Shape, coop: bool, grouped: bool
             // bf16 staging in a region of its own (behind the ring): wait for the previous tile's tensor stores (they read it), pack and write 16-byte pieces into 64-byte-wide column chunks
             // of 96 rows (one chunk per 32 columns), issue the four tensor stores and go on: the next tile's prologue overlaps their drain
             b.wait_tensor(0);
-            let ring_bytes_c = ring.slots as i32 * (bm * row_l + bn * row_l + bm * 4 * sh.ks + bn * 4 * sh.ks);
+            let ring_bytes_c = ring.slots as i32 * (bm * row_l + bn * row_l_b + bm * 4 * sh.ks + bn * 4 * sh.ks);
             let (nrows, chunk) = (sh.tn * 16, sh.tn * 16 * 64);
             let wsz = chunk * sh.tm;
             let wbase = b.mul_i32(wid, Opnd::I32(wsz));
@@ -1619,6 +1630,68 @@ pub fn gemm_tdm_stage_f4_ring(name: &str, sh: F4Shape, coop: bool, grouped: bool
                 b.tensor_store_from_lds(Opnd::Val(g0), Opnd::Val(g1), None, amdgpu_dsl::TdmCpol::default());
             }
             // (no wait here: the stores drain behind the next tile's prologue; the next epilogue waits before it rewrites the staging, the kernel drains after the tile loop)
+            if persistent {
+                b.wait_lds(0);
+                b.barrier();
+            }
+        } else if epi == 3 && name.contains("_vchunk2") {
+            // dedicated staging, half-j-block chunks: one j-block x half of the wave tile's columns = 16 rows x 128 bytes at the pitch 144 (128 + 16: conflict-free, an odd multiple of 16 B), THREE buffers per wave;
+            // chunk c (j = c / 2, half = c % 2) in buffer c % 3; the store of chunk c - 3 (the oldest of the wave's three outstanding stores) is retired by `tensorcnt 2` before its buffer is restaged
+            assert!(sh.tm == 4 && sh.tn == 8 && sh.bf16 && !name.contains("_diag"), "_vchunk2: 128 x 128 wave tiles, bf16");
+            let rowp: i32 = 144;
+            let epc = epi_c.as_ref().expect("EPIC");
+            let roff: i32 = if role == Role::A { 0 } else { 2 };
+            let g32 = b.let_(Op::ShlI32(Opnd::Val(g), Opnd::I32(5)));
+            let m_r = b.mul_i32(m, Opnd::I32(rowp));
+            let nn2 = b.mul_i32(nn, Opnd::I32(2));
+            for c in 0..16i32 {
+                if c >= 3 {
+                    b.wait_tensor(2);
+                }
+                let (jb, hf) = (c >> 1, c & 1);
+                let key = b.bind_i32((ev(wsl) + roff) * 3 + (c % 3));
+                let wbh = b.bind_i32(epc.mine(key).base());
+                b.tile_produce("EPIC", Opnd::Val(key), Opnd::I32(c / 3));
+                let l0 = b.add_i32(wbh, m_r);
+                let l0 = b.add_i32(l0, g32);
+                for i2 in 0..2i32 {
+                    let i = hf * 2 + i2;
+                    let acc = body.acc[(i * sh.tn + jb) as usize];
+                    for h in 0..2i32 {
+                        let mut parts: Vec<Opnd> = Vec::new();
+                        for q in 0..4i32 {
+                            let x0 = b.frag_slice(Opnd::Var(acc), (h * 8 + 2 * q) as u8, 1);
+                            let x1 = b.frag_slice(Opnd::Var(acc), (h * 8 + 2 * q + 1) as u8, 1);
+                            let f0 = b.bitcast_f32(x0);
+                            let f1 = b.bitcast_f32(x1);
+                            parts.push(Opnd::Val(b.let_(Op::CvtPkBf16F32(Opnd::Val(f0), Opnd::Val(f1)))));
+                        }
+                        let v4 = b.frag_cat(&parts);
+                        let addr = b.bind_i32(ev(l0) + (i2 * 64 + h * 16));
+                        b.store_lds_b128(addr, v4);
+                    }
+                }
+                b.tile_end();
+                b.wait_lds(0);
+                b.tile_consume("EPIC", Opnd::Val(key), Opnd::I32(c / 3));
+                let r0 = b.mul_i32(wj, Opnd::I32(sh.tn * 16));
+                let r0 = b.add_i32(r0, row0);
+                let r0 = b.add_i32(r0, Opnd::I32(jb * 16));
+                let c0 = b.mul_i32(wi, Opnd::I32(sh.tm * 32));
+                let c0 = b.add_i32(c0, col0);
+                let c0 = b.add_i32(c0, Opnd::I32(hf * 64));
+                let lin = b.mul_i32(r0, nn);
+                let lin = b.add_i32(lin, c0);
+                let org = b.let_(Op::ShlI32(Opnd::Val(lin), Opnd::I32(1)));
+                let org_s = b.let_(Op::ReadFirstLane(Opnd::Val(org)));
+                let lw_s = b.let_(Op::ReadFirstLane(Opnd::Val(wbh)));
+                let tile = TensorTile { data_size: 1, tensor_dim: [Opnd::I32(128), Opnd::I32(16)], stride0: Opnd::Val(nn2), tile: [144, 16], pad: None, wg_mask: 0 };
+                let (g0, g1) = b.tensor_desc_2d(&tile, Opnd::Val(pc), Opnd::Val(org_s), Opnd::Val(lw_s));
+                if !name.contains("_nostore") {
+                    b.tensor_store_from_lds(Opnd::Val(g0), Opnd::Val(g1), None, amdgpu_dsl::TdmCpol::default());
+                }
+                b.tile_end();
+            }
             if persistent {
                 b.wait_lds(0);
                 b.barrier();
@@ -2095,7 +2168,7 @@ pub fn gemm_tdm_stage_f4_ring(name: &str, sh: F4Shape, coop: bool, grouped: bool
                 let a1 = ra.at(&SlotIdx::new(1, 1)).base();
                 let b1 = rb.at(&SlotIdx::new(1, 1)).base();
                 let per_wave = if epi == 7 { wrows * epi_rs } else { 2 * 32 * epi_rs };   // epilogue 7: one whole bf16 wave tile per wave; else two f32 bands
-                assert!(2 * per_wave <= bm * row_l && 2 * per_wave <= bn * row_l, "carry: four waves x their staging fit the slot's A and B regions");
+                assert!(2 * per_wave <= bm * row_l && 2 * per_wave <= bn * row_l_b, "carry: four waves x their staging fit the slot's A and B regions");
                 b.bind_i32(ev(wid).lt(2).select_i32(a1, b1) + ((ev(wid) & 1) * per_wave))
             } else {
                 b.mul_i32(wid, Opnd::I32(wrows * epi_rs))
@@ -2540,7 +2613,9 @@ for q in 0..8i32 {
     if ring.scale_shuf {
         f.kd.push(("scale_preshuffle".into(), 1));   // the E8M0 scales of A and B in the aiter layout [rows / 32][K / 128][32 rows][4 bytes] (host SCALE_SHUF=1): a launch with row-major scales is refused
     }
-    if ring.pre3 && ring.preshuf {
+    if ring.pre3 && ring.preshuf && ring.b_rowmajor {
+        f.kd.push(("b_preshuffle".into(), 5));   // 5 = 4 with a row-major B RING (the swapped bf16 kernels: the activations stay row-major, the weights are 1 + 3: rows 3 / 4 exchanged, then 16 x 16-byte tiles)
+    } else if ring.pre3 && ring.preshuf {
         f.kd.push(("b_preshuffle".into(), 4));   // 4 = 1 + 3: B rows 3 / 4 exchanged (the swapped-operand bf16 epilogue), then A and B in 16 x 16-byte tiles
     } else if ring.pre3 {
         f.kd.push(("b_preshuffle".into(), 3));   // A and B in 16 x 16-byte tiles (the vendor's ABpreShuffle layout)
