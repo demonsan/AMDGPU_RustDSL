@@ -65,16 +65,24 @@ fn loop_heads(lines: &[&str]) -> Vec<usize> {
     heads.into_iter().collect()
 }
 
-/// `s_nop 0` padding of `pads` = (loop-head index, bytes) before those loop heads.
-pub fn loop_pad(asm: &str, pads: &[(usize, usize)]) -> String {
+/// `s_nop 0` padding of `pads` = (loop-head index, bytes, jumped over) before those loop heads.
+pub fn loop_pad(asm: &str, pads: &[(usize, usize, bool)]) -> String {
     let lines: Vec<&str> = asm.lines().collect();
     let heads = loop_heads(&lines);
     let mut out = String::with_capacity(asm.len() + 64);
     for (i, l) in lines.iter().enumerate() {
         if let Some(k) = heads.iter().position(|&h| h == i) {
-            for &(_, p) in pads.iter().filter(|(j, _)| *j == k) {
-                for _ in 0..p / 4 {
+            for &(_, p, jump) in pads.iter().filter(|(j, _, _)| *j == k) {
+                // (the jump itself is 4 bytes of the padding)
+                let n = if jump { p.saturating_sub(4) / 4 } else { p / 4 };
+                if jump {
+                    out.push_str(&format!("    s_branch .Lpad{k}\n"));
+                }
+                for _ in 0..n {
                     out.push_str("    s_nop 0\n");
+                }
+                if jump {
+                    out.push_str(&format!(".Lpad{k}:\n"));
                 }
             }
         }
@@ -430,7 +438,15 @@ pub fn emit_kd(m: &MFunction, a: &Alloc, kd: &[(String, i64)]) -> Result<String,
     // loop placement experiments (opt-in `AMDC_LOOP_PAD=i:P[,j:Q..]`): P bytes of `s_nop 0` (P a multiple of 4) before the i-th loop head
     // (back-edge target, in text order; executed once per entry on the fall-through path)
     if let (false, Ok(spec)) = (m.exact, std::env::var("AMDC_LOOP_PAD")) {
-        let pads: Vec<(usize, usize)> = spec.split(',').filter_map(|x| { let (i, p) = x.split_once(':')?; Some((i.trim().parse().ok()?, p.trim().parse().ok()?)) }).collect();
+        // (`i:Pj`: the padding is jumped over - `s_branch` around it - so it moves the code without delaying the waves)
+        let pads: Vec<(usize, usize, bool)> = spec
+            .split(',')
+            .filter_map(|x| {
+                let (i, p) = x.split_once(':')?;
+                let j = p.trim().ends_with('j');
+                Some((i.trim().parse().ok()?, p.trim().trim_end_matches('j').parse().ok()?, j))
+            })
+            .collect();
         out = loop_pad(&out, &pads);
     }
     for _ in 0..kdv("code_end_pad").unwrap_or(0) {
