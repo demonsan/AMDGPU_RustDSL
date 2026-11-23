@@ -14,7 +14,7 @@ labels = {}
 for ln in open(path, errors='replace'):
     ln = ln.rstrip('\n')
     if fmt == 'objdump':
-        m = re.match(r'^\t([a-z_.][a-z_0-9.]*)\s*([^/]*?)\s*(//\s*([0-9A-Fa-f]{12}):.*)?$', ln)
+        m = re.match(r'^\t([a-z_.][a-z_0-9.]*)\s*(.*?)\s*(//\s*([0-9A-Fa-f]{12}):.*)?$', ln)
         if not m:
             continue
         ins.append((m.group(1), m.group(2), int(m.group(4), 16) if m.group(4) else None))
@@ -57,6 +57,8 @@ def cls(mn):
         return 'msb'
     if mn.startswith('s_cbranch') or mn.startswith('s_branch'):
         return 'branch'
+    if mn.startswith('v_wmma_ld'):
+        return 'wmma_ld_scale'
     if mn.startswith('v_cvt'):
         return 'cvt'
     if mn.startswith('v_'):
@@ -70,9 +72,8 @@ tot = Counter(cls(m) for m, _, _ in ins)
 print('kernel instructions:', len(ins), dict(sorted(tot.items())))
 maxv = 0
 for mn, op, _ in ins:
-    for m in re.finditer(r'\bv\[(\d+):(\d+)\]|\bv(\d+)\b', op):
-        maxv = max(maxv, int(m.group(2) or m.group(3) or m.group(1)))
-print('highest VGPR index referenced:', maxv)
+    pass
+print('highest VGPR index referenced (physical, msb-resolved): see per-loop layout below')
 
 loops = []
 for i, (mn, op, a) in enumerate(ins):
@@ -111,12 +112,17 @@ print('after-loop classes:', dict(sorted(post.items())))
 
 
 def regs(op):
+    """the vector registers of an operand list as PHYSICAL ranges (objdump annotates the s_set_vgpr_msb-resolved range in a comment after each logical one)"""
     out = []
-    for m in re.finditer(r'\bv\[(\d+):(\d+)\]|\bv(\d+)\b', op):
+    for m in re.finditer(r'\bv\[(\d+):(\d+)\](?:\s*/\*v\[(\d+):(\d+)\]\*/)?|\bv(\d+)\b(?:\s*/\*v(\d+)\*/)?', op):
         if m.group(1) is not None:
-            out.append((int(m.group(1)), int(m.group(2))))
+            if m.group(3) is not None:
+                out.append((int(m.group(3)), int(m.group(4))))
+            else:
+                out.append((int(m.group(1)), int(m.group(2))))
         else:
-            out.append((int(m.group(3)), int(m.group(3))))
+            v = int(m.group(6)) if m.group(6) is not None else int(m.group(5))
+            out.append((v, v))
     return out
 
 
@@ -137,6 +143,14 @@ print('WMMA kinds:', dict(wm))
 
 
 def span(s):
+    if not s:
+        return 'none'
+    lo = min(x[0] for x in s); hi = max(x[1] for x in s)
+    tot = len({r for x in s for r in range(x[0], x[1] + 1)})
+    return f'{len(s)} distinct blocks, {tot} registers, physical v{lo}..v{hi}'
+
+
+def span_old(s):
     if not s:
         return 'none'
     lo = min(x[0] for x in s); hi = max(x[1] for x in s)
@@ -229,3 +243,32 @@ for g in range(0, len(wi), 8):
     hi = wi[min(g + 8, len(wi)) - 1]
     gl.append(sum(1 for t in tok[lo + 1:hi + 1] if t == 'L'))
 print('ds_loads issued in each group of 8 WMMAs:', gl)
+
+# --- operand counts, scale handling, flags
+nops = Counter()
+for mn, op, _ in body:
+    if is_wmma(mn):
+        nops[len(regs(op))] += 1
+print('WMMA vector-register operands per instruction (dst, A, B, C [, scale A, scale B]):', dict(nops))
+ldsc = [(mn, op) for mn, op, _ in body if mn.startswith('v_wmma_ld')]
+if ldsc:
+    d = set()
+    for mn, op in ldsc:
+        for r in regs(op):
+            d.add(r)
+    print(f'v_wmma_ld_* in the loop: {len(ldsc)} ({dict(Counter(m for m, _ in ldsc))}), distinct vector operands {len(d)}; WMMAs per ld_scale: {nw((tg, br)) / len(ldsc):.2f}')
+fl = Counter()
+for mn, op, _ in body:
+    if mn.startswith('v_wmma'):
+        for f in ('matrix_a_reuse', 'matrix_b_reuse', 'matrix_a_scale', 'matrix_b_scale:MATRIX_SCALE_ROW1', 'matrix_b_scale', 'matrix_a_fmt', 'matrix_b_fmt'):
+            if f in op:
+                fl[f] += 1
+print('WMMA / ld_scale modifier counts:', dict(fl))
+# register file: the physical registers touched by the loop, by role
+allr = set()
+for mn, op, _ in body:
+    for r in regs(op):
+        allr.update(range(r[0], r[1] + 1))
+print(f'physical VGPRs touched in the loop: {len(allr)} (v{min(allr)}..v{max(allr)}); in 256-register banks: ' + str(dict(sorted(Counter(x // 256 for x in allr).items()))))
+accr = {r for x in dst for r in range(x[0], x[1] + 1)}
+print(f'accumulators: {len(accr)} registers in banks ' + str(dict(sorted(Counter(x // 256 for x in accr).items()))))
