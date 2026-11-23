@@ -25,12 +25,15 @@ if printf '%s\n' "$@" | grep -qiE 'spm|--pmc-stream|pme|pc[-_]sampl|--att|thread
   echo "rpc_run: REFUSED - SPM / streaming / thread-trace / PC sampling / PME / roofline options are not allowed"; exit 3
 fi
 OUT="$RPC_ROOT/$TAG"; mkdir -p "$OUT"
-DOCK=(docker run --rm --network none -v /data/user:/data/user -w "$OUT" --entrypoint /bin/bash)
+# the analyze-mode python dependencies (requirements.txt pins: numpy 1.26.4, pandas 2.2.3, dash, textual, ...) are not in the image:
+# installed once with pip --target into $RPC_PYDEPS (outside the image, on /data/user) and put first on PYTHONPATH
+RPC_PYDEPS="${RPC_PYDEPS:-/data/user/rpc_pydeps}"
+DOCK=(docker run --rm --network none -v /data/user:/data/user -w "$OUT" -e PYTHONPATH="$RPC_PYDEPS" --entrypoint /bin/bash)
 case "$WHAT" in
   version)
     timeout -s KILL 120 "${DOCK[@]}" "$IMAGE" -c "$RPC --version"; exit $? ;;
   analyze)
-    timeout -s KILL 600 "${DOCK[@]}" "$IMAGE" -c "ulimit -f 2097152; timeout -s KILL 540 $RPC analyze -p $OUT/workload/$TAG $*; r=\$?; chown -R $(id -u):$(id -g) $OUT; exit \$r"
+    timeout -s KILL 600 "${DOCK[@]}" "$IMAGE" -c "ulimit -f 2097152; timeout -s KILL 540 $RPC analyze -p $OUT/workload $*; r=\$?; chown -R $(id -u):$(id -g) $OUT; exit \$r"
     exit $? ;;
   profile) ;;
   *) echo "rpc_run: unknown mode '$WHAT'"; exit 2 ;;
@@ -58,7 +61,7 @@ gpu-lock timeout -s KILL $((PROFILE_TIMEOUT + 60)) "${DOCK[@]}" \
   --device /dev/kfd --device /dev/dri --group-add "$(getent group video | cut -d: -f3)" --group-add "$(getent group render | cut -d: -f3)" --security-opt seccomp=unconfined \
   -e HIP_VISIBLE_DEVICES="$GPU" -e PROBE_WATCHDOG_S="${PROBE_WATCHDOG_S:-20}" -e CHECK_ROWS -e CLUSTER -e STAMPS -e PERSIST -e BPRESHUF -e OUT_BF16 -e SCALE_SHUF \
   "$IMAGE" \
-  -c "ulimit -f 2097152; timeout -s KILL $PROFILE_TIMEOUT $RPC profile -n $TAG --no-roof -p $OUT/workload/$TAG -- $*; r=\$?; chown -R $(id -u):$(id -g) $OUT; exit \$r" 2>&1 | grep -vE '^\s*$' | tee "$OUT/profile_log.txt" | tail -n 40
+  -c "ulimit -f 2097152; timeout -s KILL $PROFILE_TIMEOUT $RPC profile -n $TAG --no-roof -d $OUT/workload -- $*; r=\$?; chown -R $(id -u):$(id -g) $OUT; exit \$r" 2>&1 | grep -vE '^\s*$' | tee "$OUT/profile_log.txt" | tail -n 40
 rc=${PIPESTATUS[0]}
 du -sh "$OUT" | sed 's/^/rpc_run: output /'
 exit $rc
