@@ -192,6 +192,8 @@ pub struct TdmF4Body {
     pub spread_ord: bool,
     /// `vloop`: the vendor-shaped loop (see `vloop`); the fragments of the next step are loop-carried (`xvars`)
     pub vloop: bool,
+    /// `vipf`: instruction prefetch of the once-per-tile code (the special / last edge and the epilogue are fetched cold every tile otherwise)
+    pub vipf: bool,
     /// wide scale loads: ONE `ds_load_b128` per scale row block at the start of the window returns the scales of all four sub-steps (16 bytes per row = K / 32 for 512 K): 8 - 12 LDS instructions per window instead of 48
     pub wsc: bool,
     /// K rotation (cluster kernels): the tile's K slices are visited from a per-cluster start (physical K offset = (logical + rot) mod K): the clusters of a row / column no longer request the same A / B slice at the same time
@@ -274,35 +276,58 @@ impl TdmF4Body {
         // the scales' K byte offset: K / 32 bytes per row, or (preshuffled) K / 128 tiles of 128 bytes = K bytes
         let ks = if self.scale_shuf { b.bind_i32(key0.clone()) } else { b.bind_i32(key0.clone().lshr(5)) };
         let kb = if self.pre3 { b.let_(Op::ShlI32(Opnd::Val(kb), Opnd::I32(4))) } else { kb };
-        let oa = b.add_i32(self.a_org, kb);
-        let ob = b.add_i32(self.b_org, kb);
-        let osa = b.add_i32(self.sa_org, ks);
-        let osb = b.add_i32(self.sb_org, ks);
+        // only the descriptors this role issues (the other role's four scalar descriptor builds were dead code that the scalar pipeline kept)
         let (ra, rb, rsa, rsb) = (self.a.at(slot), self.b.at(slot), self.sa.at(slot), self.sb.at(slot));
         let lds = |b: &mut FnBuilder, r: &amdgpu_tile::shared::SlotRef<'_>| Opnd::Val(b.bind_i32(r.base()));
-        let (la, lb, lsa, lsb) = (lds(b, &ra), lds(b, &rb), lds(b, &rsa), lds(b, &rsb));
         let wl = self.wl;
-        let (la, lb, lsa, lsb) = (Opnd::Val(b.add_i32(la, wl[0])), Opnd::Val(b.add_i32(lb, wl[1])), Opnd::Val(b.add_i32(lsa, wl[2])), Opnd::Val(b.add_i32(lsb, wl[3])));
-        let g0a = tdm_group0(b, self.pa, oa, la);
-        let g0b = tdm_group0(b, self.pb, ob, lb);
-        let g0sa = tdm_group0(b, self.psa, osa, lsa);
-        let g0sb = tdm_group0(b, self.psb, osb, lsb);
+        let g0a = if do_a {
+            let oa = b.add_i32(self.a_org, kb);
+            let la = lds(b, &ra);
+            let la = Opnd::Val(b.add_i32(la, wl[0]));
+            Some(tdm_group0(b, self.pa, oa, la))
+        } else {
+            None
+        };
+        let g0b = if do_b {
+            let ob = b.add_i32(self.b_org, kb);
+            let lb = lds(b, &rb);
+            let lb = Opnd::Val(b.add_i32(lb, wl[1]));
+            Some(tdm_group0(b, self.pb, ob, lb))
+        } else {
+            None
+        };
+        let g0sa = if do_a && !self.noscale {
+            let osa = b.add_i32(self.sa_org, ks);
+            let lsa = lds(b, &rsa);
+            let lsa = Opnd::Val(b.add_i32(lsa, wl[2]));
+            Some(tdm_group0(b, self.psa, osa, lsa))
+        } else {
+            None
+        };
+        let g0sb = if do_b && !self.noscale {
+            let osb = b.add_i32(self.sb_org, ks);
+            let lsb = lds(b, &rsb);
+            let lsb = Opnd::Val(b.add_i32(lsb, wl[3]));
+            Some(tdm_group0(b, self.psb, osb, lsb))
+        } else {
+            None
+        };
         let mut cp = amdgpu_dsl::TdmCpol::default();
         cp.th = self.th_data;
         let mut cps = amdgpu_dsl::TdmCpol::default();
         cps.th = self.th_scale;
         let (g1a, g1b, g1sa, g1sb) = (self.g1a, self.g1b, self.g1sa, self.g1sb);
         if do_a {
-            ra.write(b, |b| b.tensor_load_to_lds(Opnd::Val(g0a), Opnd::Val(g1a), None, cp));
+            ra.write(b, |b| b.tensor_load_to_lds(Opnd::Val(g0a.expect("descriptor")), Opnd::Val(g1a), None, cp));
         }
         if do_b {
-            rb.write(b, |b| b.tensor_load_to_lds(Opnd::Val(g0b), Opnd::Val(g1b), None, cp));
+            rb.write(b, |b| b.tensor_load_to_lds(Opnd::Val(g0b.expect("descriptor")), Opnd::Val(g1b), None, cp));
         }
         if do_a && !self.noscale {
-            rsa.write(b, |b| b.tensor_load_to_lds(Opnd::Val(g0sa), Opnd::Val(g1sa), None, cps));
+            rsa.write(b, |b| b.tensor_load_to_lds(Opnd::Val(g0sa.expect("descriptor")), Opnd::Val(g1sa), None, cps));
         }
         if do_b && !self.noscale {
-            rsb.write(b, |b| b.tensor_load_to_lds(Opnd::Val(g0sb), Opnd::Val(g1sb), None, cps));
+            rsb.write(b, |b| b.tensor_load_to_lds(Opnd::Val(g0sb.expect("descriptor")), Opnd::Val(g1sb), None, cps));
         }
         if let Some(t0) = stamp_t0 {
             let t1 = cyc(b);
@@ -321,7 +346,7 @@ impl TdmF4Body {
     pub fn vloop(&mut self, b: &mut FnBuilder, role: Role, nkv: ValueId, nkv_bound: amdgpu_dsl::Ext) {
         use amdgpu_dsl::varx;
         let sh = self.sh;
-        assert!(sh.ks == 2 && self.roles && sh.cx * sh.cy > 1 && sh.lock && !self.carry && !self.noscale, "vloop: ks 2, a 4-slot ring, roles, a lock cluster, no carry, scales");
+        assert!(sh.ks == 2 && self.roles && sh.cx * sh.cy > 1 && sh.lock && !self.noscale, "vloop: ks 2, a 4-slot ring, roles, a lock cluster, scales");
         let (arow, brow) = (64 * sh.ks + self.row_pad, 64 * sh.ks + self.row_pad);
         let srow_bytes = 4 * sh.ks;
         let (perm_c, scale_shuf_c, pre3_c, row1_c) = (self.perm, self.scale_shuf, self.pre3, self.row1);
@@ -406,12 +431,38 @@ impl TdmF4Body {
             Frag { fa, sa: pd.psa, fb, sb: pd.psb }
         };
         let nitems = items.len();
-        b.assume_trusted(nkv, amdgpu_dsl::Ext::c(4), nkv_bound.clone(), "vloop launch contract: K a multiple of 1024 and at least 1024 (nkv = K / 256 is a multiple of 4, >= 4)");
-        // ---- prologue: the four stages of the ring (stages 0 .. 3 into slots 0 .. 3), stage 0 landed and published, the cluster rendezvous, the first fragments (stage 0, sub-step 0)
-        for st in 0..4i32 {
-            self.stage_impl(b, role, &amdgpu_dsl::I32::c(st * 128 * sh.ks), &SlotIdx::new(Opnd::I32(st), Opnd::I32(0)));
+        let persist = self.carry && self.first_tile.is_some();
+        if self.vipf && persist {
+            // the code of the tile that follows this point (the prologue, the special first edge): 16 KiB ahead of the program counter
+            let pc = b.get_pc();
+            for k in 0..4u32 {
+                b.prefetch_inst_len(pc, k * 4096, Opnd::I32(0), 31);
+            }
         }
-        b.wait_tensor(6);
+        b.assume_trusted(nkv, amdgpu_dsl::Ext::c(if persist { 12 } else { 4 }), nkv_bound.clone(), "vloop launch contract: K a multiple of 1024 and at least 1024 (persistent: at least 3072, the special first and the carrying last edge are peeled): nkv = K / 256 is a multiple of 4, >= 4 (12)");
+        let ks_stage = 128 * sh.ks;
+        // ---- prologue. Non-persistent: the four stages of the ring (stages 0 .. 3 into slots 0 .. 3). Persistent (carry): the first tile issues its stages 0 .. 3 (two top-level markers `if`: stages 0 + 2, 1 + 3), a later tile finds stages 0 and 1
+        // carried (issued in steps 0 and 1 of the previous tile's last edge) and, behind them in the tensor queue, the previous tile's two bf16 store halves; either way `wait_tensor(2)` leaves two tensor operations of the wave in flight
+        // (stage 3 of the first tile / the half-0 and half-1 stores of a later tile) and stages 0 and 1 have landed
+        if persist {
+            let first = self.first_tile.expect("first tile");
+            for s_a in 0..2i32 {
+                b.begin_if(Opnd::Val(first));
+                self.stage_impl(b, role, &amdgpu_dsl::I32::c(s_a * ks_stage), &SlotIdx::new(Opnd::I32(s_a), Opnd::I32(0)));
+                b.end_if();
+            }
+            // the first tile has no stores in flight: both its stages must have landed; a later tile's stages 0 and 1 are older than its two store halves
+            b.begin_if(Opnd::Val(first));
+            b.wait_tensor(0);
+            b.else_();
+            b.wait_tensor(2);
+            b.end_if();
+        } else {
+            for st in 0..4i32 {
+                self.stage_impl(b, role, &amdgpu_dsl::I32::c(st * ks_stage), &SlotIdx::new(Opnd::I32(st), Opnd::I32(0)));
+            }
+            b.wait_tensor(6);
+        }
         b.wait_lds(0);
         b.barrier();
         b.begin_if(Opnd::Val(leader));
@@ -425,108 +476,222 @@ impl TdmF4Body {
         }
         let f0 = finish(b, pd0);
         let (nfa, nsa_, nfb) = (tm as usize, tm as usize, tn as usize);
-        // ---- the loop over back edges (4 steps each)
-        let z = b.c_i32(0);
-        let mut inits: Vec<(DType, Opnd)> = vec![(DType::I32, Opnd::Val(z))];
-        let mut state = self.loop_state(b);
         let nacc = (tm * tn) as usize;
         let nst = if self.stamps { 6 } else { 0 };
+        let mut state = self.loop_state(b);
         for (k, o) in f0.fa.iter().chain(f0.sa.iter()).chain(f0.fb.iter()).chain(f0.sb.iter()).enumerate() {
             state[nacc + nst + k].1 = *o;
         }
         let ns = state.len();
-        inits.extend(state);
-        let vars = b.begin_loop(&inits);
-        let ev_ = vars[0];
-        self.bind_state(&vars[1..1 + ns]);
-        b.assume_trusted(ev_, amdgpu_dsl::Ext::c(0), nkv_bound.clone(), "back-edge counter (vloop): starts at 0, the loop exits at e >= nkv / 4");
-        let xvars = self.xvars.clone();
-        let accs = self.acc.clone();
         let row1 = row1_c;
         let order: Vec<(i32, i32)> = (0..tm).flat_map(|i| (0..tn).map(move |j| (i, j))).collect();
-        let ks_stage = 128 * sh.ks;
         let nsteps_m1 = b.bind_i32(ev(nkv) - 1);
-        for j in 0..4i32 {
-            let slot_j = SlotIdx::new(Opnd::I32(j), Opnd::Var(ev_));
-            let cur = Frag {
-                fa: (0..nfa).map(|k| Opnd::Var(xvars[k])).collect(),
-                sa: (nfa..nfa + nsa_).map(|k| Opnd::Var(xvars[k])).collect(),
-                fb: (nfa + nsa_..nfa + nsa_ + nfb).map(|k| Opnd::Var(xvars[k])).collect(),
-                sb: (nfa + nsa_ + nfb..xvars.len()).map(|k| Opnd::Var(xvars[k])).collect(),
-            };
-            let mut pend_y = new_pend();
-            let mut y_next = 0usize;
-            let half = nitems / 2;
-            // sub-step 0: WMMAs 0 .. 31 on the carried set, the loads of sub-step 1 (set Y) spread: the first half over WMMAs 0 .. 7, the second over 16 .. 23
-            if j == 3 {
-                b.begin_if(Opnd::Val(leader));
-                b.barrier_signal(-3);
-                b.end_if();
-            }
-            for (wi, &(i, jj)) in order.iter().enumerate() {
-                let acc = accs[(i * tn + jj) as usize];
-                let d = b.wmma_scaled(WmmaKind::ScaleF4_32x16x128, cur.fa[i as usize], cur.fb[jj as usize], Some(Opnd::Var(acc)), WmmaScale { sa: cur.sa[i as usize], sb: cur.sb[if row1 { (jj / 2) as usize } else { jj as usize }], b_row1: row1 && jj % 2 == 1 });
-                b.set_var(acc, Opnd::Val(d));
-                let due = if wi < 8 { ((wi + 1) * half + 7) / 8 } else if wi < 16 { half } else if wi < 24 { half + ((wi + 1 - 16) * (nitems - half) + 7) / 8 } else { nitems };
-                while y_next < due.min(nitems) {
+        let nb = b.bind_i32(ev(nkv).lshr(2));
+        // one back edge (4 steps of 64 WMMAs). kind: 0 = the special first edge of a persistent tile (straight-line code: the ring is refilled behind the carried stages and the stores), 1 = a steady edge (`e_op` is the
+        // loop counter), 2 = the last edge of a persistent tile (carries the next tile's stages 0 and 1), 3 = a steady edge of a non-persistent kernel (stage indices clamped to the last stage)
+        let edge = |this: &mut TdmF4Body, b: &mut FnBuilder, kind: u8, e_op: Opnd, e_x: amdgpu_dsl::I32| {
+            let xvars = this.xvars.clone();
+            let accs = this.acc.clone();
+            let mut carried: Option<Frag> = None;   // the next step's first set, as SSA values inside the edge (the loop-carried variables only at the edge boundary: no register copies)
+            for j in 0..4i32 {
+                let slot_j = SlotIdx::new(Opnd::I32(j), e_op);
+                let cur = match carried.take() {
+                    Some(f) => f,
+                    None => Frag {
+                        fa: (0..nfa).map(|k| Opnd::Var(xvars[k])).collect(),
+                        sa: (nfa..nfa + nsa_).map(|k| Opnd::Var(xvars[k])).collect(),
+                        fb: (nfa + nsa_..nfa + nsa_ + nfb).map(|k| Opnd::Var(xvars[k])).collect(),
+                        sb: (nfa + nsa_ + nfb..xvars.len()).map(|k| Opnd::Var(xvars[k])).collect(),
+                    },
+                };
+                let mut pend_y = new_pend();
+                let mut y_next = 0usize;
+                let half = nitems / 2;
+                // sub-step 0: WMMAs 0 .. 31 on the carried set, the loads of sub-step 1 (set Y) spread: the first half over WMMAs 0 .. 7, the second over 16 .. 23
+                if j == 3 {
+                    b.begin_if(Opnd::Val(leader));
+                    b.barrier_signal(-3);
+                    b.end_if();
+                }
+                for (wi, &(i, jj)) in order.iter().enumerate() {
+                    let acc = accs[(i * tn + jj) as usize];
+                    let d = b.wmma_scaled(WmmaKind::ScaleF4_32x16x128, cur.fa[i as usize], cur.fb[jj as usize], Some(Opnd::Var(acc)), WmmaScale { sa: cur.sa[i as usize], sb: cur.sb[if row1 { (jj / 2) as usize } else { jj as usize }], b_row1: row1 && jj % 2 == 1 });
+                    b.set_var(acc, Opnd::Val(d));
+                    let due = if wi < 8 { ((wi + 1) * half + 7) / 8 } else if wi < 16 { half } else if wi < 24 { half + ((wi + 1 - 16) * (nitems - half) + 7) / 8 } else { nitems };
+                    while y_next < due.min(nitems) {
+                        emit_item(b, &slot_j, 1, items[y_next], &mut pend_y);
+                        y_next += 1;
+                    }
+                }
+                while y_next < nitems {
                     emit_item(b, &slot_j, 1, items[y_next], &mut pend_y);
                     y_next += 1;
                 }
-            }
-            while y_next < nitems {
-                emit_item(b, &slot_j, 1, items[y_next], &mut pend_y);
-                y_next += 1;
-            }
-            let fy = finish(b, pend_y);
-            // ---- the synchronisation in the middle of the step: the landing of stage k + 1 (two stages, 4 tensor operations, stay in flight), every wave's reads of this slot done, the workgroup arrival
-            b.wait_tensor(4);
-            b.wait_lds(0);
-            b.barrier_signal(-1);
-            let mut nextp = new_pend();
-            let mut n_next = 0usize;
-            let nxt_slot = SlotIdx::new(Opnd::I32((j + 1) % 4), if j == 3 { Opnd::Val(b.bind_i32(varx(ev_) + 1)) } else { Opnd::Var(ev_) });
-            for (wi, &(i, jj)) in order.iter().enumerate() {
-                if wi == 4 {
-                    b.barrier_wait(-1);
-                    // the step's stage (k + 4) into this slot, right after the workgroup barrier: the stage index clamped to the last stage (a dummy reload past the end)
-                    let st = b.bind_i32((varx(ev_) << 2) + (j + 4));
-                    let stc = b.let_(Op::MinI32(Opnd::Val(st), Opnd::Val(nsteps_m1)));
-                    b.assume_trusted(stc, amdgpu_dsl::Ext::c(0), nkv_bound.clone() - amdgpu_dsl::Ext::c(1), "clamped stage index: min(4 e + j + 4, nkv - 1) in [0, nkv - 1]");
-                    let key = b.bind_i32(ev(stc) * ks_stage);
-                    b.assume_trusted(key, amdgpu_dsl::Ext::c(0), amdgpu_dsl::Ext::ka(40) - amdgpu_dsl::Ext::c(ks_stage as i64), "stage offset: min(stage, nkv - 1) x 256 K with K a multiple of the slot's K");
-                    let gen1 = b.bind_i32(varx(ev_) + 1);
-                    self.stage_impl(b, role, &ev(key), &SlotIdx::new(Opnd::I32(j), Opnd::Val(gen1)));
+                let fy = finish(b, pend_y);
+                // ---- the synchronisation in the middle of the step: the landing of stage k + 1 (two stages, 4 tensor operations, stay in flight), every wave's reads of this slot done, the workgroup arrival.
+                // Special edge: step 0 retires the half-0 store (1 younger operation), step 1 the half-1 store and stage 2 (0), step 2 stage 3 (0); last edge, step 3: the carried stage 0 of the next tile has landed (only stage 1 younger: 2)
+                let w: u8 = match (kind, j) {
+                    (0, 0) => 1,
+                    (0, 1) | (0, 2) => 0,
+                    (2, 3) => 2,
+                    _ => 4,
+                };
+                if kind == 0 && j == 0 {
+                    b.begin_if(Opnd::Val(this.first_tile.expect("first tile")));
+                    b.wait_tensor(0);
+                    b.else_();
+                    b.wait_tensor(1);
+                    b.end_if();
+                } else {
+                    b.wait_tensor(w);
                 }
-                let acc = accs[(i * tn + jj) as usize];
-                let d = b.wmma_scaled(WmmaKind::ScaleF4_32x16x128, fy.fa[i as usize], fy.fb[jj as usize], Some(Opnd::Var(acc)), WmmaScale { sa: fy.sa[i as usize], sb: fy.sb[if row1 { (jj / 2) as usize } else { jj as usize }], b_row1: row1 && jj % 2 == 1 });
-                b.set_var(acc, Opnd::Val(d));
-                // the next stage's first fragments (slot (j + 1) % 4), after the barrier: spread over WMMAs 8 .. 31 of the sub-step (items due: (wi - 7) x nitems / 24)
-                if wi >= 8 {
-                    let due = (((wi - 7) * nitems) + 23) / 24;
-                    while n_next < due.min(nitems) {
-                        emit_item(b, &nxt_slot, 0, items[n_next], &mut nextp);
-                        n_next += 1;
+                b.wait_lds(0);
+                b.barrier_signal(-1);
+                let skip_next = kind == 2 && j == 3;   // the last step of a persistent tile: the next tile's first fragments are read by the next tile (its prologue), nothing of this tile reads a carried stage
+                let mut nextp = new_pend();
+                let mut n_next = 0usize;
+                let nxt_gen: Opnd = match (kind, j) {
+                    (2, 3) => Opnd::I32(0),   // the next tile's stage 0 (carried, version 0)
+                    (_, 3) => Opnd::Val(b.bind_i32(e_x.clone() + 1)),
+                    _ => e_op,
+                };
+                let nxt_slot = SlotIdx::new(Opnd::I32((j + 1) % 4), nxt_gen);
+                for (wi, &(i, jj)) in order.iter().enumerate() {
+                    if wi == 4 {
+                        b.barrier_wait(-1);
+                        // the step's stage issue right after the workgroup barrier
+                        let first_c = this.first_tile;
+                        let normal = |this: &mut TdmF4Body, b: &mut FnBuilder| {
+                            let st = b.bind_i32(e_x.clone() * 4 + (j + 4));
+                            let stc = if kind == 3 { b.let_(Op::MinI32(Opnd::Val(st), Opnd::Val(nsteps_m1))) } else { st };
+                            b.assume_trusted(stc, amdgpu_dsl::Ext::c(0), nkv_bound.clone() - amdgpu_dsl::Ext::c(1), "stage index of the step's issue in [0, nkv - 1] (clamped past the last stage in a non-persistent kernel; steady edges of a persistent tile issue at most the last stage)");
+                            let key = b.bind_i32(ev(stc) * ks_stage);
+                            b.assume_trusted(key, amdgpu_dsl::Ext::c(0), amdgpu_dsl::Ext::ka(40) - amdgpu_dsl::Ext::c(ks_stage as i64), "stage offset: stage x 256 K with K a multiple of the slot's K");
+                            let gen1 = b.bind_i32(e_x.clone() + 1);
+                            this.stage_impl(b, role, &ev(key), &SlotIdx::new(Opnd::I32(j), Opnd::Val(gen1)));
+                        };
+                        match kind {
+                            0 => match j {
+                                0 | 1 => {
+                                    // stage 2 / 3 of this tile into the slot the previous tile's staging half used (every tile: the first tile has only stages 0 and 1 from its prologue)
+                                    let _ = first_c;
+                                    this.stage_impl(b, role, &amdgpu_dsl::I32::c((2 + j) * ks_stage), &SlotIdx::new(Opnd::I32(2 + j), Opnd::I32(0)));
+                                }
+                                2 => {
+                                    for s4 in 0..3i32 {
+                                        this.stage_impl(b, role, &amdgpu_dsl::I32::c((4 + s4) * ks_stage), &SlotIdx::new(Opnd::I32(s4), Opnd::I32(1)));
+                                    }
+                                }
+                                _ => normal(this, b),
+                            },
+                            2 => {
+                                if j <= 1 {
+                                    // the next tile's stage j (its origins) into the static slot j; behind the last tile a dummy (the origins are clamped to the last tile row); both arms issue it (the tensor-op counts the
+                                    // following waits rely on are the same on every path)
+                                    let n = this.next_orgs.expect("carry: the next tile's origins");
+                                    let saved = (this.a_org, this.b_org, this.sa_org, this.sb_org);
+                                    (this.a_org, this.b_org, this.sa_org, this.sb_org) = (n[0], n[1], n[2], n[3]);
+                                    let gen_c = b.bind_i32(e_x.clone() + 1);
+                                    let sj = SlotIdx::new(Opnd::I32(j), Opnd::Val(gen_c));
+                                    let key = amdgpu_dsl::I32::c(j * ks_stage);
+                                    if let Some(live) = this.next_live {
+                                        b.begin_if(Opnd::Val(live));
+                                        this.stage_impl(b, role, &key, &sj);
+                                        b.else_();
+                                        this.stage_impl(b, role, &key, &sj);
+                                        b.end_if();
+                                    } else {
+                                        this.stage_impl(b, role, &key, &sj);
+                                    }
+                                    (this.a_org, this.b_org, this.sa_org, this.sb_org) = saved;
+                                }
+                            }
+                            _ => normal(this, b),
+                        }
+                    }
+                    let acc = accs[(i * tn + jj) as usize];
+                    let d = b.wmma_scaled(WmmaKind::ScaleF4_32x16x128, fy.fa[i as usize], fy.fb[jj as usize], Some(Opnd::Var(acc)), WmmaScale { sa: fy.sa[i as usize], sb: fy.sb[if row1 { (jj / 2) as usize } else { jj as usize }], b_row1: row1 && jj % 2 == 1 });
+                    b.set_var(acc, Opnd::Val(d));
+                    // the next stage's first fragments (slot (j + 1) % 4), after the barrier: spread over WMMAs 8 .. 31 of the sub-step (items due: (wi - 7) x nitems / 24)
+                    if wi >= 8 && !skip_next {
+                        let due = (((wi - 7) * nitems) + 23) / 24;
+                        while n_next < due.min(nitems) {
+                            emit_item(b, &nxt_slot, 0, items[n_next], &mut nextp);
+                            n_next += 1;
+                        }
+                    }
+                }
+                while n_next < nitems && !skip_next {
+                    emit_item(b, &nxt_slot, 0, items[n_next], &mut nextp);
+                    n_next += 1;
+                }
+                if !skip_next {
+                    let fx = finish(b, nextp);
+                    if j == 3 {
+                        for (k, o) in fx.fa.iter().chain(fx.sa.iter()).chain(fx.fb.iter()).chain(fx.sb.iter()).enumerate() {
+                            b.set_var(xvars[k], *o);
+                        }
+                    } else {
+                        carried = Some(fx);
                     }
                 }
             }
-            while n_next < nitems {
-                emit_item(b, &nxt_slot, 0, items[n_next], &mut nextp);
-                n_next += 1;
+            b.barrier_wait(-3);
+        };
+        if !persist {
+            // ---- the loop over back edges (a steady edge each; the dummy stages past the end are drained afterwards)
+            let z = b.c_i32(0);
+            let mut inits: Vec<(DType, Opnd)> = vec![(DType::I32, Opnd::Val(z))];
+            inits.extend(state);
+            let vars = b.begin_loop(&inits);
+            let ev_ = vars[0];
+            self.bind_state(&vars[1..1 + ns]);
+            b.assume_trusted(ev_, amdgpu_dsl::Ext::c(0), nkv_bound.clone(), "back-edge counter (vloop): starts at 0, the loop exits at e >= nkv / 4");
+            edge(self, b, 3, Opnd::Var(ev_), varx(ev_));
+            let e1 = b.bind_i32(varx(ev_) + 1);
+            b.set_var(ev_, Opnd::Val(e1));
+            let stop = b.bind_cond(!ev(e1).lt(ev(nb)));
+            b.break_if(stop);
+            b.end_loop();
+            // the dummy stages past the end are still in flight (four per wave pair): drained before the LDS is reused
+            b.wait_tensor(0);
+        } else {
+            // ---- persistent: the special first edge (straight-line), the steady edges 1 .. nb - 2 (a loop), the last edge (straight-line, carries the next tile's stages 0 and 1)
+            let vs = b.declare_vars(&state);
+            self.bind_state(&vs);
+            edge(self, b, 0, Opnd::I32(0), amdgpu_dsl::I32::c(0));
+            if self.vipf {
+                // the last edge and the epilogue come after the steady loop body (~9 KiB): 8 .. 40 KiB ahead of the program counter
+                let pc = b.get_pc();
+                for k in 2..6u32 {
+                    b.prefetch_inst_len(pc, k * 4096, Opnd::I32(0), 31);
+                }
             }
-            let fx = finish(b, nextp);
-            for (k, o) in fx.fa.iter().chain(fx.sa.iter()).chain(fx.fb.iter()).chain(fx.sb.iter()).enumerate() {
-                b.set_var(xvars[k], *o);
+            let one = b.c_i32(1);
+            let mut inits: Vec<(DType, Opnd)> = vec![(DType::I32, Opnd::Val(one))];
+            for (k, v) in vs.iter().enumerate() {
+                inits.push((state[k].0, Opnd::Var(*v)));
             }
+            let vars = b.begin_loop(&inits);
+            let ev_ = vars[0];
+            self.bind_state(&vars[1..1 + ns]);
+            b.assume_trusted(ev_, amdgpu_dsl::Ext::c(1), nkv_bound.clone(), "back-edge counter (vloop, persistent): the steady edges 1 .. nkv / 4 - 2");
+            edge(self, b, 1, Opnd::Var(ev_), varx(ev_));
+            let e1 = b.bind_i32(varx(ev_) + 1);
+            b.set_var(ev_, Opnd::Val(e1));
+            let nbm1 = b.bind_i32(ev(nb) - 1);
+            let stop = b.bind_cond(!ev(e1).lt(ev(nbm1)));
+            b.break_if(stop);
+            b.end_loop();
+            let mut inits2: Vec<(DType, Opnd)> = Vec::new();
+            for k in 0..ns {
+                inits2.push((state[k].0, Opnd::Var(vars[1 + k])));
+            }
+            let vs2 = b.declare_vars(&inits2);
+            self.bind_state(&vs2);
+            // the counter after the loop is nb - 1 (the loop leaves when e + 1 >= nb - 1 at e = nb - 2): the last edge's version is an affine function of the loop counter
+            edge(self, b, 2, Opnd::Var(ev_), varx(ev_));
         }
-        b.barrier_wait(-3);
-        let e1 = b.bind_i32(varx(ev_) + 1);
-        b.set_var(ev_, Opnd::Val(e1));
-        let nb = b.bind_i32(ev(nkv).lshr(2));
-        let stop = b.bind_cond(!ev(e1).lt(ev(nb)));
-        b.break_if(stop);
-        b.end_loop();
-        // the dummy stages past the end are still in flight (four per wave pair): drained before the LDS is reused
-        b.wait_tensor(0);
     }
 }
 
