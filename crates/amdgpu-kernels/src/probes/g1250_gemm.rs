@@ -1708,7 +1708,11 @@ pub fn gemm_tdm_stage_f4_ring(name: &str, sh: F4Shape, coop: bool, grouped: bool
                 let org = b.let_(Op::ShlI32(Opnd::Val(lin), Opnd::I32(1)));
                 let org_s = b.let_(Op::ReadFirstLane(Opnd::Val(org)));
                 let lw_s = b.let_(Op::ReadFirstLane(Opnd::Val(wbh)));
-                let tile = TensorTile { data_size: 2, tensor_dim: [Opnd::I32(128), Opnd::I32(64)], stride0: Opnd::Val(nn), tile: [128, 64], pad: Some(if padb { (32, 2) } else { (64, 4) }), wg_mask: 0 };
+                // the vendor's store (descriptor decoded from its epilogue): bytes as elements, the TILE is 272 bytes wide (the LDS source rows are contiguous at the 272-byte pitch: no pad bits) over a tensor extent of 256 bytes:
+                // the hardware drops what lies beyond the extent, so the 16 pad bytes of every row are never written
+                let nn2 = b.mul_i32(nn, Opnd::I32(2));
+                let tile = TensorTile { data_size: 1, tensor_dim: [Opnd::I32(256), Opnd::I32(64)], stride0: Opnd::Val(nn2), tile: [272, 64], pad: None, wg_mask: 0 };
+                let _ = padb;
                 let (g0, g1) = b.tensor_desc_2d(&tile, Opnd::Val(pc), Opnd::Val(org_s), Opnd::Val(lw_s));
                 if !name.contains("_nostore") {
                     b.tensor_store_from_lds(Opnd::Val(g0), Opnd::Val(g1), None, amdgpu_dsl::TdmCpol::default());
