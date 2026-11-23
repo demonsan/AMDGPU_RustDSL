@@ -509,7 +509,7 @@ pub fn gemm_tdm_stage_f4_skinny(name: &str) -> Function {
 pub fn gemm_tdm_stage_f4_256x256_ks1_cluster(name: &str) -> Function {
     let ks: i32 = if name.contains("_ks2_s") { 2 } else { 1 };
     let slots: u8 = name.split(if ks == 2 { "_ks2_s" } else { "_ks1_s" }).nth(1).and_then(|r| r.chars().next()).and_then(|c| c.to_digit(10)).unwrap_or(5) as u8;
-    gemm_tdm_stage_f4_ring(name, F4Shape { wm: 2, wn: 2, tm: 4, tn: 8, ks, relax: name.contains("_relax"), cx: 4, cy: 4, bf16: name.contains("_bf16"), lock: true, split: name.contains("_split") }, true, false, false, true, RingOpts { slots, epilogue_lds: if name.contains("_bf16") { 3 } else { 2 }, swap: name.contains("_bf16"), preshuf: name.contains("_bf16"), roles: true, persistent: name.contains("_persist") || name.contains("_rcarry"), carry: name.contains("_rcarry"), rcarry: name.contains("_rcarry"), lazy: name.contains("_rcarry"), tstamps: name.ends_with("_tst"), scale_shuf: name.contains("_sshuf"), pre3: name.contains("_pre3"), stamps: name.ends_with("_stamps"), ..RingOpts::default() })
+    gemm_tdm_stage_f4_ring(name, F4Shape { wm: 2, wn: 2, tm: 4, tn: 8, ks, relax: name.contains("_relax"), cx: 4, cy: 4, bf16: name.contains("_bf16"), lock: true, split: name.contains("_split") }, true, false, false, true, RingOpts { slots, epilogue_lds: if name.contains("_bf16") { 3 } else { 2 }, swap: name.contains("_bf16"), preshuf: name.contains("_bf16"), roles: true, persistent: name.contains("_persist") || name.contains("_rcarry") || name.contains("_vcarry"), carry: name.contains("_rcarry") || name.contains("_vcarry"), rcarry: name.contains("_rcarry") || name.contains("_vcarry"), epi_rot: name.contains("_vcarry"), lazy: name.contains("_rcarry"), tstamps: name.ends_with("_tst"), scale_shuf: name.contains("_sshuf"), pre3: name.contains("_pre3"), stamps: name.ends_with("_stamps"), ..RingOpts::default() })
 }
 
 /// The ks 4 two-slot tile in a lockstep multicast cluster of `cx` x `cy` workgroups (one cluster barrier per 512 K).
@@ -801,15 +801,19 @@ pub fn gemm_tdm_stage_f4_ring(name: &str, sh: F4Shape, coop: bool, grouped: bool
     }
     // persistent + cluster: the grid is (TX, GYS) work-groups in clusters of cx x cy; every work-group loops over the tile rows gy + k GYS (GYS a multiple of cy, TY = GYS NR rows in all): the 16 work-groups of a
     // cluster run the same number of tiles, the cluster barrier at every tile start (after the previous tile's epilogue) keeps a peer's multicast out of an LDS still used for staging
-    assert!(!persistent || ring.slots == 2 || sh.cx * sh.cy == 1 || name.contains("_xpipe2"), "persistent cluster: the 2-slot ring (or the R-slot cross-stage pipeline, experiment)");
+    assert!(!persistent || ring.slots == 2 || sh.cx * sh.cy == 1 || name.contains("_xpipe2") || name.contains("_vcarry"), "persistent cluster: the 2-slot ring (or the R-slot cross-stage pipeline, experiment)");
     if persistent {
         // the outermost loop is the persistent tile loop (G5 verifies one tile body ending quiescent)
         b.persistent_tile_loop();
         if ring.rcarry {
-            b.persistent_tile_carry_stages(ring.slots as u32 - 1);
-            // the pass loop (2 windows per pass over the windows 0 .. nkv - R - 1, nkv a multiple of R = slots): an EVEN number of passes (nkv = R KQ: (R KQ - R) / 2 = R (KQ - 1) / 2 passes, even for R = 4)
-            // (the simulator counts loop HEADER executions: n = passes + 1, so an even number of passes = odd n)
-            b.loop_trip(2, 1);   // slots - 1 carried stages, one top-level marker `if` each (GV-TILE-CARRY, prototype)
+            if name.contains("_vcarry") {
+                b.persistent_tile_carry_stages(2);   // the vendor-shaped loop: the next tile's stages 0 and 1 are carried (steps 0 and 1 of the last edge), 2 and 3 are issued by its steps 0 and 1
+            } else {
+                b.persistent_tile_carry_stages(ring.slots as u32 - 1);
+                // the pass loop (2 windows per pass over the windows 0 .. nkv - R - 1, nkv a multiple of R = slots): an EVEN number of passes (nkv = R KQ: (R KQ - R) / 2 = R (KQ - 1) / 2 passes, even for R = 4)
+                // (the simulator counts loop HEADER executions: n = passes + 1, so an even number of passes = odd n)
+                b.loop_trip(2, 1);   // slots - 1 carried stages, one top-level marker `if` each (GV-TILE-CARRY, prototype)
+            }
         } else if ring.carry {
             b.persistent_tile_carry();   // the body issues the next tile's first stage late; the verifier checks it equals the prologue's (GV-TILE-CARRY)
         }
@@ -915,9 +919,15 @@ pub fn gemm_tdm_stage_f4_ring(name: &str, sh: F4Shape, coop: bool, grouped: bool
             if epi_rot_c {
                 assert!(ring.roles, "the rotating epilogue needs the wave roles (its regions are per role)");
                 // f32 epilogue: four 32-row band slices per role; bf16 (epilogue 3): one whole-tile slice per wave (two per role)
-                let (pw, nsl) = if epi == 3 && name.contains("_hv") { (64 * 256, 4u32) } else if epi == 3 && (name.contains("_pad272") || name.contains("_pad272b")) { (64 * 272, 4u32) } else if epi == 3 || epi == 7 { ((wrows * epi_rs) as i64, 2u32) } else { (32 * epi_rs as i64, 4u32) };
-                epi_a = Some(lds.private_over_slots("EPIA", pw, nsl, &[(&ra, 1)]));
-                epi_b = Some(lds.private_over_slots("EPIB", pw, nsl, &[(&rb, 1)]));
+                let (pw, nsl) = if name.contains("_vcarry") { (18432i64, 4u32) } else if epi == 3 && name.contains("_hv") { (64 * 256, 4u32) } else if epi == 3 && (name.contains("_pad272") || name.contains("_pad272b")) { (64 * 272, 4u32) } else if epi == 3 || epi == 7 { ((wrows * epi_rs) as i64, 2u32) } else { (32 * epi_rs as i64, 4u32) };
+                if name.contains("_vcarry") {
+                    // the vendor-shaped loop: slots 0 and 1 hold the carried stages; the two halves of the staging live in the A / B regions of slots 2 (half 0) and 3 (half 1): slice 2 h + wave
+                    epi_a = Some(lds.private_over_slots("EPIA", pw, nsl, &[(&ra, 2), (&ra, 3)]));
+                    epi_b = Some(lds.private_over_slots("EPIB", pw, nsl, &[(&rb, 2), (&rb, 3)]));
+                } else {
+                    epi_a = Some(lds.private_over_slots("EPIA", pw, nsl, &[(&ra, 1)]));
+                    epi_b = Some(lds.private_over_slots("EPIB", pw, nsl, &[(&rb, 1)]));
+                }
             } else {
                 // rcarry: a DEDICATED staging region (no overlay: the ring holds the carried stages)
                 let mut ov: Vec<&amdgpu_tile::shared::Shared> = if ring.rcarry { Vec::new() } else { vec![&ra, &rb, &rsa, &rsb] };
@@ -1594,7 +1604,7 @@ pub fn gemm_tdm_stage_f4_ring(name: &str, sh: F4Shape, coop: bool, grouped: bool
             let rot = b.let_(Op::AndI32(Opnd::Val(m), Opnd::I32(7)));
             let bits: Vec<ValueId> = (0..3).map(|bb| b.bind_i32(amdgpu_dsl::I32::c(0) - ((ev(rot) >> bb) & 1))).collect();
             for half in 0..2i32 {
-                let key = b.bind_i32(ev(wsl) * 2 + half);
+                let key = if name.contains("_vcarry") { b.bind_i32(ev(wsl) + half * 2) } else { b.bind_i32(ev(wsl) * 2 + half) };
                 let wbh = b.bind_i32(epr.mine(key).base());
                 b.tile_produce(nm, Opnd::Val(key), Opnd::I32(0));
                 let lrow = b.add_i32(wbh, m64);
