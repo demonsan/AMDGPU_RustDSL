@@ -170,3 +170,7 @@ variants has identical `S-1 B-1 S-3 B-3` sequences.
 
 **Lesson.** A pseudo-instruction that hides a branch must expose every implicit operand to the scheduler. A barrier arrival decided by
 SCC is a hang risk, so the branch's SCC producer is checked on the final text.
+
+## The vendor persistent GEMM kernel at K <= 512 (dispatch rule, 2026-11-23)
+
+The vendor `f4gemm` 256 x 256 persistent kernel hangs a cluster when K <= 512 (one K iteration): backend''s path-sensitive proof of the cluster-barrier signal counts shows a barrier phase that waits for workgroups that never signal it. Rule: no host, script or dispatch function may launch it at K <= 512. `g1250_gemm_dispatch::vendor_ps_safe(k)` is the predicate; every dispatch function keeps one of our kernels at K <= 512 (the skinny tiles down to a 2-slot 32-row kernel for N not a multiple of 64, the general tiles D / M4 / 128 x 128 / the single-tile bf16 kernel), checked by `no_dispatch_path_selects_the_vendor_ps_kernel_at_k_512` and bit-exact on node3 at K = 512 (64 x 32 / 64 x 64 skinny tiles at 64 x 32 / 64 x 96 / 128 x 2112 / 128 x 4096 / 128 x 32768, D at 256^2 / 1024^2, 128 x 128 at 2048^2, M4 at 1024^2 / 4096^2, bf16 single-tile at 4096^2). A `None` from a dispatch function at K <= 512 means no kernel of ours accepts the shape: refuse the launch.

@@ -2,6 +2,10 @@
 //! The rules are the measured dispatch table of docs/mxfp4-gemm-gfx1250-plan.md (node3, 2026-11-20 .. 22, paired against the vendor f4gemm); every choice
 //! names a kernel that satisfies its own launch contract for the shape (tile divisibility, the cluster grid, K slots), so a host following `choose` never
 //! trips a LAUNCH-REFUSED.
+//!
+//! SAFETY: the vendor `f4gemm` 256 x 256 persistent kernel is never an acceptable answer at K <= 512 (`vendor_ps_safe`): backend's path-sensitive barrier-count proof shows that with a single K iteration it
+//! leaves a cluster barrier waiting for workgroups that never signal it (a cluster hang). The dispatch functions keep one of OUR kernels there even where the vendor would be faster (tested for every skinny shape
+//! and the tile-divisible general shapes); a `None` means "no kernel of ours accepts the shape": refuse the launch, do not fall back to the vendor kernel.
 
 /// One dispatch decision: the kernel, its workgroup tile (the host's `BM BN` arguments), the cluster launch shape and the host options it needs.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -125,11 +129,19 @@ pub fn choose(m: i64, n: i64, k: i64) -> Option<F4Choice> {
 /// weights N x K (K a multiple of 512) are streamed once by tiles of 32 / 64 weight rows, bf16 output, natural layouts, no cluster, no persistent grid. `None` = the vendor kernel is as good or better
 /// (node2, 2026-11-22, paired, bit-exact; the table is in docs/mxfp4-gemm-gfx1250-plan.md): M <= 64 wins everywhere measured except N >= 24576 with K > 2048 (36864 x 7168: 1.6 x); 64 < M <= 128 wins
 /// only for N <= 8192 (N = 16384 squares: 1.5 x, N >= 24576: 1.0 - 2.7 x).
+/// SAFETY: the vendor `f4gemm` 256 x 256 persistent kernel must NEVER be used at K <= 512 (backend's path-sensitive barrier-count proof: with a single K iteration the vendor kernel leaves a cluster barrier
+/// waiting for workgroups that never signal it: a cluster hang). Every dispatch function therefore keeps our own kernel as the answer at K <= 512 even where the vendor would be faster (a `None` from a
+/// dispatch function at K <= 512 means "no kernel of ours accepts the shape" and the caller must refuse the launch, never fall back to the vendor kernel).
+pub fn vendor_ps_safe(k: i64) -> bool {
+    k > 512
+}
+
 pub fn choose_skinny(m: i64, n: i64, k: i64) -> Option<F4Choice> {
     if m < 1 || m > 128 || n < 32 || n % 32 != 0 || k % 512 != 0 || k < 512 {
         return None;
     }
-    if (m > 64 && n > 8192) || (k > 2048 && n >= 24576) {
+    // the vendor-preference rules apply only where the vendor kernel may run at all
+    if vendor_ps_safe(k) && ((m > 64 && n > 8192) || (k > 2048 && n >= 24576)) {
         return None;
     }
     // K <= 2048 and N a multiple of 64: 64 weight rows per workgroup, 2 slots (the small-K / large-N shapes: fewer workgroups, less fixed work); else 32 rows with a 4-slot lazy ring (needs K >= 1536)
@@ -138,7 +150,8 @@ pub fn choose_skinny(m: i64, n: i64, k: i64) -> Option<F4Choice> {
     } else if k >= 1536 {
         ("gemm_g1250_tdm_stage_f4_64x32_ks4_s4_epit_roles_lazy_bf16_e7", 32)
     } else {
-        return None;
+        // K < 1536 with N not a multiple of 64 (K = 512 / 1024): the 32-row tile with a 2-slot ring (K >= 512)
+        ("gemm_g1250_tdm_stage_f4_64x32_ks4_s2_epit_roles_bf16_e7", 32)
     };
     Some(F4Choice { kernel, block: (64, bn, 128), cluster: None, persistent: false, out_bf16: true, b_preshuffle: 0, scale_shuffle: false })
 }
@@ -147,7 +160,7 @@ pub fn choose_skinny(m: i64, n: i64, k: i64) -> Option<F4Choice> {
 pub fn shipped_kernel_names() -> Vec<&'static str> {
     vec![
         D, M4, PCC, T128, T256X128, PCC_S, T256X128_S, M4_S, M4_BF16_S, M4_BF16, PCC_BF16, PCC_BF16_S,
-        "gemm_g1250_tdm_stage_f4_64x64_ks4_s2_epit_roles_bf16_e7", "gemm_g1250_tdm_stage_f4_64x32_ks4_s4_epit_roles_lazy_bf16_e7",
+        "gemm_g1250_tdm_stage_f4_64x64_ks4_s2_epit_roles_bf16_e7", "gemm_g1250_tdm_stage_f4_64x32_ks4_s4_epit_roles_lazy_bf16_e7", "gemm_g1250_tdm_stage_f4_64x32_ks4_s2_epit_roles_bf16_e7",
     ]
 }
 
@@ -210,6 +223,30 @@ mod tests {
     }
 
     #[test]
+    fn no_dispatch_path_selects_the_vendor_ps_kernel_at_k_512() {
+        // K <= 512: the vendor persistent kernel hangs a cluster (single K iteration): every skinny shape keeps one of OUR kernels, whatever the vendor-preference rules say at larger K
+        assert!(!vendor_ps_safe(512) && !vendor_ps_safe(256) && vendor_ps_safe(1024));
+        for &m in &[1i64, 8, 16, 32, 64, 65, 100, 128] {
+            for &n in &[32i64, 64, 96, 160, 2112, 4096, 8192, 16384, 24576, 32768, 36864] {
+                let c = choose_skinny(m, n, 512).unwrap_or_else(|| panic!("no own kernel for {m} x {n} x 512 (the vendor kernel would be the fallback)"));
+                assert!(c.kernel.starts_with("gemm_g1250_tdm_stage_f4_64x") && c.cluster.is_none() && !c.persistent, "{m} {n}: {}", c.kernel);
+                assert!(shipped_kernel_names().contains(&c.kernel), "{} is not a registered shipped kernel", c.kernel);
+                // the 64-row-weights kernel needs N % 64 == 0, the 32-row one N % 32 == 0
+                assert_eq!(n % c.block.1 as i64, 0);
+            }
+        }
+        // the same shapes at K = 1024 .. 2048 still get our kernel where the vendor is not preferred, and the vendor preference exists only above K = 512
+        assert!(choose_skinny(128, 32768, 1024).is_none());   // vendor preferred and safe (K > 512)
+        assert!(choose_skinny(128, 32768, 512).is_some());    // never at K = 512
+        assert!(choose_skinny(64, 36864, 4096).is_none() && choose_skinny(64, 36864, 512).is_some());
+        // the general (non-skinny) dispatch never answers "vendor" either: it returns one of our kernels at K = 512 for every tile-divisible shape
+        for &(m, n) in &[(256i64, 256i64), (1024, 1024), (4096, 4096), (8192, 8192), (4096, 2048), (2048, 2048)] {
+            assert!(choose(m, n, 512).is_some(), "{m} x {n} x 512");
+            assert!(choose_shuffled(m, n, 512).is_some() && choose_bf16(m, n, 512).is_some() && choose_bf16_shuffled(m, n, 512).is_some(), "{m} x {n} x 512 (shuffled / bf16)");
+        }
+    }
+
+    #[test]
     fn skinny_rows_follow_the_paired_measurements() {
         // M <= 64, the decode list
         for &(nn, kk, want) in &[(7168i64, 2048i64, "64x64"), (2112, 7168, "64x32"), (24576, 1536, "64x64"), (32768, 512, "64x64"), (7168, 16384, "64x32"), (4096, 7168, "64x32"), (7168, 18432, "64x32"), (4096, 4096, "64x32"), (8192, 8192, "64x32"), (16384, 16384, "64x32")] {
@@ -225,7 +262,7 @@ mod tests {
         assert!(choose_skinny(128, 36864, 7168).is_none());
         assert!(choose_skinny(128, 16384, 16384).is_none());
         assert!(choose_skinny(128, 24576, 1536).is_none());
-        assert!(choose_skinny(128, 32768, 512).is_none());
+        assert!(choose_skinny(128, 32768, 1024).is_none());   // the vendor ties there (K > 512: allowed); at K = 512 our kernel is kept (the vendor kernel hangs a cluster at K <= 512)
         assert!(choose_skinny(128, 8192, 8192).is_some());
         assert!(choose_skinny(128, 7168, 18432).is_some());
         // outside the kernels' contract
