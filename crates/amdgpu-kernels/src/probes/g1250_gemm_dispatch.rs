@@ -2,6 +2,10 @@
 //! The rules are the measured dispatch table of docs/mxfp4-gemm-gfx1250-plan.md (node3, 2026-11-20 .. 22, paired against the vendor f4gemm); every choice
 //! names a kernel that satisfies its own launch contract for the shape (tile divisibility, the cluster grid, K slots), so a host following `choose` never
 //! trips a LAUNCH-REFUSED.
+//!
+//! SAFETY: the vendor `f4gemm` 256 x 256 persistent kernel is never an acceptable answer at K <= 512 (`vendor_ps_safe`): backend's path-sensitive barrier-count proof shows that with a single K iteration it
+//! leaves a cluster barrier waiting for workgroups that never signal it (a cluster hang). The dispatch functions keep one of OUR kernels there even where the vendor would be faster (tested for every skinny shape
+//! and the tile-divisible general shapes); a `None` means "no kernel of ours accepts the shape": refuse the launch, do not fall back to the vendor kernel.
 
 /// One dispatch decision: the kernel, its workgroup tile (the host's `BM BN` arguments), the cluster launch shape and the host options it needs.
 #[derive(Clone, Debug, PartialEq, Eq)]
