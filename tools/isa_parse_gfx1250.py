@@ -137,7 +137,8 @@ def parse(text):
         if not m:
             continue
         recs.append(dict(addr=int(m.group('addr'), 16), op=m.group('op'), rest=m.group('rest').strip(), words=[int(w, 16) for w in m.group('words').split()]))
-    recs = rejoin_scaled_wmma(recs)
+    # (the Inst{78} = 0 scaled WMMAs stay as the ld_scale_paired record + the matrix half's raw words: the front end's `decode_vop3px2`
+    # decodes them with the MSB state)
     out = []
     i = 0
     while i < len(recs):
@@ -244,12 +245,16 @@ def fix_msb(out):
         if r['op'] == 's_set_vgpr_msb':
             s, tracked = r['words'][0] & 0xff, True
             continue
-        if tracked or s == 0 or r.get('raw') or 'enc_args' not in r:
+        if s == 0 or r.get('raw') or 'enc_args' not in r:
             continue
         new = list(r['args'])
         for k, e in enumerate(r['enc_args']):
             pe = _vbase(e)
             if pe is None:
+                continue
+            # in a tracked region objdump's own annotation is authoritative; an unannotated operand there is rebuilt too (objdump can
+            # lose its MSB state at labels we do not see, and then prints bank-0 numbers under a non-zero field)
+            if tracked and _vbase(r['args'][k]) != pe:
                 continue
             key = (r['op'], k)
             fs = cand.get(key) or cand_ann.get(key)
