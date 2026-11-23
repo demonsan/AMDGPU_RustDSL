@@ -176,14 +176,24 @@ elif systemd-run --user --scope -q -p MemoryMax=1G true >/dev/null 2>&1; then RU
 else RUNNER="nice -n 10 bash `$PF"; fi
 setsid bash -c "`$RUNNER" &
 pg=`$!
+# the kill covers the payload's whole process TREE, not only its group: `timeout` (inside gpurun / gpu-lock) makes itself a process group
+# leader, so a group kill alone missed the GPU host processes of an aborted payload (node3, 2026-11-23)
+cat > `$W/.mx_tree.sh <<'MX_TREE_EOF'
+# kill_tree ROOT: every descendant of ROOT (collected before any kill, so none is reparented first), then ROOT's group
+r=`$1
+pids=`$(ps -e -o pid=,ppid= | awk -v r="`$r" '{p[`$1]=`$2} END {a[r]=1; ch=1; while (ch) {ch=0; for (x in p) if (!(x in a) && (p[x] in a)) {a[x]=1; ch=1}} for (x in a) print x}')
+kill -KILL `$pids 2>/dev/null
+kill -KILL -- -"`$r" 2>/dev/null
+exit 0
+MX_TREE_EOF
 # the watchdog is a process group of its own too: killing it must also kill its `sleep` (an orphaned sleep keeps the ssh session's
 # output open, so the session would only end at the deadline)
-setsid bash -c "sleep $TimeoutSec; if kill -0 `$pg 2>/dev/null; then echo '@@MI450-DEADLINE: payload exceeded $TimeoutSec s; killing its process group@@' >&2; kill -KILL -- -`$pg 2>/dev/null; fi" &
+setsid bash -c "sleep $TimeoutSec; if kill -0 `$pg 2>/dev/null; then echo '@@MI450-DEADLINE: payload exceeded $TimeoutSec s; killing its process tree@@' >&2; bash `$W/.mx_tree.sh `$pg; fi" &
 wd=`$!
 wait `$pg
 rc=`$?
 kill -KILL -- -`$wd 2>/dev/null
-# stragglers of the group (background children of the payload) never outlive it
+# stragglers of the group never outlive it (the tree kill above runs only while the payload is alive: its pid cannot be reused yet)
 kill -KILL -- -`$pg 2>/dev/null
 rm -f `$PF
 echo "@@MI450-END rc=`$rc@@"
