@@ -44,10 +44,42 @@ pub const KD_DIRECTIVES: &[&str] = &[
     "launch_abi", "split_ws_bytes", "split_ctr_bytes", "b_preshuffle", "scale_preshuffle", "persistent_grid", "split_k",
 ];
 
+/// Loop-head alignment: `.p2align n` before every label targeted by a branch BELOW it (a back edge).
+pub fn loop_align(asm: &str, n: u32) -> String {
+    let lines: Vec<&str> = asm.lines().collect();
+    let mut heads = std::collections::HashSet::new();
+    let mut seen: std::collections::HashMap<&str, usize> = std::collections::HashMap::new();
+    for (i, l) in lines.iter().enumerate() {
+        let s = l.trim();
+        if let Some(lab) = s.strip_suffix(':') {
+            if !lab.contains(' ') {
+                seen.insert(lab, i);
+            }
+            continue;
+        }
+        if s.starts_with("s_cbranch_") || s.starts_with("s_branch ") {
+            if let Some(tgt) = s.split_whitespace().nth(1) {
+                if seen.contains_key(tgt) {
+                    heads.insert(seen[tgt]);
+                }
+            }
+        }
+    }
+    let mut out = String::with_capacity(asm.len() + heads.len() * 16);
+    for (i, l) in lines.iter().enumerate() {
+        if heads.contains(&i) {
+            out.push_str(&format!("    .p2align {n}\n"));
+        }
+        out.push_str(l);
+        out.push('\n');
+    }
+    out
+}
+
 /// `emit` with the author's descriptor directives (`kd`) replacing the emitter's.
 pub fn emit_kd(m: &MFunction, a: &Alloc, kd: &[(String, i64)]) -> Result<String, String> {
     for (k, _) in kd {
-        if !KD_DIRECTIVES.contains(&k.as_str()) && !k.starts_with("g5:") && k != "xnack" && k != "wmma_reuse" && k != "interleave_density" {
+        if !KD_DIRECTIVES.contains(&k.as_str()) && !k.starts_with("g5:") && k != "xnack" && k != "wmma_reuse" && k != "interleave_density" && k != "loop_align" {
             return Err(format!("{}: kernel-descriptor directive `{k}` is not settable (known: {})", m.name, KD_DIRECTIVES.join(", ")));
         }
     }
@@ -348,6 +380,12 @@ pub fn emit_kd(m: &MFunction, a: &Alloc, kd: &[(String, i64)]) -> Result<String,
     // the next instruction in program order is one (G5 GV-1250-PERMPK16 checks the result)
     if !m.exact {
         out = permpk16_pad(&out);
+    }
+    // loop-head alignment (opt-in: kd `loop_align` = N or `AMDC_LOOP_ALIGN=N`, N = log2 bytes, 2..=8): every label that a LATER branch
+    // targets starts on a 2^N-byte boundary (`.p2align N`: the assembler pads with `s_nop 0`, executed once on the fall-through entry)
+    let la = kdv("loop_align").or_else(|| std::env::var("AMDC_LOOP_ALIGN").ok().and_then(|v| v.parse().ok())).unwrap_or(0);
+    if !m.exact && (2..=8).contains(&la) {
+        out = loop_align(&out, la as u32);
     }
     for _ in 0..kdv("code_end_pad").unwrap_or(0) {
         out.push_str("    s_code_end\n");

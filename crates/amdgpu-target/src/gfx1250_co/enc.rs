@@ -836,18 +836,31 @@ pub fn encode_line(line: &str, pc: usize, label: &dyn Fn(&str) -> Option<usize>)
 pub fn encode_text(asm: &str) -> Result<Vec<u8>, String> {
     let lines: Vec<&str> = asm.lines().map(|l| l.trim()).filter(|l| !l.is_empty() && !l.starts_with("//")).collect();
     let is_inst = |l: &str| !(l.ends_with(':') || (l.starts_with('.') && !l.starts_with(".long")));
+    // `.p2align N`: the assembler pads the code with `s_nop 0` (0xbf800000) up to a 2^N-byte boundary of the section (the function starts
+    // at a 256-byte boundary, so the function offset is enough); N <= 8
+    let align = |l: &str| -> Option<usize> {
+        let n: usize = l.strip_prefix(".p2align")?.trim().split(',').next()?.trim().parse().ok()?;
+        (n <= 8).then_some(1usize << n)
+    };
+    let pad = |pc: usize, a: usize| (a - pc % a) % a;
     let mut labels = std::collections::HashMap::new();
     let mut pc = 0usize;
     for l in &lines {
         if l.ends_with(':') {
             labels.insert(l.trim_end_matches(':').to_string(), pc);
+        } else if let Some(a) = align(l) {
+            pc += pad(pc, a);
         } else if is_inst(l) {
             pc += encode_line(l, pc, &|_| Some(0))?.len();
         }
     }
     let mut out = Vec::new();
     for l in &lines {
-        if is_inst(l) {
+        if let Some(a) = align(l) {
+            for _ in 0..pad(out.len(), a) / 4 {
+                out.extend_from_slice(&0xbf80_0000u32.to_le_bytes());
+            }
+        } else if is_inst(l) {
             let pc = out.len();
             out.extend(encode_line(l, pc, &|n| labels.get(n).copied())?);
         }
