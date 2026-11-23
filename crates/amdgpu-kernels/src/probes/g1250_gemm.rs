@@ -1630,7 +1630,9 @@ pub fn gemm_tdm_stage_f4_ring(name: &str, sh: F4Shape, coop: bool, grouped: bool
             assert!(!diag || (cw == 128 && sh.tm == 4), "diag: cw 128 (256-byte rows) and 4 blocks of 32 columns per wave");
             let rows_iter: Vec<(i32, i32)> = if diag { Vec::new() } else { (0..sh.tm).flat_map(|i| (0..sh.tn).map(move |j| (i, j))).collect() };
             if diag {
-                let rot = b.let_(Op::AndI32(Opnd::Val(m), Opnd::I32(7)));
+                // `_diag2`: a 2-stage rotation by m & 3 (lanes m, m + 4 share positions: 2-way within an 8-lane group)
+                let nst: usize = if name.contains("_diag2") { 2 } else { 3 };
+                let rot = b.let_(Op::AndI32(Opnd::Val(m), Opnd::I32(if nst == 2 { 3 } else { 7 })));
                 // per-lane all-ones / zero masks of the rotation bits: one v_bfi_b32 per moved dword (no compare / vcc per select)
                 let bits: Vec<ValueId> = (0..3).map(|bb| b.bind_i32(amdgpu_dsl::I32::c(0) - ((ev(rot) >> bb) & 1))).collect();
                 let cbits: Option<Vec<ValueId>> = if name.contains("_diagsel") {
@@ -1664,7 +1666,7 @@ pub fn gemm_tdm_stage_f4_ring(name: &str, sh: F4Shape, coop: bool, grouped: bool
                         })
                         .collect();
                     // rotate left by rot: stage bb moves chunk (t + 2^bb) to t where bit bb of rot is set
-                    for bb in 0..3usize {
+                    for bb in 0..nst {
                         let sh_ = 1usize << bb;
                         let prev = ch.clone();
                         for tt in 0..8usize {
