@@ -34,3 +34,15 @@ manifest:
 ```bash
 bash tools/container/cargo.sh run -q --release --bin amdc -- added-table --out tests/golden/added_table.tsv
 ```
+
+## `loop_heads.tsv`
+
+The loop heads of the shipped gfx1250 kernels (the GEMM dispatch kernels and the production MLA kernels; `amdc loop-heads --shipped`): kernel,
+loop index, label, byte offset from the kernel's first instruction, loop bytes. A loop's speed on gfx1250 depends on where its code sits
+(measured: the same loop body 15 % slower at another address; the per-SIMD instruction store holds 4 KB, so two role loops of > 4 KB each are
+refetched every iteration). A change of this file means a shipped loop MOVED: re-tune its placement (`tools/mi450/place_tune.sh`, pinned
+with the kernel's kd `loop_pad:<i>`) on hardware before regenerating it. `crates/amdc/tests/loop_heads.rs` checks it in `cargo test`.
+
+```bash
+bash tools/container/cargo.sh run -q --release --bin amdc -- loop-heads --shipped --write tests/golden/loop_heads.tsv
+```
