@@ -192,6 +192,8 @@ pub struct TdmF4Body {
     pub spread_ord: bool,
     /// `vloop`: the vendor-shaped loop (see `vloop`); the fragments of the next step are loop-carried (`xvars`)
     pub vloop: bool,
+    /// `vipf`: instruction prefetch of the once-per-tile code (the special / last edge and the epilogue are fetched cold every tile otherwise)
+    pub vipf: bool,
     /// wide scale loads: ONE `ds_load_b128` per scale row block at the start of the window returns the scales of all four sub-steps (16 bytes per row = K / 32 for 512 K): 8 - 12 LDS instructions per window instead of 48
     pub wsc: bool,
     /// K rotation (cluster kernels): the tile's K slices are visited from a per-cluster start (physical K offset = (logical + rot) mod K): the clusters of a row / column no longer request the same A / B slice at the same time
@@ -430,6 +432,14 @@ impl TdmF4Body {
         };
         let nitems = items.len();
         let persist = self.carry && self.first_tile.is_some();
+        if false && self.vipf && persist {
+            // the code of the tile that follows this point (the prologue, the special first edge): 16 KiB ahead of the program counter
+            let pc = b.get_pc();
+            let zero = b.c_i32(0);
+            for k in 0..4u32 {
+                b.prefetch_inst_len(pc, k * 4096, zero, 31);
+            }
+        }
         b.assume_trusted(nkv, amdgpu_dsl::Ext::c(if persist { 12 } else { 4 }), nkv_bound.clone(), "vloop launch contract: K a multiple of 1024 and at least 1024 (persistent: at least 3072, the special first and the carrying last edge are peeled): nkv = K / 256 is a multiple of 4, >= 4 (12)");
         let ks_stage = 128 * sh.ks;
         // ---- prologue. Non-persistent: the four stages of the ring (stages 0 .. 3 into slots 0 .. 3). Persistent (carry): the first tile issues its stages 0 .. 3 (two top-level markers `if`: stages 0 + 2, 1 + 3), a later tile finds stages 0 and 1
@@ -651,6 +661,14 @@ impl TdmF4Body {
             let vs = b.declare_vars(&state);
             self.bind_state(&vs);
             edge(self, b, 0, Opnd::I32(0), amdgpu_dsl::I32::c(0));
+            if false && self.vipf {
+                // the last edge and the epilogue come after the steady loop body (~9 KiB): 8 .. 40 KiB ahead of the program counter
+                let pc = b.get_pc();
+                let zero = b.c_i32(0);
+                for k in 2..10u32 {
+                    b.prefetch_inst_len(pc, k * 4096, zero, 31);
+                }
+            }
             let one = b.c_i32(1);
             let mut inits: Vec<(DType, Opnd)> = vec![(DType::I32, Opnd::Val(one))];
             for (k, v) in vs.iter().enumerate() {
