@@ -127,7 +127,7 @@ pub fn loop_align(asm: &str, n: u32) -> String {
 /// `emit` with the author's descriptor directives (`kd`) replacing the emitter's.
 pub fn emit_kd(m: &MFunction, a: &Alloc, kd: &[(String, i64)]) -> Result<String, String> {
     for (k, _) in kd {
-        if !KD_DIRECTIVES.contains(&k.as_str()) && !k.starts_with("g5:") && k != "xnack" && k != "wmma_reuse" && k != "interleave_density" && k != "loop_align" {
+        if !KD_DIRECTIVES.contains(&k.as_str()) && !k.starts_with("g5:") && k != "xnack" && k != "wmma_reuse" && k != "interleave_density" && k != "loop_align" && !k.starts_with("loop_pad:") {
             return Err(format!("{}: kernel-descriptor directive `{k}` is not settable (known: {})", m.name, KD_DIRECTIVES.join(", ")));
         }
     }
@@ -437,7 +437,10 @@ pub fn emit_kd(m: &MFunction, a: &Alloc, kd: &[(String, i64)]) -> Result<String,
     }
     // loop placement experiments (opt-in `AMDC_LOOP_PAD=i:P[,j:Q..]`): P bytes of `s_nop 0` (P a multiple of 4) before the i-th loop head
     // (back-edge target, in text order; executed once per entry on the fall-through path)
-    if let (false, Ok(spec)) = (m.exact, std::env::var("AMDC_LOOP_PAD")) {
+    // (a kernel pins its placement with kd entries `loop_pad:<i>` = bytes: jumped-over padding before loop head i; the env spec wins)
+    let kd_pads: Vec<String> = kd.iter().filter_map(|(k, v)| k.strip_prefix("loop_pad:").map(|i| format!("{i}:{v}j"))).collect();
+    let pad_spec = std::env::var("AMDC_LOOP_PAD").ok().or_else(|| (!kd_pads.is_empty()).then(|| kd_pads.join(",")));
+    if let (false, Some(spec)) = (m.exact, pad_spec) {
         // (`i:Pj`: the padding is jumped over - `s_branch` around it - so it moves the code without delaying the waves)
         let pads: Vec<(usize, usize, bool)> = spec
             .split(',')
