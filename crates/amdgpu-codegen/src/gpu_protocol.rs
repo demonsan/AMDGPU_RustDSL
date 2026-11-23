@@ -86,6 +86,10 @@ struct Ev {
     plain: bool,
     /// the carry form of the persistent tile loop: this produce event is the NEXT tile's first stage (live until the body ends)
     carried: bool,
+    /// the LDS bytes [lo, hi) the event's accesses may touch (their union, over the simulated wave's lanes); None = unknown (the whole slot)
+    bytes: Option<(i64, i64)>,
+    /// some access of the event has an unknown byte range
+    bytes_unknown: bool,
 }
 
 struct Trace {
@@ -97,6 +101,12 @@ struct Trace {
     infos: Vec<TraceInfo>,
     /// `bar_from[k]`: a barrier sits at item index k or later (suffix flags, len = items + 1)
     bar_from: Vec<bool>,
+    /// launch fact `g5:persistent_tile_overlap_stores`: the tensor STORE events still outstanding at the end of a persistent tile body (their
+    /// LDS reads run on into the next tile), and the phase from which the next tile's accesses are after their retirement (the first barrier
+    /// after the counted wait that retires them in the next tile's prefix; None: never retired there). `check_tail_stores` requires every write
+    /// of their bytes (any wave) in the next tile to come from that phase on.
+    tail_stores: Vec<usize>,
+    tail_publish: Option<u32>,
 }
 
 /// Regions whose markers the intra-workgroup simulator must not interpret: counted-trust regions and inter-block (last-arriver) regions.
@@ -297,12 +307,187 @@ struct Sim<'a> {
     lane_tid: Option<i64>,
     /// the outcomes of the wave-divergent ifs decided by `lane_tid` (statement, outcome): the wave's role signature
     role_sig: Vec<(usize, bool)>,
+    /// see `Trace::tail_stores`
+    tail_stores: Vec<usize>,
+    tail_publish: Option<u32>,
+    /// the defining operation of every value (byte ranges of LDS accesses)
+    defs: std::rc::Rc<HashMap<ValueId, Op>>,
+    /// the work-item ids the byte-range evaluation assumes (the lanes of the wave whose private-region key the event names)
+    lanes: std::cell::Cell<Option<(i64, i64)>>,
 }
 
 /// The most runtime ifs inside loops that one simulated path may decide (2^6 paths of this kind at most per role): beyond it the kernel is rejected as unsupported.
 const LOOP_IF_BUDGET: usize = 6;
 
+thread_local! {
+    static DEFS_INDEX: std::cell::RefCell<Option<(String, usize, std::rc::Rc<HashMap<ValueId, Op>>)>> = const { std::cell::RefCell::new(None) };
+}
+
+/// The defining op of every `Let` value of `f` (shared by the traces of one function: keyed by the function's name and size).
+fn defs_index(f: &Function) -> std::rc::Rc<HashMap<ValueId, Op>> {
+    let key = (f.name.clone(), f.stmts().len());
+    DEFS_INDEX.with(|d| {
+        if let Some((a, n, m)) = d.borrow().as_ref() {
+            if *a == key.0 && *n == key.1 {
+                return m.clone();
+            }
+        }
+        let mut m: HashMap<ValueId, Op> = HashMap::default();
+        for s in f.stmts() {
+            if let Stmt::Let { dst, op } = s {
+                m.insert(*dst, op.clone());
+            }
+        }
+        let m = std::rc::Rc::new(m);
+        *d.borrow_mut() = Some((key.0.clone(), key.1, m.clone()));
+        m
+    })
+}
+
 impl<'a> Sim<'a> {
+    /// The interval of an integer operand over the simulated wave's lanes (WorkitemId ranges over the wave's 32 lanes when the
+    /// representative lane is known, else over the workgroup): constants, known variables / values, and + * << >> & | of them.
+    fn iv(&self, o: &Opnd, depth: u32) -> Option<(i64, i64)> {
+        if depth > 24 {
+            return None;
+        }
+        match o {
+            Opnd::I32(c) => Some((*c as i64, *c as i64)),
+            Opnd::Var(_) => match self.cv(o) {
+                CV::K(x) => Some((x, x)),
+                CV::U => None,
+            },
+            Opnd::Val(v) => {
+                if let CV::K(x) = self.cv(o) {
+                    return Some((x, x));
+                }
+                let op = self.defs.get(v)?;
+                let go = |x: &Opnd| self.iv(x, depth + 1);
+                let nonneg = |r: (i64, i64)| r.0 >= 0;
+                Some(match op {
+                    Op::WorkitemId => match (self.lanes.get(), self.lane_tid) {
+                        (Some(r), _) => r,
+                        (None, Some(t)) => (t / 32 * 32, t / 32 * 32 + 31),
+                        (None, None) => (0, self.f.workgroup_size as i64 - 1),
+                    },
+                    Op::MovS { a, .. } | Op::MovV { a, .. } | Op::BitcastI32(a) | Op::ReadFirstLane(a) => go(a)?,
+                    Op::AddI32(a, b) => {
+                        let (x, y) = (go(a)?, go(b)?);
+                        (x.0 + y.0, x.1 + y.1)
+                    }
+                    Op::AddK { a, k } => {
+                        let x = go(a)?;
+                        (x.0 + *k as i64, x.1 + *k as i64)
+                    }
+                    Op::MulI32(a, b) => {
+                        let (x, y) = (go(a)?, go(b)?);
+                        if !nonneg(x) || !nonneg(y) {
+                            return None;
+                        }
+                        (x.0 * y.0, x.1 * y.1)
+                    }
+                    Op::ShlI32(a, b) => {
+                        let (x, s) = (go(a)?, go(b)?);
+                        if s.0 != s.1 || !(0..31).contains(&s.0) || !nonneg(x) {
+                            return None;
+                        }
+                        (x.0 << s.0, x.1 << s.0)
+                    }
+                    Op::LshrI32(a, b) => {
+                        let (x, s) = (go(a)?, go(b)?);
+                        if s.0 != s.1 || !(0..32).contains(&s.0) || !nonneg(x) {
+                            return None;
+                        }
+                        (x.0 >> s.0, x.1 >> s.0)
+                    }
+                    Op::AndI32(a, b) => {
+                        let (x, y) = (go(a), go(b));
+                        match (x, y) {
+                            (Some(x), Some(m)) if m.0 == m.1 && m.0 >= 0 && nonneg(x) => (0, x.1.min(m.0)),
+                            (Some(m), Some(x)) if m.0 == m.1 && m.0 >= 0 && nonneg(x) => (0, x.1.min(m.0)),
+                            (_, Some(m)) | (Some(m), _) if m.0 == m.1 && m.0 >= 0 => (0, m.0),
+                            _ => return None,
+                        }
+                    }
+                    _ => return None,
+                })
+            }
+            Opnd::F32(_) => None,
+        }
+    }
+
+    /// The LDS bytes [lo, hi) an LDS statement may touch over the simulated wave's lanes (None: unknown).
+    fn lds_bytes(&self, st: &Stmt) -> Option<(i64, i64)> {
+        let span = |addr: &Opnd, size: i64| self.iv(addr, 0).map(|(lo, hi)| (lo, hi + size));
+        let ty_size = |ty: &amdgpu_dsl::MemTy| -> i64 {
+            use amdgpu_dsl::MemTy as M;
+            match ty {
+                M::U8 | M::I8 => 1,
+                M::U16 | M::I16 => 2,
+                M::B32 => 4,
+                M::B64 | M::TrB8 => 8,
+                M::B96 => 12,
+                M::B128 => 16,
+            }
+        };
+        match st {
+            Stmt::StoreLdsB32 { addr, .. } => span(addr, 4),
+            Stmt::StoreLdsB64 { addr, .. } => span(addr, 8),
+            Stmt::StoreLdsB128 { addr, .. } => span(addr, 16),
+            Stmt::StoreLdsN { addr, ty, .. } => span(addr, ty_size(ty)),
+            Stmt::Let { op, .. } => match op {
+                Op::LoadLdsB32 { addr } | Op::LoadLdsTrB16 { addr } => span(addr, 4),
+                Op::LoadLdsB64 { addr } | Op::LoadLdsTrB8 { addr } => span(addr, 8),
+                Op::LoadLdsB128 { addr } | Op::LoadLdsTr16B128 { addr } => span(addr, 16),
+                Op::LoadLdsN { addr, ty } => span(addr, ty_size(ty)),
+                _ => None,
+            },
+            Stmt::TensorLoadToLds { g0, g1, .. } | Stmt::TensorStoreFromLds { g0, g1, .. } => {
+                let words = |o: &Opnd| -> Option<Vec<Opnd>> {
+                    let Opnd::Val(v) = o else { return None };
+                    match self.defs.get(v)? {
+                        Op::RsrcCat { words } => Some(words.to_vec()),
+                        Op::SgprCat8 { words } => Some(words.to_vec()),
+                        _ => None,
+                    }
+                };
+                let (w0, w1) = (words(g0)?, words(g1)?);
+                let k = |o: &Opnd| self.iv(o, 0).filter(|r| r.0 == r.1).map(|r| r.0);
+                let lds = self.iv(&w0[1], 0)?;
+                let d0 = k(&w1[0])?;
+                if (d0 >> 20) & 1 != 0 {
+                    return None;   // LDS padding: the span is larger than the tile
+                }
+                let esz = 1i64 << ((d0 >> 16) & 3);
+                let t0 = (k(&w1[3])? >> 16) & 0xffff;
+                let t1 = (k(&w1[4])? & 0xffff).max(1);
+                Some((lds.0, lds.1 + t0 * t1 * esz))
+            }
+            _ => None,
+        }
+    }
+
+    /// Adds an access's byte range to the open event `e`.
+    fn add_bytes(&mut self, e: usize, st: &Stmt) {
+        // a private region's slot is the issuing wave's key (its wave index, `lds_private`): the event's lanes are that wave's
+        if self.f.contract.tiles[self.evs[e].tile].private {
+            let s = self.evs[e].slot;
+            self.lanes.set(Some((s * 32, s * 32 + 31)));
+        }
+        let r = self.lds_bytes(st);
+        self.lanes.set(None);
+        match r {
+            Some((lo, hi)) => {
+                let ev = &mut self.evs[e];
+                ev.bytes = Some(match ev.bytes {
+                    Some((a, b)) => (a.min(lo), b.max(hi)),
+                    None => (lo, hi),
+                });
+            }
+            None => self.evs[e].bytes_unknown = true,
+        }
+    }
+
     fn cv(&self, o: &Opnd) -> CV {
         match o {
             Opnd::I32(c) => CV::K(*c as i64),
@@ -486,11 +671,12 @@ impl<'a> Sim<'a> {
         // the rest quiescent: tensor operations / accesses outside the carried events
         let carried: Vec<(usize, usize)> = car.iter().map(|e| (e.start, e.last)).collect();
         let is_carried = |k: usize| carried.iter().any(|&(s, l)| k >= s && k <= l);
-        let body = &self.items[first.min(self.items.len())..];
         let at = |k: usize| first + k;
-        // (`persistent_tile_overlap_stores`, a TRUSTED fact: the epilogue's tensor stores may stay in flight into the next tile, as in `quiescent_at_end`)
-        let overlap = f.kd.iter().any(|(key, v)| key == "g5:persistent_tile_overlap_stores" && *v != 0);
-        let undrained = !overlap && body.iter().enumerate().rposition(|(k, it)| matches!(it, Item::Tensor) && !is_carried(at(k))).map_or(false, |lt| !body[lt + 1..].iter().any(|it| matches!(it, Item::WaitTensor { count: 0, .. })));
+        // (`persistent_tile_overlap_stores`: the epilogue's tensor stores may stay in flight into the next tile - CHECKED, `tail_store_events`)
+        let overlap = false;
+        let tail = self.tail_store_events(first, &|k| is_carried(k));
+        let body = &self.items[first.min(self.items.len())..];
+        let undrained = !overlap && tail.is_none() && body.iter().enumerate().rposition(|(k, it)| matches!(it, Item::Tensor) && !is_carried(at(k))).map_or(false, |lt| !body[lt + 1..].iter().any(|it| matches!(it, Item::WaitTensor { count: 0, .. })));
         // (accesses of PRIVATE regions - one wave's own bytes, e.g. a dedicated output staging area - need no barrier before the next tile:
         // no other wave reads or writes them; the wave's own program order / waits order its accesses)
         let private: Vec<(usize, usize)> = evs.iter().filter(|e| f.contract.tiles[e.tile].private).map(|e| (e.start, e.last)).collect();
@@ -507,10 +693,11 @@ impl<'a> Sim<'a> {
     /// The state at the end of a tile body must equal the state at its start, so that simulating one iteration covers them all: every tensor operation of the body completed (a
     /// `wait_tensorcnt 0` after the last one) and a barrier after the body's last LDS access (the next tile's first stage overwrites a slot another wave may still read).
     fn quiescent_at_end(&mut self, first: usize, stmt: usize) {
+        let tail = self.tail_store_events(first, &|_| false);
         let (undrained, unfenced) = {
             let body = &self.items[first.min(self.items.len())..];
-            let overlap = self.f.kd.iter().any(|(k, v)| k == "g5:persistent_tile_overlap_stores" && *v != 0);
-            let undrained = !overlap && body.iter().rposition(|it| matches!(it, Item::Tensor)).map_or(false, |lt| !body[lt + 1..].iter().any(|it| matches!(it, Item::WaitTensor { count: 0, .. })));
+            let overlap = false;
+            let undrained = !overlap && tail.is_none() && body.iter().rposition(|it| matches!(it, Item::Tensor)).map_or(false, |lt| !body[lt + 1..].iter().any(|it| matches!(it, Item::WaitTensor { count: 0, .. })));
             let unfenced = body.iter().rposition(|it| matches!(it, Item::Access { .. } | Item::Tensor)).map_or(false, |la| !body[la + 1..].iter().any(|it| matches!(it, Item::Barrier { .. })));
             (undrained, unfenced)
         };
@@ -520,6 +707,50 @@ impl<'a> Sim<'a> {
         if unfenced {
             self.diag("GV-TILE-UNSUPPORTED", Severity::Error, stmt, format!("stmt {stmt}: the persistent tile loop's body has no workgroup barrier after its last LDS access: the next tile's first stage could overwrite a slot another wave still reads"));
         }
+    }
+
+    /// Launch fact `g5:persistent_tile_overlap_stores`: the tensor operations outstanding at the end of the tile body (after its last
+    /// `wait_tensor(0)`, the carried stage excepted) may stay in flight into the next tile when ALL of them are STORES. They complete in order
+    /// with the wave's later tensor operations, so the next tile's first counted `s_wait_tensorcnt n` with at least n tensor operations issued
+    /// before it in the body retires them; the first barrier after it publishes that. Recorded (`tail_stores`, `tail_publish`) and checked
+    /// against every write of their bytes by `check_tail_stores`. Some(()) when the fact applies, None otherwise.
+    fn tail_store_events(&mut self, first: usize, carried: &dyn Fn(usize) -> bool) -> Option<()> {
+        if !self.f.kd.iter().any(|(k, v)| k == "g5:persistent_tile_overlap_stores" && *v != 0) {
+            return None;
+        }
+        let n = self.items.len();
+        let first = first.min(n);
+        let last_drain = (first..n).rev().find(|&k| matches!(self.items[k], Item::WaitTensor { count: 0, .. }));
+        let from = last_drain.map_or(first, |k| k + 1);
+        let mut evs: Vec<usize> = Vec::new();
+        for k in from..n {
+            if !matches!(self.items[k], Item::Tensor) || carried(k) {
+                continue;
+            }
+            let e = self.evs.iter().position(|e| e.tensor && e.start <= k && k <= e.last)?;
+            if self.evs[e].produce {
+                return None;
+            }
+            if !evs.contains(&e) {
+                evs.push(e);
+            }
+        }
+        // the retirement in the next tile's prefix (the body from its start: the same code)
+        let mut issued = 0usize;
+        let mut retire: Option<usize> = None;
+        for k in first..n {
+            match self.items[k] {
+                Item::Tensor => issued += 1,
+                Item::WaitTensor { count, .. } if issued >= count as usize => {
+                    retire = Some(k);
+                    break;
+                }
+                _ => {}
+            }
+        }
+        self.tail_publish = retire.and_then(|r| self.items[r + 1..].iter().find_map(|it| if let Item::Barrier { ord } = it { Some(ord + 1) } else { None }));
+        self.tail_stores = evs;
+        Some(())
     }
 
     fn diag(&mut self, code: &'static str, sev: Severity, stmt: usize, msg: String) {
@@ -571,7 +802,7 @@ impl<'a> Sim<'a> {
                     self.open = None;
                     return;
                 }
-                let ev = Ev { produce, tile: ti, slot: s, ver: v, ord: self.ord, stmt: i, start: self.items.len(), last: self.items.len(), dma: false, ds: false, tensor: false, asyncld: false, atomic: false, plain: false, carried: false, n_acc: 0, global, coherent: true, outer: self.outer };
+                let ev = Ev { produce, tile: ti, slot: s, ver: v, ord: self.ord, stmt: i, start: self.items.len(), last: self.items.len(), dma: false, ds: false, tensor: false, asyncld: false, atomic: false, plain: false, carried: false, n_acc: 0, global, coherent: true, outer: self.outer, bytes: None, bytes_unknown: false };
                 self.evs.push(ev);
                 let idx = self.evs.len() - 1;
                 self.items.push(Item::Open);
@@ -640,6 +871,7 @@ impl<'a> Sim<'a> {
             } {
                 match self.open {
                     Some(e) if !self.evs[e].global && self.evs[e].produce == write => {
+                        self.add_bytes(e, st);
                         self.items.push(Item::Tensor);
                         let pos = self.items.len() - 1;
                         let ev = &mut self.evs[e];
@@ -666,6 +898,7 @@ impl<'a> Sim<'a> {
                         if produce != write {
                             self.diag("GV-TILE-KIND", Severity::Error, i, format!("stmt {i}: an LDS {} is issued under a tile_{} marker (stmt {})", if write { "write / DMA" } else { "read" }, if produce { "produce" } else { "consume" }, self.evs[e].stmt));
                         } else {
+                            self.add_bytes(e, st);
                             self.items.push(Item::Access { dma });
                             let pos = self.items.len() - 1;
                             let ev = &mut self.evs[e];
@@ -1528,7 +1761,7 @@ fn role_split(f: &Function, div: &HashSet<usize>) -> Option<Vec<i64>> {
         let mut diags = Vec::new();
         let mut untagged = BTreeSet::new();
         let mut unsupported = Vec::new();
-        let mut sim = Sim { f, role: 0, n: 1, div, vals: HashMap::default(), vars: HashMap::default(), items: Vec::new(), evs: Vec::new(), ord: 0, sig: 0, open: None, outer: -1, diags: &mut diags, untagged: &mut untagged, steps: 0, break_taken: false, decisions: Vec::new(), dpos: 0, taken: Vec::new(), loop_depth: 0, in_role: false, unsupported: &mut unsupported, brk_ord: 0, exit_body: false, loop_ifs: false, loop_decisions: 0, occ: HashMap::default(), cond_memo: HashMap::default(), lane_tid: Some(tid), role_sig: Vec::new() };
+        let mut sim = Sim { f, role: 0, n: 1, div, vals: HashMap::default(), vars: HashMap::default(), items: Vec::new(), evs: Vec::new(), ord: 0, sig: 0, open: None, outer: -1, diags: &mut diags, untagged: &mut untagged, steps: 0, break_taken: false, decisions: Vec::new(), dpos: 0, taken: Vec::new(), loop_depth: 0, in_role: false, unsupported: &mut unsupported, brk_ord: 0, exit_body: false, loop_ifs: false, loop_decisions: 0, occ: HashMap::default(), cond_memo: HashMap::default(), lane_tid: Some(tid), role_sig: Vec::new(), tail_stores: Vec::new(), tail_publish: None, defs: defs_index(f), lanes: std::cell::Cell::new(None) };
         sim.exec(0, f.stmts().len());
         let mut s = sim.role_sig.clone();
         s.sort();
@@ -1563,7 +1796,7 @@ fn enumerate_traces_at(f: &Function, role: usize, n: usize, div: &HashSet<usize>
             diags.push(("GV-TILE-UNSUPPORTED", Severity::Error, 0, format!("more than 256 control-flow paths through the wave-uniform runtime ifs of role {role}: the tile protocol is not simulated for all of them")));
             break;
         }
-        let mut sim = Sim { f, role, n, div, vals: HashMap::default(), vars: HashMap::default(), items: Vec::new(), evs: Vec::new(), ord: 0, sig: 0, open: None, outer: -1, diags, untagged, steps: 0, break_taken: false, decisions: prefix.clone(), dpos: 0, taken: Vec::new(), loop_depth: 0, in_role: false, unsupported: &mut unsupported, brk_ord: 0, exit_body: false, loop_ifs: f.kd.iter().any(|(k, v)| k == "g5:loop_ifs_explored" && *v != 0), loop_decisions: 0, occ: HashMap::default(), cond_memo: HashMap::default(), lane_tid, role_sig: Vec::new() };
+        let mut sim = Sim { f, role, n, div, vals: HashMap::default(), vars: HashMap::default(), items: Vec::new(), evs: Vec::new(), ord: 0, sig: 0, open: None, outer: -1, diags, untagged, steps: 0, break_taken: false, decisions: prefix.clone(), dpos: 0, taken: Vec::new(), loop_depth: 0, in_role: false, unsupported: &mut unsupported, brk_ord: 0, exit_body: false, loop_ifs: f.kd.iter().any(|(k, v)| k == "g5:loop_ifs_explored" && *v != 0), loop_decisions: 0, occ: HashMap::default(), cond_memo: HashMap::default(), lane_tid, role_sig: Vec::new(), tail_stores: Vec::new(), tail_publish: None, defs: defs_index(f), lanes: std::cell::Cell::new(None) };
         sim.exec(0, f.stmts().len());
         if sim.steps > 2_000_000 {
             sim.diags.push(("GV-TILE-UNSUPPORTED", Severity::Error, 0, "the tile simulation exceeded its step budget (2M statements): it is incomplete, so the protocol is NOT certified".to_string()));
@@ -1574,13 +1807,15 @@ fn enumerate_traces_at(f: &Function, role: usize, n: usize, div: &HashSet<usize>
             work.push(alt);
         }
         let taken = sim.taken.clone();
+        let tail_stores = std::mem::take(&mut sim.tail_stores);
+        let tail_publish = sim.tail_publish;
         let (items, evs) = (std::mem::take(&mut sim.items), std::mem::take(&mut sim.evs));
         let infos = evs.iter().map(|ev| analyse_trace(&items, ev)).collect();
         let mut bar_from = vec![false; items.len() + 1];
         for k in (0..items.len()).rev() {
             bar_from[k] = bar_from[k + 1] || matches!(items[k], Item::Barrier { .. });
         }
-        out.push(Trace { items, evs, path: taken, infos, bar_from });
+        out.push(Trace { items, evs, path: taken, infos, bar_from, tail_stores, tail_publish });
     }
     for (stmt, msg) in unsupported {
         if !diags.iter().any(|d| d.0 == "GV-TILE-UNSUPPORTED" && d.2 == stmt) {
@@ -1609,8 +1844,46 @@ pub fn with_reference_pair_checks<R>(g: impl FnOnce() -> R) -> R {
     r
 }
 
+/// `g5:persistent_tile_overlap_stores`: a tensor store outstanding at the end of a tile body reads bytes the next tile may rewrite while the
+/// read is in flight. Every write of those bytes, by any wave, must come from the phase that publishes the store's retirement in the next
+/// tile on (`Trace::tail_publish`); a store never retired there is an error. Byte ranges as in the private-region O3 check (the whole slot
+/// when a range is unknown).
+fn check_tail_stores(f: &Function, traces: &[&Trace], diags: &mut Vec<(&'static str, Severity, usize, String)>) {
+    let slot_span = |e: &Ev| {
+        let t = &f.contract.tiles[e.tile];
+        (t.base + e.slot * t.slot_size, t.base + (e.slot + 1) * t.slot_size)
+    };
+    let span = |e: &Ev| if e.bytes_unknown { slot_span(e) } else { e.bytes.unwrap_or_else(|| slot_span(e)) };
+    let mut push = |diags: &mut Vec<(&'static str, Severity, usize, String)>, stmt: usize, msg: String| {
+        if !diags.iter().any(|d| d.0 == "GV-TILE-RACE" && d.2 == stmt) {
+            diags.push(("GV-TILE-RACE", Severity::Error, stmt, msg));
+        }
+    };
+    for t in traces.iter() {
+        for &si in &t.tail_stores {
+            let s = &t.evs[si];
+            let name = &f.contract.tiles[s.tile].name;
+            let Some(publish) = t.tail_publish else {
+                push(diags, s.stmt, format!("stmt {}: the tensor store of `{name}`[{}] stays in flight into the next tile (g5:persistent_tile_overlap_stores), but no counted s_wait_tensorcnt followed by a barrier retires it in the tile's prefix", s.stmt, s.slot));
+                continue;
+            };
+            let (lo, hi) = span(s);
+            for u in traces.iter() {
+                for p in u.evs.iter().filter(|p| p.produce && !p.global) {
+                    let (plo, phi) = span(p);
+                    if plo >= hi || lo >= phi || p.ord >= publish {
+                        continue;
+                    }
+                    push(diags, s.stmt, format!("stmt {}: the tensor store of `{name}`[{}] (bytes [{lo}, {hi})) stays in flight into the next tile (g5:persistent_tile_overlap_stores), and the next tile writes bytes [{plo}, {phi}) (stmt {}, phase {}) before the phase {publish} that publishes the store's retirement", s.stmt, s.slot, p.stmt, p.ord));
+                }
+            }
+        }
+    }
+}
+
 fn check_pair(f: &Function, traces: &[&Trace], n: usize, diags: &mut Vec<(&'static str, Severity, usize, String)>, checked: &mut usize, own_reuse: &std::collections::BTreeMap<(usize, String), bool>, owned: &std::collections::BTreeMap<usize, bool>) {
     let reference = REFERENCE_PAIR_CHECKS.with(|c| c.get());
+    check_tail_stores(f, traces, diags);
     // OWNER events (lds_owned, every access proven in the issuing thread's own words): never conflict with each other across threads
     let is_owner = |ev: &Ev| f.contract.tiles[ev.tile].owned.is_some() && owned.get(&ev.stmt).copied().unwrap_or(false);
     struct Info {
@@ -1705,6 +1978,27 @@ fn check_pair(f: &Function, traces: &[&Trace], n: usize, diags: &mut Vec<(&'stat
                     diags.push(("GV-TILE-STALE", Severity::Error, stmt, format!("stmt {stmt}: read of the private region `{tname}` expects version {} but this wave's latest completed version is {} (stmt {}) {where_}", c.ev.ver, p.ev.ver, p.ev.stmt)));
                 }
                 Some(_) => {}
+            }
+            // O3 for an ASYNC read of the wave's own region (a tensor store reading its LDS source): the wave's next write of bytes it reads
+            // must wait for the read to retire (a counted s_wait_tensorcnt) - program order does not order an in-flight TDM read against a
+            // later write. Byte-precise: the events' LDS byte ranges (the whole slot when a range is unknown)
+            if c.ev.tensor {
+                let slot_span = |e: &Ev| {
+                    let t = &f.contract.tiles[e.tile];
+                    (t.base + e.slot * t.slot_size, t.base + (e.slot + 1) * t.slot_size)
+                };
+                let span = |e: &Ev| if e.bytes_unknown { slot_span(e) } else { e.bytes.unwrap_or_else(|| slot_span(e)) };
+                let (clo, chi) = span(&c.ev);
+                for p in own.iter().filter(|p| p.ev.start > c.ev.start) {
+                    let (plo, phi) = span(&p.ev);
+                    if plo >= chi || clo >= phi {
+                        continue;
+                    }
+                    if !c.done.map_or(false, |d| d < p.ev.start) {
+                        diags.push(("GV-TILE-RACE", Severity::Error, stmt, format!("stmt {stmt}: the tensor store's read of the private region `{tname}`[{}] (version {}, bytes [{clo}, {chi})) is still in flight when this wave writes bytes [{plo}, {phi}) again (stmt {}, version {}): retire it first (s_wait_tensorcnt) {where_}", c.ev.slot, c.ev.ver, p.ev.stmt, p.ev.ver)));
+                        break;
+                    }
+                }
             }
             continue;
         }
@@ -2402,7 +2696,7 @@ mod plan_ring_tests {
     use crate::sched::waits::RingModel;
 
     fn ev(produce: bool, dma: bool, stmt: usize, slot: i64) -> Ev {
-        Ev { produce, tile: 0, slot, ver: 0, ord: 3, stmt, start: 0, last: 0, dma, ds: !dma, tensor: false, asyncld: false, atomic: false, plain: false, carried: false, n_acc: 1, global: false, coherent: true, outer: Default::default() }
+        Ev { produce, tile: 0, slot, ver: 0, ord: 3, stmt, start: 0, last: 0, dma, ds: !dma, tensor: false, asyncld: false, atomic: false, plain: false, carried: false, n_acc: 1, global: false, coherent: true, outer: Default::default(), bytes: None, bytes_unknown: false }
     }
 
     fn model(slots: u32, dma_iter: i64, read_iter: i64) -> RingModel {
