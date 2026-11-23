@@ -3179,11 +3179,14 @@ impl Lowerer {
                     if self.exact && crate::exact::release::released(crate::exact::release::WAITS) && !protocol_wait(f, self.cur_stmt as usize - 1) => {}
                 // (the author's scheduling mode stays the kernel's: mode 2 through the compiler's own mode-2 plan and its prologue write)
                 Stmt::SetSchedMode { mode } if self.exact && crate::exact::release::released(crate::exact::release::WAITS) => {
+                    // the author's mode write stays where the author put it (an exact kernel has no compiler prologue); the compiler's
+                    // mode-2 plan then owns the VALU -> memory waits
                     if *mode == 2 {
                         self.mir.mode2 = true;
                     } else if *mode != 0 {
                         return Err(format!("released waits: the author's scheduling mode {mode} (the compiler models 0 and 2)"));
                     }
+                    self.push(MInst::new(MOp::SSetSchedMode).imm(*mode as i64));
                 }
                 Stmt::SetVgprMsb { .. } if self.exact && crate::exact::release::released(crate::exact::release::MSB) => {}
                 Stmt::SNop { .. } if self.exact && crate::exact::release::released(crate::exact::release::HAZARDS) => {}

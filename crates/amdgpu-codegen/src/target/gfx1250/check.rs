@@ -606,7 +606,13 @@ pub fn verify_planned(m: &MFunction, a: &Alloc, plan: &super::waits::Plan) -> Ve
         Some(MInst::new(MOp::SWaitCtr).imm((c << 8) | n))
     };
     let mut m2 = m.clone();
+    // (a kernel in the relaxed mode with the compiler's mode-2 plan - an exact kernel whose waits are released keeps the author's mode
+    // write in its code: the VALU -> memory obligations of mode 2 are checked by `mode2_plan` itself, this check covers the counters)
+    let mode2_planned = super::mode2_enabled(m);
     for (bi, b) in m2.blocks.iter_mut().enumerate() {
+        if mode2_planned {
+            b.insts.retain(|i| i.op != MOp::SSetSchedMode);
+        }
         let mut out = Vec::with_capacity(b.insts.len());
         for (ii, inst) in b.insts.iter().enumerate() {
             for l in plan.before.get(&(bi, ii)).into_iter().flatten() {
