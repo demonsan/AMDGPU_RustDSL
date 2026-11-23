@@ -4748,7 +4748,13 @@ pub fn check_gotos(f: &Function) -> Vec<String> {
     for (i, key, region) in gotos {
         match keys.get(&key) {
             None => errs.push(format!("stmt {i}: goto to layout key {key}, which no LayoutKey declares")),
-            Some(&(t, _)) if t <= i => errs.push(format!("stmt {i}: goto to layout key {key} (stmt {t}) is backward: only forward gotos (a loop is a structured loop)")),
+            // (a backward goto - an author's loop the lifter could not structure, e.g. a multi-entry persistent tile loop - only with the
+            // TRUSTED launch fact `g5:exact_unstructured_cfg`: the IR-level analyses then see no structured loop there; the asm-level rules
+            // run on the final text's control flow as always)
+            Some(&(t, _)) if t <= i && !f.kd.iter().any(|(k, v)| k == "g5:exact_unstructured_cfg" && *v != 0) => {
+                errs.push(format!("stmt {i}: goto to layout key {key} (stmt {t}) is backward: only forward gotos (a loop is a structured loop; an exact replay of an unstructured author CFG declares `g5:exact_unstructured_cfg`)"))
+            }
+            Some(&(t, _)) if t <= i => {}
             Some(&(t, r)) if r != region => {
                 errs.push(format!("stmt {i}: goto to layout key {key} (stmt {t}) leaves its structured region (into / out of an if arm or a loop body)"))
             }
