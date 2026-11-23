@@ -171,6 +171,11 @@ int main(int argc, char** argv) {
     // STAMPS=1: the kernel stores per-wave K-loop phase sums (shader cycles: stage issue, window, wait, barrier; iterations) into a debug buffer (kernarg @64):
     // [tile row][tile column & 63][wave] x 8 dwords; N / BN must be <= 64
     const bool stamps = getenv("STAMPS") != nullptr;
+    {   // a stamped kernel (`..._stamps` / `..._tst`) stores its per-phase cycle counts through the debug pointer (kernarg @64): without STAMPS=1 that pointer is null (a memory fault)
+        const std::string kns(kn);
+        const bool kstamped = kns.size() > 7 && (kns.compare(kns.size() - 7, 7, "_stamps") == 0 || (kns.size() > 4 && kns.compare(kns.size() - 4, 4, "_tst") == 0));
+        if (kstamped && !stamps) { fprintf(stderr, "LAUNCH-REFUSED: kernel %s is a stamped kernel: set STAMPS=1 (its debug buffer; TSTAMPS=1 for the per-tile report)\n", kn); return 2; }
+    }
     void* dDbg = nullptr;
     const size_t dbg_bytes = (size_t)ty * 64 * 4 * 64;
     if (stamps) { if (tx > 64) { fprintf(stderr, "STAMPS: N / BN = %d must be at most 64\n", tx); return 1; } HC(hipMalloc(&dDbg, dbg_bytes)); HC(hipMemset(dDbg, 0, dbg_bytes)); }

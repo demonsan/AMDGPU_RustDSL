@@ -34,6 +34,8 @@ const M4_BF16: &str = "gemm_g1250_tdm_stage_f4_256x256_ks4_s2_epit_roles_c4x4_lo
 /// the bf16-output persistent kernels (swap, B pre-shuffled, 128-column staging chunks with the diagonal lane rotation): the multi-tile shapes, natural / vendor scale layout
 const PCC_BF16: &str = "gemm_g1250_tdm_stage_f4_256x256_ks4_s2_epit_roles_c4x4_lock_persist_carry_bf16_cw128_diag";
 const PCC_BF16_S: &str = "gemm_g1250_tdm_stage_f4_256x256_ks4_s2_epit_roles_c4x4_lock_persist_carry_bf16_cw128_diag_sshuf_row1";
+/// the same with the epilogue staged and stored in two pipelined 64-row halves: K = 2048 (4 windows per tile, the epilogue is the larger part of the tile): node3 quiet, min of 10: 8192^2 31.98 vs 33.32 us (-4.0 %), 16384^2 125.74 vs 127.74 (-1.6 %), 8192 x 16384 62.44 vs 64.85 (-3.7 %), 16384 x 8192 62.26 vs 65.08 (-4.3 %); at K >= 3072 it is 1 - 3 % SLOWER
+const PCC_BF16_HV_S: &str = "gemm_g1250_tdm_stage_f4_256x256_ks4_s2_epit_roles_c4x4_lock_persist_carry_bf16_cw128_diag_hv_sshuf_row1";
 
 /// The same table for scales in the vendor`s pre-shuffled layout (host `SCALE_SHUF=1`): the persistent and the 256 x 128 cluster kernels read the scales from 128-byte lines instead of 16-byte rows and run 5 - 17 % faster
 /// (8192^3 107.5 -> 100.9 us, 4096 x 2048 x 4096 11.8 -> 9.6 us); the other rows have no shuffled-scale kernel and keep their natural-layout choice.
@@ -60,7 +62,7 @@ pub fn choose_bf16_shuffled(m: i64, n: i64, k: i64) -> Option<F4Choice> {
     if c.kernel == M4_BF16 {
         Some(F4Choice { kernel: M4_BF16_S, scale_shuffle: true, ..c })
     } else if c.kernel == PCC_BF16 {
-        Some(F4Choice { kernel: PCC_BF16_S, scale_shuffle: true, ..c })
+        Some(F4Choice { kernel: if k <= 2048 { PCC_BF16_HV_S } else { PCC_BF16_S }, scale_shuffle: true, ..c })
     } else {
         choose_shuffled(m, n, k)
     }
@@ -181,6 +183,8 @@ mod tests {
         let bs = choose_bf16_shuffled(4096, 4096, 1024).unwrap();
         assert_eq!((bs.kernel, bs.out_bf16, bs.scale_shuffle), (M4_BF16_S, true, true));
         assert_eq!(choose_bf16_shuffled(8192, 8192, 8192).unwrap().kernel, PCC_BF16_S);
+        assert_eq!(choose_bf16_shuffled(8192, 8192, 2048).unwrap().kernel, PCC_BF16_HV_S);   // K = 2048: the two-half epilogue
+        assert_eq!(choose_bf16_shuffled(16384, 8192, 4096).unwrap().kernel, PCC_BF16_S);
         {
             let c = choose_bf16_shuffled(8192, 8192, 8192).unwrap();
             assert!(c.out_bf16 && c.b_preshuffle == 1 && c.scale_shuffle && c.persistent && c.cluster == Some((4, 4)));
