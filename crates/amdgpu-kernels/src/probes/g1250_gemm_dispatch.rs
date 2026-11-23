@@ -74,7 +74,7 @@ pub fn choose_bf16_shuffled(m: i64, n: i64, k: i64) -> Option<F4Choice> {
     if c.kernel == M4_BF16 {
         Some(F4Choice { kernel: M4_BF16_S, scale_shuffle: true, ..c })
     } else if c.kernel == PCC_BF16 {
-        Some(F4Choice { kernel: if k <= 2048 || k >= 4096 { PCC_BF16_P_S } else { PCC_BF16_S }, scale_shuffle: true, ..c })
+        Some(F4Choice { kernel: PCC_BF16_P_S, scale_shuffle: true, ..c })
     } else {
         choose_shuffled(m, n, k)
     }
@@ -218,7 +218,7 @@ mod tests {
         assert_eq!(choose_bf16_shuffled(8192, 8192, 8192).unwrap().kernel, PCC_BF16_P_S);
         assert_eq!(choose_bf16_shuffled(8192, 8192, 2048).unwrap().kernel, PCC_BF16_P_S);   // K = 2048: the two-half epilogue
         assert_eq!(choose_bf16_shuffled(16384, 8192, 4096).unwrap().kernel, PCC_BF16_P_S);
-        assert_eq!(choose_bf16_shuffled(8192, 8192, 3072).unwrap().kernel, PCC_BF16_S);
+        assert_eq!(choose_bf16_shuffled(8192, 8192, 3072).unwrap().kernel, PCC_BF16_P_S);   // K = 3072: 42.15 -> 40.89 us at 8192^2, 166.97 -> 162.06 at 16384^2 (-3.0 %, node3 quiet, bit-exact)
         {
             let c = choose_bf16_shuffled(8192, 8192, 8192).unwrap();
             assert!(c.out_bf16 && c.b_preshuffle == 1 && c.scale_shuffle && c.persistent && c.cluster == Some((4, 4)));
