@@ -265,3 +265,13 @@ SMEM instructions, and its epilogue writes stall at the memory side (EA stalled 
 into an LDS segment that the waves' `ds_load`s read at the same time, or the ring / staging layout mapping several streams onto one LDS
 segment) is the first lead for the vendor's shorter waits; the formula and the LDS segment geometry are not documented, so it needs a
 targeted A/B (e.g. the ring slot placement / pad) before it is trusted.
+
+**What the LDS "segment conflict" is (2026-11-24; reference notes SPG quotes + B0 microbenchmarks, the gfx1250 counter config):** the LDS is
+64 banks x 4 B in 6 rows of 64 SRAMs ("segments") of 64 KiB, `ADDR[18:0] = {Segment[2:0], SRAM[7:0], Bank[5:0], Byte[1:0]}`, so
+segment = LDS address >> 16. A WGP has two LDS ports, one per SIMD parity ({0, 2} pipe 0, {1, 3} pipe 1); both are served in one clock only
+on different segments (B0: b128 256 B/clk per WGP on one segment, 511 on two; a single wave sees no effect). Panel 9.4.9 is
+`TX_PERF_SEL_VMW_CROSS_PORT_SEGMENT_CONFLICT_LDS_STALLED_CYCLES` (TCP event 164, "cycles stalled secondary LDS port due to segment
+conflict even though secondary port was available") / `TX_PERF_SEL_VMW_VMW_BUSY` (TCP-wide busy: A/B only). Related: 168
+`RAM_STALL_FOR_GL1_READ_LDS` (TDM / async returns into LDS pre-empt `ds_*`), 172 `RAM_STALL_SECONDARY_PORT_LDS`, 133 / 134
+`LDS_BANK_CONFLICT_ROW0/1`. So a conflict is pipe-0 `ds_*` vs pipe-1 `ds_*` in the same 64 KiB window in the same cycle; the fix is layout /
+read order (the two pipes' hot data in different windows), not fewer waves.
