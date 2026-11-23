@@ -4,6 +4,7 @@
 #include <hip/hip_runtime.h>
 #include <algorithm>
 #include <chrono>
+#include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <vector>
@@ -18,6 +19,8 @@ int main(int argc, char** argv) {
     const int wgsz = argc > 6 ? atoi(argv[6]) : 128;
     void* d_out = nullptr;
     CK(hipMalloc(&d_out, (size_t)wgs * 512));
+    // (unwritten words keep this pattern: a wave that dies before its store shows up in the checksum / the `unwritten` count)
+    CK(hipMemset(d_out, 0xAB, (size_t)wgs * 512));
     hipModule_t mod;
     hipFunction_t fn;
     CK(hipModuleLoad(&mod, argv[1]));
@@ -42,6 +45,12 @@ int main(int argc, char** argv) {
         if (r > 0) t.push_back(ms);
     }
     std::sort(t.begin(), t.end());
-    std::printf("{\"host\":\"g1250_loop\",\"kernel\":\"%s\",\"wgs\":%ld,\"iters\":%d,\"us\":%.3f,\"ok\":true}\n", argv[2], wgs, iters, t[t.size() / 2] * 1000.0);
+    // the result words: an FNV-1a checksum and the words still holding the fill pattern
+    std::vector<uint32_t> h((size_t)wgs * 128);
+    CK(hipMemcpy(h.data(), d_out, h.size() * 4, hipMemcpyDeviceToHost));
+    uint32_t sum = 2166136261u;
+    long unwritten = 0;
+    for (uint32_t x : h) { sum = (sum ^ x) * 16777619u; unwritten += (x == 0xABABABABu); }
+    std::printf("{\"host\":\"g1250_loop\",\"kernel\":\"%s\",\"wgs\":%ld,\"iters\":%d,\"us\":%.3f,\"sum\":\"%08x\",\"unwritten\":%ld,\"ok\":true}\n", argv[2], wgs, iters, t[t.size() / 2] * 1000.0, sum, unwritten);
     return 0;
 }
