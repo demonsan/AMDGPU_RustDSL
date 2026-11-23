@@ -997,6 +997,91 @@ fn signal_count_fact(f: &Function, id: i32) -> Option<i64> {
 struct EvCtx<'a> {
     defs: &'a HashMap<ValueId, Op>,
     vars: &'a HashMap<VarId, Vec<Opnd>>,
+    /// the host contract's kernarg ranges (offset, lo, hi): a wave-uniform compare of a kernarg scalar against a constant is decided when
+    /// the whole range lies on one side
+    ka_ranges: &'a [(u32, i64, i64)],
+    /// the path-sensitive alternation's constant environment: a variable's value on the path being explored (overrides `vars`)
+    env: Option<&'a std::collections::BTreeMap<u32, i64>>,
+}
+
+/// The host-contract range of an operand that is a kernarg scalar (a kernarg load / preload, through copies and single-source variables).
+fn ka_range(o: &Opnd, cx: &EvCtx, depth: u32) -> Option<(i64, i64)> {
+    if depth > 8 {
+        return None;
+    }
+    let off = |off: u32| cx.ka_ranges.iter().find(|(o, _, _)| *o == off).map(|&(_, lo, hi)| (lo, hi));
+    match o {
+        Opnd::Val(x) => match cx.defs.get(x)? {
+            Op::KernargI32 { offset } => off(*offset),
+            Op::KernargPreload { dword } => off(*dword as u32 * 4),
+            Op::MovS { a, .. } | Op::ReadFirstLane(a) => ka_range(a, cx, depth + 1),
+            _ => None,
+        },
+        Opnd::Var(v) => {
+            let asg = cx.vars.get(v)?;
+            let mut r: Option<(i64, i64)> = None;
+            for a in asg {
+                if matches!(a, Opnd::Val(u) if matches!(cx.defs.get(u), Some(Op::Undef { .. }))) {
+                    continue;
+                }
+                let x = ka_range(a, cx, depth + 1)?;
+                match r {
+                    None => r = Some(x),
+                    Some(y) if y == x => {}
+                    _ => return None,
+                }
+            }
+            r
+        }
+        _ => None,
+    }
+}
+
+/// A wave-uniform condition decided by the host contract's kernarg ranges: `Cmp` of a ranged kernarg scalar against a constant (either
+/// side), through `NotI1`.
+fn eval_by_range(o: &Opnd, cx: &EvCtx, w: i32, depth: u32) -> Option<bool> {
+    if depth > 8 {
+        return None;
+    }
+    let Opnd::Val(x) = o else { return None };
+    match cx.defs.get(x)? {
+        Op::NotI1(a) => eval_by_range(a, cx, w, depth + 1).map(|b| !b),
+        Op::Cmp { pred, ty, a, b } => {
+            use amdgpu_dsl::{CmpPred as P, CmpTy as T};
+            // (range, constant, the range is the left operand)
+            let (lo, hi, k, left) = match (ka_range(a, cx, 0), eval_wave(b, cx, w), ka_range(b, cx, 0), eval_wave(a, cx, w)) {
+                (Some((lo, hi)), Some(k), _, _) => (lo, hi, k, true),
+                (_, _, Some((lo, hi)), Some(k)) => (lo, hi, k, false),
+                _ => return None,
+            };
+            // signed and unsigned compares agree when both sides are non-negative 32-bit values
+            if matches!(ty, T::U32) && (lo < 0 || k < 0) {
+                return None;
+            }
+            if !matches!(ty, T::I32 | T::U32) || hi > i32::MAX as i64 || k > i32::MAX as i64 {
+                return None;
+            }
+            let holds = |x: i64| -> Option<bool> {
+                let (l, r) = if left { (x, k) } else { (k, x) };
+                Some(match pred {
+                    P::Lt => l < r,
+                    P::Le => l <= r,
+                    P::Gt => l > r,
+                    P::Ge => l >= r,
+                    P::Eq => l == r,
+                    P::Ne | P::Lg => l != r,
+                    _ => return None,
+                })
+            };
+            // a monotone predicate over an interval: the endpoints decide it, except equality inside the range
+            let (a0, a1) = (holds(lo)?, holds(hi)?);
+            if matches!(pred, P::Eq | P::Ne | P::Lg) && lo < k && k < hi {
+                return None;
+            }
+            (a0 == a1).then_some(a0)
+        }
+        _ => None,
+    }
 }
 
 fn var_assignments(f: &Function) -> HashMap<VarId, Vec<Opnd>> {
@@ -1026,6 +1111,11 @@ fn eval_i(o: &Opnd, cx: &EvCtx, tid: i32, depth: u32) -> Option<i64> {
         Opnd::I32(c) => Some(*c as i64),
         // a variable whose every assignment evaluates to one value (a register the author copied once)
         Opnd::Var(v) => {
+            if let Some(env) = cx.env {
+                if let Some(x) = env.get(&v.0) {
+                    return Some(*x);
+                }
+            }
             let asg = cx.vars.get(v)?;
             let mut val: Option<i32> = None;
             for a in asg {
@@ -1047,6 +1137,7 @@ fn eval_i(o: &Opnd, cx: &EvCtx, tid: i32, depth: u32) -> Option<i64> {
                 Op::ConstI32(c) => *c,
                 Op::WorkitemId => tid,
                 Op::AddI32(a, b) => go(a)?.wrapping_add(go(b)?),
+                Op::AddK { a, k } => go(a)?.wrapping_add(*k as i32),
                 Op::MulI32(a, b) => go(a)?.wrapping_mul(go(b)?),
                 Op::ShlI32(a, b) => ((go(a)? as u32).checked_shl(go(b)? as u32).unwrap_or(0)) as i32,
                 Op::LshrI32(a, b) => ((go(a)? as u32).checked_shr(go(b)? as u32).unwrap_or(0)) as i32,
@@ -1147,7 +1238,7 @@ fn wave_succs(stmts: &[Stmt], sh: &Shape, cx: &EvCtx, uniform: &dyn Fn(&Opnd) ->
     let decide = |cond: &Opnd| -> Result<Option<bool>, usize> {
         match eval_wave(cond, cx, w) {
             Some(v) => Ok(Some(v != 0)),
-            None if uniform(cond) => Ok(None),
+            None if uniform(cond) => Ok(eval_by_range(cond, cx, w, 0)),
             None => Err(i),
         }
     };
@@ -1526,7 +1617,7 @@ fn alternation(f: &Function) -> AltResult {
     }
     let defs = defs_of(f);
     let vars = var_assignments(f);
-    let cx = EvCtx { defs: &defs, vars: &vars };
+    let cx = EvCtx { defs: &defs, vars: &vars, ka_ranges: &f.contract.ka_ranges, env: None };
     let sh = shape_of(stmts);
     let nw = (f.workgroup_size / 32).max(1) as i32;
     let (uv, uvars) = amdgpu_dsl::uniform_values(f);
@@ -1633,6 +1724,25 @@ fn alternation(f: &Function) -> AltResult {
     state[0] = 0b001;
     let mut work = vec![0usize];
     let mut seen_wait_viol: HashSet<usize> = HashSet::default();
+    // (diagnostics, AMDC_BAR_WITNESS=1: one predecessor per (statement, state bit), printed as the path to a violating wait)
+    let witness = std::env::var("AMDC_BAR_WITNESS").is_ok();
+    let mut parent: HashMap<(usize, u8), (usize, u8)> = HashMap::default();
+    let path_to = |parent: &HashMap<(usize, u8), (usize, u8)>, mut at: (usize, u8)| -> String {
+        let mut out = Vec::new();
+        for _ in 0..100_000 {
+            let s = &stmts[at.0];
+            if matches!(s, Stmt::GotoIf { .. } | Stmt::Goto { .. } | Stmt::BarrierSignal { .. } | Stmt::BarrierWait { .. } | Stmt::BeginIf { .. } | Stmt::BeginLoop { .. } | Stmt::EndLoop) {
+                out.push(format!("{}:{:.60?}[{:03b}]", at.0, s, at.1));
+            }
+            match parent.get(&at) {
+                Some(&p) if p != at => at = p,
+                _ => break,
+            }
+        }
+        out.reverse();
+        let n = out.len();
+        out[n.saturating_sub(40)..].join("\n    ")
+    };
     while let Some(i) = work.pop() {
         if i >= stmts.len() {
             continue;
@@ -1644,6 +1754,10 @@ fn alternation(f: &Function) -> AltResult {
                 if m != 0b010 && seen_wait_viol.insert(i) {
                     let what = if m & 0b001 != 0 { "no signal since the previous wait (the wait never completes)" } else { "more than one signal since the previous wait (the count overshoots)" };
                     res.violations.push(format!("statement {i}: a wait on the cluster barrier (-3) reached by the signalling wave {w} with {what} on some path (the states reaching it: {m:#05b}); exactly one signal between consecutive waits is required"));
+                    if witness {
+                        let bad = if m & 0b001 != 0 { 0b001 } else { m & 0b100 };
+                        eprintln!("BAR-COUNT witness for statement {i}:\n    {}", path_to(&parent, (i, bad)));
+                    }
                 }
                 0b001
             }
@@ -1653,6 +1767,19 @@ fn alternation(f: &Function) -> AltResult {
             Ok(next) => {
                 for t in next {
                     if t <= stmts.len() && (state[t] | out) != state[t] {
+                        if witness && t < stmts.len() {
+                            for b in [0b001u8, 0b010, 0b100] {
+                                if out & b != 0 && state[t] & b == 0 {
+                                    // the state bit at i that produced b
+                                    let from = match &stmts[i] {
+                                        Stmt::BarrierSignal { id: -3 } => if b == 0b010 { 0b001 } else if m & 0b010 != 0 { 0b010 } else { 0b100 },
+                                        Stmt::BarrierWait { id: -3 } => if m & 0b010 != 0 { 0b010 } else { m & m.wrapping_neg() },
+                                        _ => b,
+                                    };
+                                    parent.entry((t, b)).or_insert((i, from));
+                                }
+                            }
+                        }
                         state[t] |= out;
                         work.push(t);
                     }
@@ -1664,7 +1791,121 @@ fn alternation(f: &Function) -> AltResult {
             }
         }
     }
+    // the path-insensitive alternation joins the states of every path: a path whose branch outcomes contradict the variables it set (an
+    // author's stage counter, a loop's last-iteration test) can make a wait look unbalanced. Re-check those findings path-sensitively
+    // (each path carries the constant values of the variables it assigned); the findings stand unless that exploration completes clean.
+    if !res.violations.is_empty() {
+        if let Ok(v) = alternation_paths(stmts, &sh, &defs, &vars, &f.contract.ka_ranges, &uniform, w) {
+            res.violations = v;
+        }
+    }
     res
+}
+
+/// The leader's alternation, path-sensitive: the exploration state is (statement, signals since the last wait, the constant values of
+/// the variables the path assigned). Err when the state space exceeds its bound (the caller keeps the path-insensitive findings).
+fn alternation_paths(
+    stmts: &[Stmt],
+    sh: &Shape,
+    defs: &HashMap<ValueId, Op>,
+    vars: &HashMap<VarId, Vec<Opnd>>,
+    ka_ranges: &[(u32, i64, i64)],
+    uniform: &dyn Fn(&Opnd) -> bool,
+    w: i32,
+) -> Result<Vec<String>, ()> {
+    use std::collections::BTreeMap;
+    type Env = BTreeMap<u32, i64>;
+    const BOUND: usize = 4_000_000;
+    let mut seen: HashSet<(usize, u8, Env)> = HashSet::default();
+    let mut work: Vec<(usize, u8, Env)> = vec![(0, 0, Env::new())];
+    let mut viol: Vec<String> = Vec::new();
+    let mut bad: HashSet<usize> = HashSet::default();
+    let witness = std::env::var("AMDC_BAR_WITNESS").is_ok();
+    let mut parent: HashMap<(usize, u8, Env), (usize, u8, Env)> = HashMap::default();
+    // widening: an assignment statement that produced more than WIDEN distinct values (a loop counter) assigns an unknown value from then on
+    const WIDEN: usize = 8;
+    let mut produced: HashMap<usize, HashSet<i64>> = HashMap::default();
+    while let Some((i, k, env)) = work.pop() {
+        if i >= stmts.len() {
+            continue;
+        }
+        if !seen.insert((i, k, env.clone())) {
+            continue;
+        }
+        if seen.len() > BOUND {
+            return Err(());
+        }
+        let cx = EvCtx { defs, vars, ka_ranges, env: Some(&env) };
+        let mut env2 = env.clone();
+        let k2 = match &stmts[i] {
+            Stmt::BarrierSignal { id: -3 } => (k + 1).min(2),
+            Stmt::BarrierWait { id: -3 } => {
+                if k != 1 && bad.insert(i) {
+                    let what = if k == 0 { "no signal since the previous wait (the wait never completes)" } else { "more than one signal since the previous wait (the count overshoots)" };
+                    viol.push(format!("statement {i}: a wait on the cluster barrier (-3) reached by the signalling wave {w} with {what} on a path (path-sensitive: the variables' values along it agree with its branches); exactly one signal between consecutive waits is required"));
+                    if witness {
+                        let mut at = (i, k, env.clone());
+                        let mut out = Vec::new();
+                        for _ in 0..200_000 {
+                            let s = &stmts[at.0];
+                            if matches!(s, Stmt::GotoIf { .. } | Stmt::Goto { .. } | Stmt::BarrierSignal { id: -3 } | Stmt::BarrierWait { id: -3 } | Stmt::SetVar { .. }) {
+                                out.push(format!("{}:{:.70?} k={} env={:?}", at.0, s, at.1, at.2));
+                            }
+                            match parent.get(&at) {
+                                Some(p) => at = p.clone(),
+                                None => break,
+                            }
+                        }
+                        out.reverse();
+                        let n = out.len();
+                        eprintln!("BAR-COUNT path witness for statement {i}:\n    {}", out[n.saturating_sub(60)..].join("\n    "));
+                    }
+                }
+                0
+            }
+            Stmt::SetVar { var, value } => {
+                match eval_wave(value, &cx, w) {
+                    Some(x) if { let s = produced.entry(i).or_default(); s.insert(x); s.len() <= WIDEN } => {
+                        env2.insert(var.0, x);
+                    }
+                    _ => {
+                        env2.remove(&var.0);
+                    }
+                }
+                k
+            }
+            Stmt::DeclareVars { vars: vs, init } | Stmt::BeginLoop { vars: vs, init } => {
+                for (v, o) in vs.iter().zip(init.iter()) {
+                    match eval_wave(o, &cx, w) {
+                        Some(x) => {
+                            env2.insert(v.0, x);
+                        }
+                        None => {
+                            env2.remove(&v.0);
+                        }
+                    }
+                }
+                k
+            }
+            _ => k,
+        };
+        // (the successors decided with the PATH's environment)
+        let cx2 = EvCtx { defs, vars, ka_ranges, env: Some(&env) };
+        match wave_succs(stmts, sh, &cx2, uniform, w, i) {
+            Ok(next) => {
+                for t in next {
+                    if t < stmts.len() {
+                        if witness {
+                            parent.entry((t, k2, env2.clone())).or_insert((i, k, env.clone()));
+                        }
+                        work.push((t, k2, env2.clone()));
+                    }
+                }
+            }
+            Err(_) => return Err(()),
+        }
+    }
+    Ok(viol)
 }
 
 fn bar_count(f: &Function, v: &mut Vec<Violation>) {
@@ -1699,7 +1940,7 @@ pub fn trusted_items(f: &Function) -> Vec<String> {
         v.push("barrier -3: the loops the waves wait in iterate the same number of times (declared launch fact g5:wait_trips_match:-3, not proved)".to_string());
     }
     if kd_val(f, "g5:exact_replay_trust") != 0 && f.exact {
-        v.push(format!("exact replay of the author's binary (launch fact g5:exact_replay_trust): {} not proved, trusted on the author's code", REPLAY_TRUSTED.join(", ")));
+        v.push(format!("exact replay of the author's binary (launch fact g5:exact_replay_trust): {} not proved, trusted on the author's code (not for shipping)", REPLAY_TRUSTED.iter().chain(REPLAY_TRUSTED_ASM).copied().collect::<Vec<_>>().join(", ")));
     }
     if kd_val(f, "g5:exact_unstructured_cfg") != 0 && f.exact {
         v.push("exact replay with the author's unstructured control flow (launch fact g5:exact_unstructured_cfg): backward gotos; the IR-level loop / protocol analyses see no structured loop there".to_string());
@@ -1720,7 +1961,7 @@ pub fn verify_ir(f: &Function) -> Vec<Violation> {
     let cluster = cluster_wgs(f);
     let named = kd_val(f, "named_barrier_count");
     let vars_m = var_assignments(f);
-    let cxm = EvCtx { defs: &defs, vars: &vars_m };
+    let cxm = EvCtx { defs: &defs, vars: &vars_m, ka_ranges: &f.contract.ka_ranges, env: None };
     let mut marker: Option<(String, Opnd)> = None;
     for (pos, st) in f.stmts().iter().enumerate() {
         match st {
@@ -1802,10 +2043,14 @@ pub fn verify_ir(f: &Function) -> Vec<Violation> {
     v
 }
 
-/// The IR-level rules an exact replay may trust on the author's binary (`g5:exact_replay_trust`): the cluster barrier's signal count per
-/// phase (path-insensitive over the author's unstructured loops) and the tensor-store padding field (descriptor words the replay carries in
-/// registers through those loops).
-pub const REPLAY_TRUSTED: &[&str] = &["GV-1250-BAR-COUNT", "GV-1250-TDM-STORE-PAD"];
+/// The IR-level rules an exact replay may trust on the author's binary (`g5:exact_replay_trust`): the tensor-store padding field
+/// (descriptor words the replay carries in registers through the author's loops). (The cluster barrier's signal count is PROVED: the
+/// path-sensitive alternation follows the author's unstructured loops, with the host contract's kernarg ranges deciding the K tests.)
+pub const REPLAY_TRUSTED: &[&str] = &["GV-1250-TDM-STORE-PAD"];
+
+/// The asm-level rules an exact replay trusts on the author's binary (`g5:exact_replay_trust`): the relaxed scheduling mode's
+/// VALU -> LDS / buffer waits (the author runs that mode without them; what mode 2 relaxes exactly is an open modelling item).
+pub const REPLAY_TRUSTED_ASM: &[&str] = &["GV-1250-MODE2-WAIT"];
 
 // --------------------------------------------------------------------------------------------------------------------------------------------
 // asm layer
