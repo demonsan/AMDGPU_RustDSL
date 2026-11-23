@@ -1622,8 +1622,61 @@ pub fn gemm_tdm_stage_f4_ring(name: &str, sh: F4Shape, coop: bool, grouped: bool
             let m64 = b.mul_i32(m, Opnd::I32(cb));
             let l0 = b.add_i32(wbase, m64);
             let l0 = b.add_i32(l0, g32);
-            for i in 0..sh.tm {
+            // `_diag` (cw 128: full 256-byte rows, kernel-opt): a lane's 8 chunks of a row (16 bytes each: block i, half h, at 16-byte position
+            // 4 i + 2 g + h of the row) are stored in a lane-rotated order: store k writes chunk (k + m) mod 8, so the 16 lanes of a half-wave hit 8
+            // distinct positions twice and the two halves (g) the other 8: every ds_store_b128 covers all 64 banks exactly twice (no conflict). The
+            // lane's chunks are rotated in registers by m & 7 (3 select stages on the bits of m), no cross-lane traffic.
+            let diag = name.contains("_diag");
+            assert!(!diag || (cw == 128 && sh.tm == 4), "diag: cw 128 (256-byte rows) and 4 blocks of 32 columns per wave");
+            let rows_iter: Vec<(i32, i32)> = if diag { Vec::new() } else { (0..sh.tm).flat_map(|i| (0..sh.tn).map(move |j| (i, j))).collect() };
+            if diag {
+                let rot = b.let_(Op::AndI32(Opnd::Val(m), Opnd::I32(7)));
+                // per-lane all-ones / zero masks of the rotation bits: one v_bfi_b32 per moved dword (no compare / vcc per select)
+                let bits: Vec<ValueId> = (0..3).map(|bb| b.bind_i32(amdgpu_dsl::I32::c(0) - ((ev(rot) >> bb) & 1))).collect();
+                // store k's address: chunk t = (k + rot) & 7 -> block t >> 1, half t & 1 -> 16-byte position 4 (t >> 1) + 2 g + (t & 1)
+                let lrow = b.add_i32(wbase, m64);
+                let addrs: Vec<ValueId> = (0..8i32)
+                    .map(|k| {
+                        let tt = b.bind_i32((ev(rot) + k) & 7);
+                        b.bind_i32(ev(lrow) + (((ev(tt) >> 1) << 6) + (ev(g) << 5) + ((ev(tt) & 1) << 4)))
+                    })
+                    .collect();
                 for j in 0..sh.tn {
+                    // the 8 chunks of row j * 16 + m: t = 2 i + h, 4 packed dwords each
+                    let mut ch: Vec<Vec<ValueId>> = (0..8i32)
+                        .map(|tt| {
+                            let (i, h) = (tt >> 1, tt & 1);
+                            let acc = body.acc[(i * sh.tn + j) as usize];
+                            (0..4i32)
+                                .map(|q| {
+                                    let x0 = b.frag_slice(Opnd::Var(acc), (h * 8 + 2 * q) as u8, 1);
+                                    let x1 = b.frag_slice(Opnd::Var(acc), (h * 8 + 2 * q + 1) as u8, 1);
+                                    let f0 = b.bitcast_f32(x0);
+                                    let f1 = b.bitcast_f32(x1);
+                                    b.let_(Op::CvtPkBf16F32(Opnd::Val(f0), Opnd::Val(f1)))
+                                })
+                                .collect()
+                        })
+                        .collect();
+                    // rotate left by rot: stage bb moves chunk (t + 2^bb) to t where bit bb of rot is set
+                    for bb in 0..3usize {
+                        let sh_ = 1usize << bb;
+                        let prev = ch.clone();
+                        for tt in 0..8usize {
+                            for q in 0..4usize {
+                                ch[tt][q] = b.tri(amdgpu_dsl::TriOp::BfiB32, bits[bb], prev[(tt + sh_) % 8][q], prev[tt][q]);
+                            }
+                        }
+                    }
+                    for k in 0..8usize {
+                        let v4 = b.frag_cat(&ch[k].iter().map(|&x| Opnd::Val(x)).collect::<Vec<_>>());
+                        let a = b.bind_i32(ev(addrs[k]) + j * 16 * cb);
+                        b.store_lds_b128(a, v4);
+                    }
+                }
+            }
+            for (i, j) in rows_iter {
+                {
                     let acc = body.acc[(i * sh.tn + j) as usize];
                     for h in 0..2i32 {
                         let mut parts: Vec<Opnd> = Vec::new();
