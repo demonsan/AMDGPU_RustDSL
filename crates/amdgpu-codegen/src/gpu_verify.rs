@@ -2200,6 +2200,83 @@ impl<'a> An<'a> {
         }
     }
 
+    /// An upper bound of the 32-bit tensor dimension stored across two group-1 words: bits [31:16] of `lo` are its low half, bits [15:0] of
+    /// `hi` its high half. Both words constant: the exact value. Otherwise the form `tensor_desc_2d` writes - `lo` has the term `X << 16`
+    /// and `hi` the term `X >> 16` of one value X (other terms of `hi` sit above bit 15: `Y << 16`, or the tile's constant field) - bounded
+    /// by X's proven constant maximum. None: no bound (the tile size is used).
+    fn tdm_dim_ub(&self, lo: &Opnd, hi: &Opnd, cap: i128) -> Option<i128> {
+        let full = |o: &Opnd| -> Option<u32> {
+            match self.word_root(o) {
+                Opnd::I32(c) => Some(c as u32),
+                Opnd::Val(v) => match self.defs.get(&v) {
+                    Some(Op::ConstI32(c)) => Some(*c as u32),
+                    _ => None,
+                },
+                _ => None,
+            }
+        };
+        if let (Some(l), Some(h)) = (full(lo), full(hi)) {
+            return Some(((l >> 16) | ((h & 0xffff) << 16)) as i128);
+        }
+        // the terms of a word: `a + b` (disjoint fields) flattened
+        fn terms(s: &An, o: &Opnd, out: &mut Vec<Opnd>, depth: u32) {
+            let r = s.word_root(o);
+            if depth < 4 {
+                if let Opnd::Val(v) = r {
+                    if let Some(Op::AddI32(a, b)) = s.defs.get(&v) {
+                        terms(s, a, out, depth + 1);
+                        terms(s, b, out, depth + 1);
+                        return;
+                    }
+                }
+            }
+            out.push(r);
+        }
+        let (mut tl, mut th) = (Vec::new(), Vec::new());
+        terms(self, lo, &mut tl, 0);
+        terms(self, hi, &mut th, 0);
+        let shifted = |o: &Opnd, left: bool| -> Option<Opnd> {
+            let Opnd::Val(v) = o else { return None };
+            match self.defs.get(v) {
+                Some(Op::ShlI32(x, Opnd::I32(16))) if left => Some(*x),
+                Some(Op::LshrI32(x, Opnd::I32(16))) if !left => Some(*x),
+                _ => None,
+            }
+        };
+        // lo: exactly one term carries bits [31:16] (X << 16); every other term of lo must be a constant below bit 16
+        let xs: Vec<Opnd> = tl.iter().filter_map(|o| shifted(o, true)).collect();
+        if xs.len() != 1 || tl.iter().any(|o| shifted(o, true).is_none() && shifted(o, false).is_none() && full(o).map_or(true, |c| c >> 16 != 0)) {
+            return None;
+        }
+        let x = xs[0];
+        // hi: its bits [15:0] are X >> 16 (the same X) plus terms that only touch bits [31:16]
+        // (hi's low half is X >> 16 or zero: the dimension is X, or X's low 16 bits, both <= X for X >= 0)
+        let low_ok = th.iter().all(|o| shifted(o, false) == Some(x) || full(o).map_or(false, |c| c & 0xffff == 0) || shifted(o, true).is_some());
+        if !low_ok {
+            return None;
+        }
+        let i = self.int_of(&x);
+        // (X must be provably non-negative: a negative X is a huge unsigned dimension)
+        if !i.lo.iter().any(|p| self.cx.le(&Poly::int(0), p)) {
+            return None;
+        }
+        // the smallest c in 0..=cap with X <= c provable (a symbolic bound through the contract's ranges); none below cap: no gain
+        let le = |c: i128| i.hi.iter().any(|p| self.cx.le(p, &Poly::int(c)));
+        if !le(cap) {
+            return None;
+        }
+        let (mut a, mut b) = (0i128, cap);
+        while a < b {
+            let m = (a + b) / 2;
+            if le(m) {
+                b = m;
+            } else {
+                a = m + 1;
+            }
+        }
+        Some(b)
+    }
+
     /// The constant part of a descriptor word: an immediate, a constant value, or `const + computed field` (the multicast mask is added to the constant fields).
     fn tdm_const_part(&self, o: &Opnd) -> Option<u32> {
         match self.word_root(o) {
@@ -2288,6 +2365,14 @@ impl<'a> An<'a> {
         if t0 == 0 || t1 == 0 || t2 > 1 {
             fail!("unsupported tile shape (tile dims {t0} x {t1} x {t2}): only 1-D / 2-D tiles are bounded")
         }
+        // the tensor extent clips the tile: elements past tensor_dim0 / tensor_dim1 (counted from the tile start, the descriptor's global
+        // address) are not accessed - OOB reads return 0, OOB writes are dropped (CDNA5 ISA section 10.11.5-10.11.6; docs/target-gfx1250.md,
+        // "Errors"). The footprint is min(tile, tensor) per dimension, with the tensor dimension's proven upper bound
+        let (t0, t1) = {
+            let d0 = self.tdm_dim_ub(&words1[1], &words1[2], t0);
+            let d1 = self.tdm_dim_ub(&words1[2], &words1[3], t1);
+            (d0.map_or(t0, |d| t0.min(d.max(1))), d1.map_or(t1, |d| t1.min(d.max(1))))
+        };
         let row_bytes = t0 * esz;
         let stride = self.int_of(&words1[5]).scale(Q::int(esz));
         let base = self.av_of(&p);
