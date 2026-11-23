@@ -187,6 +187,9 @@ pub struct TdmF4Body {
     pub xbub: bool,
     /// the vendor-pattern fragment schedule: the 40 loads of sub-step s + 1 are issued BETWEEN the WMMAs of sub-step s (20 spread over the first 8 WMMAs, 20 over WMMAs 16 .. 23) instead of as one burst before them
     pub spread: bool,
+    /// `spread` with the load order of the WAR rule (backend): a next-set load overwrites the registers of the set read one sub-step ago; a ds_load whose destination was read by WMMA k needs no `s_wait_alu`
+    /// once WMMA k + 8 has issued (a scaled WMMA is two VA_VDST increments, the counter saturates at 15): items are sorted by the position of their destination's last reader (i-major WMMA order)
+    pub spread_ord: bool,
     /// wide scale loads: ONE `ds_load_b128` per scale row block at the start of the window returns the scales of all four sub-steps (16 bytes per row = K / 32 for 512 K): 8 - 12 LDS instructions per window instead of 48
     pub wsc: bool,
     /// K rotation (cluster kernels): the tile's K slices are visited from a per-cluster start (physical K offset = (logical + rot) mod K): the clusters of a row / column no longer request the same A / B slice at the same time
@@ -759,6 +762,8 @@ impl PipeBody for TdmF4Body {
             pb: Vec<Vec<Opnd>>,
             psb: Vec<Opnd>,
         }
+        let spread_ord = self.spread_ord;
+        let wmma_order0 = self.wmma_order == 0;
         let items_for = |_s: i32| -> Vec<It> {
             let mut v = Vec::new();
             for i in 0..sh.tm {
@@ -778,6 +783,19 @@ impl PipeBody for TdmF4Body {
             }
             for p in 0..(if row1_c { sh.tn / 2 } else { sh.tn }) {
                 v.push(It::Sb(p));
+            }
+            if spread_ord && wmma_order0 {
+                // earliest slot (after WMMA index e of the sub-step) at which the load of an item is free of WAR waits: e = last reader of its destination in the previous sub-step + 8 - N
+                let n = sh.tm * sh.tn;
+                let key = |it: &It| -> i32 {
+                    let last = match *it {
+                        It::A(i, _, _) | It::Sa(i) => i * sh.tn + sh.tn - 1,
+                        It::B(j, _) => (sh.tm - 1) * sh.tn + j,
+                        It::Sb(p) => (sh.tm - 1) * sh.tn + if row1_c { 2 * p + 1 } else { p },
+                    };
+                    (last + 8 - n).max(0)
+                };
+                v.sort_by_key(|it| key(it));
             }
             v
         };
