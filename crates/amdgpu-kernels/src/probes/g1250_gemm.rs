@@ -2415,6 +2415,9 @@ for q in 0..8i32 {
     if ring.racompact {
         f.lower_opts.push("racompact".to_string());
     }
+    if name.contains("_ralru") {
+        f.lower_opts.push("ralru".to_string());   // least-recently-freed register allocation: the register of a new fragment is the one whose last reader is oldest (no WAR waits in mode 2)
+    }
     if name.contains("_msbg") {
         f.lower_opts.push("msbgroup".to_string());   // group instructions by VGPR window: fewer s_set_vgpr_msb switches (gfx1250 msbgroup pass)
     }
