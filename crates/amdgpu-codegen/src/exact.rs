@@ -771,6 +771,10 @@ pub mod release {
         if mask & WAITS != 0 {
             mask |= HAZARDS;
         }
+        // the author's raw instruction words encode the author's VGPR windows: re-windowed code needs the compiler's encodings
+        if mask & MSB != 0 {
+            mask |= ENCODING;
+        }
         let old = MASK.with(|m| m.replace(mask));
         let r = body();
         MASK.with(|m| m.set(old));

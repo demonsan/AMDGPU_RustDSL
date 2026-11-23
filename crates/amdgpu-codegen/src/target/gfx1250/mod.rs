@@ -12,7 +12,7 @@ pub mod msbgroup;
 
 /// The relaxed scheduling mode 2 for the compiler's own code: the kernel's `mode2` token or `AMDC_MODE2` (`AMDC_NO_MODE2` off).
 pub fn mode2_enabled(m: &crate::mir::MFunction) -> bool {
-    !m.exact && std::env::var("AMDC_NO_MODE2").is_err() && (m.mode2 || std::env::var("AMDC_MODE2").is_ok())
+    (!m.exact || crate::exact::release::released(crate::exact::release::WAITS)) && std::env::var("AMDC_NO_MODE2").is_err() && (m.mode2 || (!m.exact && std::env::var("AMDC_MODE2").is_ok()))
 }
 pub mod emit;
 pub mod hazards;
@@ -128,7 +128,7 @@ fn compile_inner(f: &Function, backend: &str) -> Result<crate::Compiled, String>
         }
     }
     // the compiler's waits, checked with the gfx1250 counters themselves (independent of the shared pass's model)
-    if backend == "own" && !m.exact {
+    if backend == "own" && (!m.exact || crate::exact::release::released(crate::exact::release::WAITS)) {
         let plan = waits::plan(&m, &alloc);
         let errs = check::verify_planned(&m, &alloc, &plan);
         // (`AMDC_WAIT_CHECK_WARN`: report and continue, to inspect the code of a failing kernel; never for code that runs)

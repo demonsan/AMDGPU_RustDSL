@@ -30,6 +30,8 @@ gemm_g1250_tdm_stage_f4_64x64_ks4_s2_epit_roles_bf16_e7	0	BB4	0x494	924
 gemm_g1250_tdm_stage_f4_64x64_ks4_s2_epit_roles_bf16_e7	1	BB11	0x1218	924
 gemm_g1250_tdm_stage_f4_64x32_ks4_s4_epit_roles_lazy_bf16_e7	0	BB4	0x648	784
 gemm_g1250_tdm_stage_f4_64x32_ks4_s4_epit_roles_lazy_bf16_e7	1	BB11	0x12a0	784
+gemm_g1250_tdm_stage_f4_64x32_ks4_s2_epit_roles_bf16_e7	0	BB4	0x434	780
+gemm_g1250_tdm_stage_f4_64x32_ks4_s2_epit_roles_bf16_e7	1	BB11	0xe74	780
 mla_g1250_qh16_ws	0	BB7	0xc58	10292
 mla_g1250_qh16_ws2	0	BB7	0x84c	8484
 mla_g1250_qh16_ws4	0	BB7	0x68c	7272

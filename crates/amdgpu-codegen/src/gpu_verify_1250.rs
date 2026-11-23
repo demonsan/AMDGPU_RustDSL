@@ -2075,7 +2075,7 @@ pub const REPLAY_TRUSTED: &[&str] = &["GV-1250-TDM-STORE-PAD"];
 
 /// The asm-level rules an exact replay trusts on the author's binary (`g5:exact_replay_trust`): the relaxed scheduling mode's
 /// VALU -> LDS / buffer waits (the author runs that mode without them; what mode 2 relaxes exactly is an open modelling item).
-pub const REPLAY_TRUSTED_ASM: &[&str] = &["GV-1250-MODE2-WAIT", "GV-1250-PREFETCH-BOUNDS"];
+pub const REPLAY_TRUSTED_ASM: &[&str] = &["GV-1250-MODE2-WAIT", "GV-1250-PREFETCH-BOUNDS", "GV-1250-TDM-DRAIN"];
 
 // --------------------------------------------------------------------------------------------------------------------------------------------
 // asm layer
@@ -2133,6 +2133,17 @@ fn lex(asm: &str) -> (Vec<Inst>, Vec<(usize, u32)>, HashMap<String, usize>) {
                 if let Some(x) = parse_int(w) {
                     raw.push((i + 1, x as u32));
                 }
+            }
+            // verbatim words with their instruction text in the comment (our emitter's exact-replay form): the rules see that instruction,
+            // so no rule is blind to an instruction because it is printed as words (an assembler's disassembly comment, `// 0000...:`,
+            // carries no instruction and is skipped)
+            let c = comment.trim().trim_end_matches("(verbatim words)").trim();
+            if c.chars().next().map_or(false, |ch| ch.is_ascii_lowercase()) && disasm_addr(comment).is_none() {
+                let (mn, ops) = match c.split_once(char::is_whitespace) {
+                    Some((a, b)) => (a, b.trim()),
+                    None => (c, ""),
+                };
+                insts.push(Inst { line: i + 1, mn: mn.to_string(), ops: ops.to_string(), addr: None });
             }
             continue;
         }

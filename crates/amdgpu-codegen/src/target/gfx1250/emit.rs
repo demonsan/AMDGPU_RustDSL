@@ -146,6 +146,10 @@ pub fn loop_align(asm: &str, n: u32) -> String {
     out
 }
 
+/// Marks a line whose instruction is printed as the author's verbatim words: `<text> ##words <w0>,<w1>,..` (windowed like any line, then
+/// rewritten to `.long <words> // <text>`).
+const VERBATIM_TAG: &str = " ##words ";
+
 /// `emit` with the author's descriptor directives (`kd`) replacing the emitter's.
 pub fn emit_kd(m: &MFunction, a: &Alloc, kd: &[(String, i64)]) -> Result<String, String> {
     for (k, _) in kd {
@@ -193,7 +197,7 @@ pub fn emit_kd(m: &MFunction, a: &Alloc, kd: &[(String, i64)]) -> Result<String,
     // interlock) and are dropped, except the author's in exact mode
     let hz = if m.exact && !rel::released(rel::HAZARDS) { super::hazards::Plan::default() } else { super::hazards::plan(m, a) };
     // mode 2: the s_wait_alu waits, planned and independently checked (an unsound plan is a compile error)
-    let alu: std::collections::HashMap<(usize, usize), u32> = if !m.exact && super::mode2_enabled(m) {
+    let alu: std::collections::HashMap<(usize, usize), u32> = if super::mode2_enabled(m) {
         super::check::mode2_plan(m, a, &plan).map_err(|e| format!("{}: mode-2 wait self-check: {} missing wait(s)\n  {}", m.name, e.len(), e.join("\n  ")))?
     } else {
         Default::default()
@@ -341,6 +345,12 @@ pub fn emit_kd(m: &MFunction, a: &Alloc, kd: &[(String, i64)]) -> Result<String,
             let n_lines = lines.len();
             for (li, line) in lines.into_iter().enumerate() {
                 let mut ls = if windowed { super::msb::window(&line, &mut msb, m.exact && !rel::released(rel::MSB)).map_err(|e| format!("{}: block {}: {e}", m.name, b.label))? } else { vec![line] };
+                for l in ls.iter_mut() {
+                    if let Some((text, w)) = l.split_once(VERBATIM_TAG) {
+                        let words = w.split(',').map(|x| x.trim()).collect::<Vec<_>>().join(", ");
+                        *l = format!(".long {words} // {} (verbatim words)", text.trim());
+                    }
+                }
                 // the author's words for this instruction (exact replay): its line, checked by the window above, becomes their comment
                 if let (Some(w), true) = (&inst.words, li + 1 == n_lines) {
                     if let Some(last) = ls.last_mut() {
@@ -429,7 +439,7 @@ pub fn emit_kd(m: &MFunction, a: &Alloc, kd: &[(String, i64)]) -> Result<String,
         }
     }
     // mode 2: the waits of the emitter's own multi-instruction expansions (invisible to the MIR plan), completed on the text
-    if !m.exact && super::mode2_enabled(m) {
+    if super::mode2_enabled(m) {
         out = crate::gpu_verify_1250::mode2_complete(&out);
     }
     // WMMA wait batching (opt-in `AMDC_WMMA_WAIT_BATCH`, kd `wmma_wait_batch` = 1): inside a run of WMMAs interleaved only with
@@ -702,9 +712,17 @@ pub fn inst_lines(a: &Alloc, inst: &MInst) -> Result<Vec<String>, String> {
                 _ => ("v_wmma_scale_f32_32x16x128_f4", 16, 8, 16, true, true),
             };
             if inst.imm & 2 != 0 {
-                // the author's words, verbatim (an exact replay)
+                // the author's words, verbatim (an exact replay): the instruction's own text goes through the VGPR-window pass and every
+                // checker like any line (the words then replace it, its text becomes their comment: `VERBATIM_TAG`)
                 let w: Vec<String> = inst.srcs.iter().filter_map(|s| if let Src::Imm(x) = s { Some(format!("{:#010x}", *x as u32)) } else { None }).collect();
-                return Ok(vec![format!(".long {} // {mn} (verbatim words)", w.join(", "))]);
+                let mut plain = inst.clone();
+                plain.imm &= !2;
+                plain.srcs.retain(|s| !matches!(s, Src::Imm(_)));
+                let mut ls = inst_lines(a, &plain)?;
+                if let Some(last) = ls.last_mut() {
+                    *last = format!("{last}{VERBATIM_TAG}{}", w.join(","));
+                }
+                return Ok(ls);
             }
             let regs: Vec<u32> = inst.srcs.iter().filter_map(|s| if let Src::Reg(r) = s { Some(a.phys[*r as usize]) } else { None }).collect();
             let t = |p: u32, n: u32| format!("v[{}:{}]", p, p + n - 1);
