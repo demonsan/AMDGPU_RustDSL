@@ -1720,6 +1720,12 @@ pub fn trusted_items(f: &Function) -> Vec<String> {
     if alternation(f).needs_trip_fact.is_some() && kd_val(f, "g5:wait_trips_match:-3") != 0 {
         v.push("barrier -3: the loops the waves wait in iterate the same number of times (declared launch fact g5:wait_trips_match:-3, not proved)".to_string());
     }
+    if kd_val(f, "g5:exact_replay_trust") != 0 && f.exact {
+        v.push(format!("exact replay of the author's binary (launch fact g5:exact_replay_trust): {} not proved, trusted on the author's code", REPLAY_TRUSTED.join(", ")));
+    }
+    if kd_val(f, "g5:exact_unstructured_cfg") != 0 && f.exact {
+        v.push("exact replay with the author's unstructured control flow (launch fact g5:exact_unstructured_cfg): backward gotos; the IR-level loop / protocol analyses see no structured loop there".to_string());
+    }
     if alternation(f).unknown.is_some() {
         if let Some(k) = signal_count_fact(f, -3) {
             v.push(format!("barrier -3: {k} signalling wave(s) per work-group per phase (declared launch fact, not proved)"));
@@ -1812,8 +1818,19 @@ pub fn verify_ir(f: &Function) -> Vec<Violation> {
     }
     bar_structure(f, &mut v);
     bar_count(f, &mut v);
+    // an exact REPLAY of an author's binary (byte-identical) whose control flow the IR-level proofs cannot follow (a multi-entry persistent
+    // tile loop: launch fact g5:exact_unstructured_cfg) declares g5:exact_replay_trust: the rules in REPLAY_TRUSTED are then not proved but
+    // TRUSTED on the author's binary, and listed by `trusted_items` (the asm-level rules still run on the final text)
+    if kd_val(f, "g5:exact_replay_trust") != 0 && f.exact {
+        v.retain(|x| !REPLAY_TRUSTED.contains(&x.rule));
+    }
     v
 }
+
+/// The IR-level rules an exact replay may trust on the author's binary (`g5:exact_replay_trust`): the cluster barrier's signal count per
+/// phase (path-insensitive over the author's unstructured loops) and the tensor-store padding field (descriptor words the replay carries in
+/// registers through those loops).
+pub const REPLAY_TRUSTED: &[&str] = &["GV-1250-BAR-COUNT", "GV-1250-TDM-STORE-PAD"];
 
 // --------------------------------------------------------------------------------------------------------------------------------------------
 // asm layer

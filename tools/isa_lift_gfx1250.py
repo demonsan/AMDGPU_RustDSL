@@ -80,8 +80,8 @@ def parse(path):
             if recs[j]['addr'] in targets:
                 break
             if o.startswith(scc_r):
-                # (a carry pair - s_add_co_u32 ... s_add_co_ci_u32 - is two DSL forms, the carry through SCC: not a branch condition)
-                if not (r['op'] == 's_add_co_u32' and o == 's_add_co_ci_u32'):
+                # (a carry pair - s_add_co_u32 ... s_add_co_ci_u32, s_sub_co_u32 ... s_sub_co_ci_u32 - is two DSL forms, the carry through SCC: not a branch condition)
+                if (r['op'], o) not in (('s_add_co_u32', 's_add_co_ci_u32'), ('s_sub_co_u32', 's_sub_co_ci_u32')):
                     scc_live.add(k)
                 break
             if (o.startswith(scc_w) and not o.startswith(('s_add_nc', 's_sub_nc'))) or o.startswith(('s_cmp', 's_branch', 's_endpgm')):
