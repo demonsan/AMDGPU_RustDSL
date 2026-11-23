@@ -119,7 +119,7 @@ pub fn loop_align(asm: &str, n: u32) -> String {
 /// `emit` with the author's descriptor directives (`kd`) replacing the emitter's.
 pub fn emit_kd(m: &MFunction, a: &Alloc, kd: &[(String, i64)]) -> Result<String, String> {
     for (k, _) in kd {
-        if !KD_DIRECTIVES.contains(&k.as_str()) && !k.starts_with("g5:") && k != "xnack" && k != "wmma_reuse" && k != "interleave_density" && k != "loop_align" {
+        if !KD_DIRECTIVES.contains(&k.as_str()) && !k.starts_with("g5:") && k != "xnack" && k != "wmma_reuse" && k != "interleave_density" && k != "loop_align" && k != "exact_release" {
             return Err(format!("{}: kernel-descriptor directive `{k}` is not settable (known: {})", m.name, KD_DIRECTIVES.join(", ")));
         }
     }
@@ -157,10 +157,11 @@ pub fn emit_kd(m: &MFunction, a: &Alloc, kd: &[(String, i64)]) -> Result<String,
     }
     // the split-counter waits (gfx1250 waits.rs): the shared pass's waits re-expressed, plus XCNT
     // exact mode: the author's waits and padding are verified (check.rs), never added to
-    let plan = if m.exact { super::waits::Plan::default() } else { super::waits::plan(m, a) };
+    use crate::exact::release as rel;
+    let plan = if m.exact && !rel::released(rel::WAITS) { super::waits::Plan::default() } else { super::waits::plan(m, a) };
     // the gfx1250 software hazards (hazards.rs); the shared pass's s_nop wait states are not needed on gfx1250 (all other VALU dependencies
     // interlock) and are dropped, except the author's in exact mode
-    let hz = if m.exact { super::hazards::Plan::default() } else { super::hazards::plan(m, a) };
+    let hz = if m.exact && !rel::released(rel::HAZARDS) { super::hazards::Plan::default() } else { super::hazards::plan(m, a) };
     // mode 2: the s_wait_alu waits, planned and independently checked (an unsound plan is a compile error)
     let alu: std::collections::HashMap<(usize, usize), u32> = if !m.exact && super::mode2_enabled(m) {
         super::check::mode2_plan(m, a, &plan).map_err(|e| format!("{}: mode-2 wait self-check: {} missing wait(s)\n  {}", m.name, e.len(), e.join("\n  ")))?
@@ -172,7 +173,7 @@ pub fn emit_kd(m: &MFunction, a: &Alloc, kd: &[(String, i64)]) -> Result<String,
     // (exact mode: the author's MSBs carry along the layout, as the author's code runs; the compiler's are 0 at every block start)
     let mut msb = super::msb::Msb::default();
     // exact mode: the author's block order (`Stmt::LayoutKey`); an unkeyed block stays right after the block before it
-    let order: Vec<usize> = if m.exact && !m.reg_hints.layout_keys.is_empty() {
+    let order: Vec<usize> = if m.exact && !m.reg_hints.layout_keys.is_empty() && !rel::released(rel::LAYOUT) {
         let key: std::collections::HashMap<u32, u32> = m.reg_hints.layout_keys.iter().map(|(l, k)| (*l, *k)).collect();
         let mut cur = (0u32, 0u32);
         let mut ks: Vec<((u32, u32), usize)> = Vec::new();
@@ -189,7 +190,7 @@ pub fn emit_kd(m: &MFunction, a: &Alloc, kd: &[(String, i64)]) -> Result<String,
     } else {
         (0..m.blocks.len()).collect()
     };
-    let keyed = order.len() == m.blocks.len() && m.exact && !m.reg_hints.layout_keys.is_empty();
+    let keyed = order.len() == m.blocks.len() && m.exact && !m.reg_hints.layout_keys.is_empty() && !rel::released(rel::LAYOUT);
     // keyed layout: blocks without instructions that only jump on are not laid out; every edge goes to its final block
     let thru: std::collections::HashMap<u32, u32> = if keyed {
         let has_key: std::collections::HashSet<u32> = m.reg_hints.author_branches.iter().copied().collect();
@@ -309,7 +310,7 @@ pub fn emit_kd(m: &MFunction, a: &Alloc, kd: &[(String, i64)]) -> Result<String,
             }
             let n_lines = lines.len();
             for (li, line) in lines.into_iter().enumerate() {
-                let mut ls = if windowed { super::msb::window(&line, &mut msb, m.exact).map_err(|e| format!("{}: block {}: {e}", m.name, b.label))? } else { vec![line] };
+                let mut ls = if windowed { super::msb::window(&line, &mut msb, m.exact && !rel::released(rel::MSB)).map_err(|e| format!("{}: block {}: {e}", m.name, b.label))? } else { vec![line] };
                 // the author's words for this instruction (exact replay): its line, checked by the window above, becomes their comment
                 if let (Some(w), true) = (&inst.words, li + 1 == n_lines) {
                     if let Some(last) = ls.last_mut() {
@@ -323,7 +324,7 @@ pub fn emit_kd(m: &MFunction, a: &Alloc, kd: &[(String, i64)]) -> Result<String,
                 }
             }
         }
-        if windowed && !m.exact && msb != super::msb::Msb::default() && !matches!(b.term, Term::Endpgm) {
+        if windowed && (!m.exact || rel::released(rel::MSB)) && msb != super::msb::Msb::default() && !matches!(b.term, Term::Endpgm) {
             out.push_str("    s_set_vgpr_msb 0\n");
         }
         for line in plan.end.get(&bi).into_iter().flatten() {
