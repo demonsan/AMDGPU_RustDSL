@@ -139,6 +139,27 @@ amdc emit --from-ir <file.ir> --target gfx1250 --backend own --out <file.s>
 Hosts: `tests/gpu/g1250_f4gemm_host.cpp`, `tests/gpu/g1250_mla_host.cpp` (both print `output hash`; `CO2` / `KERNEL2` = paired timing),
 `tests/gpu/g1250_probe_host.cpp barriers` (cluster launch). Every HW run goes through the node's GPU lock with a hard timeout.
 
+## 7b. Third replica: MXFP4 GEMM 256 x 256, persistent (`_ps`), 2026-11-23 (node3)
+
+The vendor's fastest gfx1250 MXFP4 GEMM (`f4gemm_bf16_mxfp4_BpreShuffle_256x256_4x4_ps`: 256 x 256 tile, B pre-shuffled, 4 x 4 cluster,
+persistent tile loop with an overlapped epilogue), through the same pipeline (§1, §7 flags; `inst_pref_size` 255, all other kernel-descriptor
+words as the 192 x 256 one).
+
+| | |
+|---|---|
+| parsed instructions | 6229 records (incl. 256 scaled WMMAs objdump splits: below) |
+| `.text` vs vendor | **0 differing dwords** (the replica is 116 bytes longer: `code_end_pad`) |
+| HW (node3, same host / inputs / seed) | output hash identical at 1024³ (1 cluster), 4096³, 8192³, 8192² x 4096 (all F4GEMM_OK) |
+| paired time replica / vendor | 4096³ 0.998, 8192³ 1.002, 8192² x 4096 1.001 |
+| trusted (listed, experiment only) | `cluster_dims 16`, `g5:lds_above_64k`, `g5:exact_unstructured_cfg` (the persistent tile loop and 4 re-entries into the K-loop copies are author gotos), `g5:exact_replay_trust` (GV-1250-TDM-STORE-PAD on descriptor words in registers; GV-1250-MODE2-WAIT and 284 exact mode-2 `va_vdst` findings: the open SCHED_MODE-2 item, reported with `AMDC_EXACT_WAITS_REPORT`), ~740 hardware-initialised entry live-ins (the accumulators / fragments the persistent loop carries; undefined on the first tile, as in the vendor's code) |
+| proved | GV-1250-BAR-COUNT (path-sensitive over the author's loops) for **K > 512** (host contract `--ka-range 68:513:...`); at K = 512 the proof finds a path where wave 0 waits at the epilogue cluster barrier without a signal: the vendor kernel would hang a cluster at K = 512, so hosts must refuse it |
+
+Parser items this kernel needed (`tools/isa_parse_gfx1250.py`): (1) 256 of the 1024 scaled WMMAs have Inst{78} = 0 and objdump prints them
+as `v_wmma_ld_scale_paired_b32` + `.long 0xcc88....` + a garbage line; the parser keeps the ld_scale record and the matrix half's raw words and
+the front end's `decode_vop3px2` decodes them under the MSB state. (2) `fix_msb`: objdump also loses its MSB state at labels the parser does
+not track and prints bank-0 numbers there (844 operands); unannotated operands are rebuilt everywhere, with the annotated-only evidence when
+the full evidence contradicts itself and the ISA's VGPR_MSB layout when there is none (the 192 x 256 and MLA parses are unchanged).
+
 ## 8. First round: what the replica says about our own MXFP4 GEMM
 
 `tools/isa_loop_profile.py` (instruction classes of a kernel and of its hot loops, counts only) on the vendor GEMM and on our
