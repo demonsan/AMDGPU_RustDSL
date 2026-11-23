@@ -79,6 +79,56 @@ def decode_tdm(w0, w1, w2):
                 g2=None if g[2] == NULL_SGPR else f's{g[2]}', g3=None if g[3] == NULL_SGPR else f's{g[3]}')
 
 
+SWMMA = 'v_wmma_scale_f32_32x16x128_f4'
+
+
+def _swmma_key(w):
+    # the fused scaled WMMA's 4 dwords without the register fields (ld_scale dword1: scale sources [17:0]; WMMA dword2: vdst [7:0],
+    # dword3: src0 / src1 / src2 [26:0]) and with Inst{78} (dword2 bit 14) set: the modifier bits only
+    return (w[0], w[1] & ~0x3FFFF, (w[2] | 0x4000) & ~0xFF, w[3] & ~0x7FFFFFF)
+
+
+def rejoin_scaled_wmma(recs):
+    """objdump decodes the 16-byte `v_wmma_scale_f32_32x16x128_f4` only when Inst{78} (dword2 bit 14) is set; with it clear it prints the
+    8-byte `v_wmma_ld_scale_paired_b32`, a `.long 0xcc88....` and a garbage line holding dword3. Re-join those four words into the fused
+    instruction: operands from the register fields, the modifiers from a correctly decoded instance with the same non-register bits."""
+    mods_of = {}
+    for r in recs:
+        if r['op'] == SWMMA and len(r['words']) == 4:
+            ops = [x.strip() for x in r['rest'].split(',')]
+            if len(ops) == 6:
+                last = ops[5].split()
+                mods_of.setdefault(_swmma_key(r['words']), ' '.join(last[1:]))
+    out = []
+    i = 0
+    n_fixed = 0
+    while i < len(recs):
+        r = recs[i]
+        nxt = recs[i + 1] if i + 1 < len(recs) else None
+        nn = recs[i + 2] if i + 2 < len(recs) else None
+        if (r['op'] == 'v_wmma_ld_scale_paired_b32' and len(r['words']) == 2 and nxt and nxt['op'] == '.long' and len(nxt['words']) == 1
+                and (nxt['words'][0] >> 16) == 0xCC88 and not (nxt['words'][0] >> 14) & 1 and nn and len(nn['words']) == 1):
+            w = [r['words'][0], r['words'][1], nxt['words'][0], nn['words'][0]]
+            key = _swmma_key(w)
+            if key not in mods_of:
+                raise SystemExit(f"rejoin_scaled_wmma: no correctly decoded instance with the modifier bits of the words at {r['addr']:#x}: " + ' '.join(f'{x:08X}' for x in w))
+            v = lambda f: f - 256
+            d, a, bb, c = w[2] & 0xFF, v(w[3] & 0x1FF), v((w[3] >> 9) & 0x1FF), v((w[3] >> 18) & 0x1FF)
+            s0, s1 = v(w[1] & 0x1FF), v((w[1] >> 9) & 0x1FF)
+            mods = mods_of[key]
+            rest = f'v[{d}:{d + 15}], v[{a}:{a + 15}], v[{bb}:{bb + 7}], v[{c}:{c + 15}], v{s0}, v{s1}' + (f' {mods}' if mods else '')
+            out.append(dict(addr=r['addr'], op=SWMMA, rest=rest, words=w, rejoined=True))
+            n_fixed += 1
+            i += 3
+            continue
+        out.append(r)
+        i += 1
+    if n_fixed:
+        import sys
+        print(f'rejoin_scaled_wmma: {n_fixed} fused scaled WMMAs re-joined (Inst{{78}} = 0)', file=sys.stderr)
+    return out
+
+
 def parse(text):
     lines = [l for l in text.splitlines() if l.startswith('\t') and '//' in l]
     recs = []
@@ -87,6 +137,7 @@ def parse(text):
         if not m:
             continue
         recs.append(dict(addr=int(m.group('addr'), 16), op=m.group('op'), rest=m.group('rest').strip(), words=[int(w, 16) for w in m.group('words').split()]))
+    recs = rejoin_scaled_wmma(recs)
     out = []
     i = 0
     while i < len(recs):
@@ -163,7 +214,7 @@ def fix_msb(out):
     position) the MSB field it uses, learned from the instructions objdump printed while it knew the state (bank 0 included). An operand
     always in bank 0, also under states where no field is 0, ignores the MSB (the WMMA scale operands). Returns the number fixed."""
     tg = _targets(out)
-    cand, zero = {}, {}
+    cand, zero, cand_ann = {}, {}, {}
     s, tracked = 0, True
     for r in out:
         if r['addr'] in tg:
@@ -179,7 +230,12 @@ def fix_msb(out):
                 continue
             bank = (pa - pe) // 256
             key = (r['op'], k)
-            cand[key] = cand.get(key, {0, 1, 2, 3}) & {f for f in range(4) if (s >> (2 * f)) & 3 == bank}
+            fit = {f for f in range(4) if (s >> (2 * f)) & 3 == bank}
+            cand[key] = cand.get(key, {0, 1, 2, 3}) & fit
+            # the evidence of the annotated operands alone (a bank > 0): used when all the evidence contradicts itself (objdump's own MSB
+            # tracking can be lost at labels it sees and we do not, and then it prints bank-0 numbers under a non-zero field)
+            if bank:
+                cand_ann[key] = cand_ann.get(key, {0, 1, 2, 3}) & fit
             zero[key] = zero.get(key, True) and bank == 0
     s, tracked, fixed = 0, True, 0
     for r in out:
@@ -196,7 +252,28 @@ def fix_msb(out):
             if pe is None:
                 continue
             key = (r['op'], k)
-            fs = cand.get(key)
+            fs = cand.get(key) or cand_ann.get(key)
+            if (not fs or len({(s >> (2 * f)) & 3 for f in fs}) != 1) and (fs or not zero.get(key, False)):
+                # no (or ambiguous) evidence: the VGPR_MSB layout (bits 1:0 src0, 3:2 src1, 5:4 src2, 7:6 vdst / vdata), with the memory
+                # operand roles as learned on the vendor kernels (DS: vdst 3, addr 0, data 1; buffer / global: vdst / vdata 3, vaddr 0)
+                op = r['op']
+                dflt = None
+                if op.startswith('v_') and k < 4:
+                    dflt = 3 if k == 0 else k - 1
+                elif op.startswith('ds_load') or op.startswith('ds_read'):
+                    dflt = {0: 3, 1: 0}.get(k)
+                elif op.startswith('ds_'):
+                    dflt = {0: 0, 1: 1, 2: 2}.get(k)
+                elif op.startswith(('global_load', 'flat_load', 'buffer_load')):
+                    dflt = {0: 3, 1: 0}.get(k)
+                elif op.startswith('buffer_store'):
+                    dflt = {0: 3, 1: 0}.get(k)
+                elif op.startswith(('global_store', 'flat_store')):
+                    dflt = {0: 0, 1: 3}.get(k)
+                elif op.startswith(('global_prefetch', 'flat_prefetch')):
+                    dflt = {0: 0}.get(k)
+                if dflt is not None:
+                    fs = {dflt}
             if not fs and zero.get(key):
                 continue
             if not fs:
