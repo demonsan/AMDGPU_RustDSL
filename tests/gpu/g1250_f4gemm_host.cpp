@@ -62,6 +62,16 @@ int main(int argc, char** argv) {
     const int iters = argc > 7 ? atoi(argv[7]) : 20;
     const long deadline = argc > 8 ? atol(argv[8]) : 10000;
     if (N % 16 || K % 128 || M <= 0) FAIL("shape: N %% 16, K %% 128 and M > 0 required (got %d %d %d)", M, N, K);
+    // the persistent 256 x 256 kernel (and its replicas): K <= 512 can leave wave 0 at the epilogue cluster wait without a signal (backend's
+    // path-sensitive GV-1250-BAR-COUNT proof holds for K > 512 only; the vendor's own dispatch never launches it there): refused before any launch
+    {
+        const std::string k(kn);
+        const bool ps = k.find("256x256_4x4_ps") != std::string::npos || k.find("f4ps") != std::string::npos || getenv("PS_KERNEL");
+        if (ps && K <= 512) {
+            std::fprintf(stderr, "LAUNCH-REFUSED: %s with K = %d: the persistent 256 x 256 kernel needs K > 512 (a cluster-barrier hang otherwise)\n", kn, K);
+            return 2;
+        }
+    }
 
     // launch geometry (aiter select_launch_geometry / make_launch_geometry; tile 256 x 256, 256 persistent workgroups)
     int cx = 4, cy = 4, gy = 1;
