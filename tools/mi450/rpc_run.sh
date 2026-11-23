@@ -2,7 +2,7 @@
 # rocprofiler-compute (rocprof-compute) on node3 (MI450 / gfx1250), inside the pinned ROCm 10.2 docker image (the same image and rules as
 # pmc_run.sh: its rocprof-compute 3.10.0 lives in /root/venv/rocm-venv and ships the gfx1250 SoC + analysis configs).
 #
-#   rpc_run.sh <tag> <gpu> profile [extra rocprof-compute profile options --] <app> [app args...]
+#   [RPC_OPTS="-k <kernel>"] rpc_run.sh <tag> <gpu> profile <app> [app args...]   (RPC_OPTS: extra profile options, e.g. a kernel filter)
 #   rpc_run.sh <tag> <gpu> analyze [rocprof-compute analyze options...]          (no GPU, no lock: reads $RPC_ROOT/<tag>/workload)
 #   rpc_run.sh <tag> <gpu> version                                              (no GPU)
 #
@@ -61,7 +61,7 @@ gpu-lock timeout -s KILL $((PROFILE_TIMEOUT + 60)) "${DOCK[@]}" \
   --device /dev/kfd --device /dev/dri --group-add "$(getent group video | cut -d: -f3)" --group-add "$(getent group render | cut -d: -f3)" --security-opt seccomp=unconfined \
   -e HIP_VISIBLE_DEVICES="$GPU" -e PROBE_WATCHDOG_S="${PROBE_WATCHDOG_S:-20}" -e CHECK_ROWS -e CLUSTER -e STAMPS -e PERSIST -e BPRESHUF -e OUT_BF16 -e SCALE_SHUF \
   "$IMAGE" \
-  -c "ulimit -f 2097152; timeout -s KILL $PROFILE_TIMEOUT $RPC profile -n $TAG --no-roof -d $OUT/workload -- $*; r=\$?; chown -R $(id -u):$(id -g) $OUT; exit \$r" 2>&1 | grep -vE '^\s*$' | tee "$OUT/profile_log.txt" | tail -n 40
+  -c "ulimit -f 2097152; timeout -s KILL $PROFILE_TIMEOUT $RPC profile -n $TAG --no-roof -d $OUT/workload ${RPC_OPTS:-} -- $*; r=\$?; chown -R $(id -u):$(id -g) $OUT; exit \$r" 2>&1 | grep -vE '^\s*$' | tee "$OUT/profile_log.txt" | tail -n 40
 rc=${PIPESTATUS[0]}
 du -sh "$OUT" | sed 's/^/rpc_run: output /'
 exit $rc
