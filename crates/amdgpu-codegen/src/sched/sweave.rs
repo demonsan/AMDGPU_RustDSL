@@ -7,7 +7,7 @@
 use super::depgraph::Graph;
 use crate::mir::*;
 
-/// Opt-in parameters: `sweave=GL/GW[/LEAD]` (scheduler token).
+/// Opt-in parameters: `sweave=GL/GW[/LEAD[/HOIST]]` (scheduler token).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Params {
     /// loads per group
@@ -16,14 +16,19 @@ pub struct Params {
     pub gw: usize,
     /// WMMAs emitted before the first load group
     pub lead: usize,
+    /// > 0: the end-of-window synchronisation (every non-WMMA instruction after the last WMMA: waits, barrier signal / wait, the leader's
+    /// cluster signal) is anchored `hoist` WMMAs earlier, so the tail WMMAs (registers only) overlap the barrier round trip; the loads keep
+    /// their authored anchors in this mode (no regrouping)
+    pub hoist: usize,
 }
 
 impl Params {
     pub fn parse(v: &str) -> Option<Params> {
         let p: Vec<usize> = v.split('/').map(|x| x.parse().ok()).collect::<Option<Vec<_>>>()?;
         match p.as_slice() {
-            [gl, gw] if *gl > 0 && *gw > 0 => Some(Params { gl: *gl, gw: *gw, lead: 0 }),
-            [gl, gw, lead] if *gl > 0 && *gw > 0 => Some(Params { gl: *gl, gw: *gw, lead: *lead }),
+            [gl, gw] if *gl > 0 && *gw > 0 => Some(Params { gl: *gl, gw: *gw, lead: 0, hoist: 0 }),
+            [gl, gw, lead] if *gl > 0 && *gw > 0 => Some(Params { gl: *gl, gw: *gw, lead: *lead, hoist: 0 }),
+            [gl, gw, lead, hoist] if *gl > 0 && *gw > 0 => Some(Params { gl: *gl, gw: *gw, lead: *lead, hoist: *hoist }),
             _ => None,
         }
     }
@@ -47,7 +52,8 @@ pub fn qualifies(insts: &[MInst]) -> bool {
 pub fn order(insts: &[MInst], g: &Graph, p: Params) -> Option<Vec<usize>> {
     let n = insts.len();
     let w: Vec<bool> = insts.iter().map(is_wmma).collect();
-    let l: Vec<bool> = insts.iter().map(is_lds_load).collect();
+    // (hoist mode: the loads are anchored like the rest)
+    let l: Vec<bool> = insts.iter().map(|i| p.hoist == 0 && is_lds_load(i)).collect();
     // anchor of a non-WMMA instruction: the WMMAs before it in the original order
     let mut anchor = vec![0usize; n];
     let mut seen = 0usize;
@@ -55,6 +61,16 @@ pub fn order(insts: &[MInst], g: &Graph, p: Params) -> Option<Vec<usize>> {
         anchor[i] = seen;
         if w[i] {
             seen += 1;
+        }
+    }
+    // the tail synchronisation `hoist` WMMAs earlier
+    if p.hoist > 0 {
+        for i in 0..n {
+            // only the synchronisation itself (waits, barriers: fences); address / descriptor arithmetic of the tail stays where it is
+            // (hoisting it would lengthen its scalar live ranges across the tail WMMAs)
+            if !w[i] && anchor[i] == seen && g.eff[i].fence != super::effects::Fence::None {
+                anchor[i] = seen.saturating_sub(p.hoist);
+            }
         }
     }
     let mut placed = vec![false; n];
@@ -139,8 +155,9 @@ mod tests {
 
     #[test]
     fn params_parse() {
-        assert_eq!(Params::parse("44/32"), Some(Params { gl: 44, gw: 32, lead: 0 }));
-        assert_eq!(Params::parse("20/8/8"), Some(Params { gl: 20, gw: 8, lead: 8 }));
+        assert_eq!(Params::parse("44/32"), Some(Params { gl: 44, gw: 32, lead: 0, hoist: 0 }));
+        assert_eq!(Params::parse("20/8/8"), Some(Params { gl: 20, gw: 8, lead: 8, hoist: 0 }));
+        assert_eq!(Params::parse("1/1/0/32"), Some(Params { gl: 1, gw: 1, lead: 0, hoist: 32 }));
         assert_eq!(Params::parse("0/8"), None);
         assert_eq!(Params::parse("x"), None);
     }
