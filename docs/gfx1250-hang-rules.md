@@ -37,7 +37,7 @@ A kernel the rules reject is never run on a GPU: the mutation tests below stop a
 | `GV-1250-BAR-INIT` | IR | a named barrier used before it is initialized, or used with no work-group barrier between its initialization and its first use (a wave that re-initializes after another wave signalled loses the count) | `mut_bar_init` | `pos_bar_init` |
 | `GV-1250-BAR-COUNT` | IR | the cluster barrier signalled by other than exactly one wave per work-group per wait, proved by **alternation along every path**: exactly one wave of a work-group can reach a signal of -3 (each wave's path decided by its own evaluable conditions: the wave id, TTMP8[29:25] = waveIDinGroup, variables copied once, wave-uniform unknowns taken both ways), and for that wave a dataflow over the control-flow graph (loop back edges included) tracks the signals since the last wait in {0, 1, 2+}: at every wait the state must be exactly 1 (kernel entry to the first wait, and between consecutive waits). Sound for a split barrier (signal early, wait late) in any region. Waves that wait in different loops need those loops to iterate alike: proved by a small scalar-evolution comparison (the counter's entry value as a symbolic base plus a constant, its constant-step top-level updates, one loop-invariant bound, and each exit's phase offset; two loops with the same first-wait / later-pass thresholds, step, bound and type wait equally often; an off-by-one, a different step or a bound the loop writes do not prove) and only otherwise by the named launch fact `barrier_wait_trips_match(-3)`. Only a path that branches on a condition that is neither evaluable nor wave-uniform needs the named launch fact `barrier_signal_count(id, per_wg)`, a **trusted item** (`gpu_verify_1250::trusted_items`), never an implicit pass | `mut_bar_count` | `pos_bar_count` |
 | `GV-1250-BAR-WAIT-IMM` | asm | a barrier wait whose operand is not an inline constant | `mut_bar_wait_imm` | `pos_bar_wait_imm` |
-| `GV-1250-BR-SCC` | asm | a conditional branch on SCC whose nearest SCC writer (in its straight-line code) is an arithmetic / logic instruction instead of a compare (`s_cmp*`, `s_bitcmp*`) or the first-arriver barrier signal: the branch tests a stale or clobbered SCC (the node2 deadlock below) | `mut_br_scc` | `pos_br_scc` |
+| `GV-1250-BR-SCC` | asm | a conditional branch on SCC whose nearest SCC writer (in its straight-line code) is an arithmetic / logic instruction instead of a compare (`s_cmp*`, `s_bitcmp*`) or the first-arriver barrier signal: the branch tests a stale or clobbered SCC (the cluster-barrier deadlock below) | `mut_br_scc` | `pos_br_scc` |
 | `GV-1250-TRAP-BAR` | IR + asm | the barriers reserved for the trap handler used by a kernel | `mut_trap_bar` | `pos_trap_bar` |
 | `GV-1250-BAR-REACH` | IR | a barrier that not every wave of its group reaches: a barrier under a condition (a branch, a goto, a loop exit) that differs between waves with different barrier arrivals on its sides (path-sensitive over the control-flow graph, gotos included), and a wait on a barrier that nothing in the kernel signals (completion is count-based and any wave may signal, so the signals may come from other waves) | `mut_bar_reach`, `mut_bar_goto` | `pos_bar_reach`, `pos_bar_goto` |
 | `GV-1250-TDM-DESC` | IR | a tensor descriptor whose compile-time-known fields are invalid for a kernel: the context-restore / store / volatile bits set, a type other than 2, a valid count above 1, a tile that does not fit in the declared LDS, or (computed addresses: slot x stride + wave x slice over every slot / wave) can lie outside the declared LDS or outside the ring the marker names (words the host supplies are the host contract's business) | `mut_tdm_desc` | `pos_tdm_desc` |
@@ -139,10 +139,10 @@ The cluster shape is part of the same contract: the compiler writes a kernel's d
 
 A persistent cluster kernel launched with a grid its tile loop does not expect (workgroups of one cluster running different tile counts, no cluster at all) leaves the cluster barrier waiting for workgroups that never arrive: a hang. The kernel therefore declares its grid kind in the code object (`.amdc_persistent_grid`: 1 = persistent cluster, grid (TX, GYS) with GYS a multiple of the cluster rows dividing the tile rows; 2 = persistent without cluster, a power-of-two TX, a multiple of TX workgroups at most the tile count, `gridDim.y = 1`; absent = not persistent: the tile grid), and every host calls `g1250_check_grid` (`tests/gpu/g1250_launch_grid.h`) right before each launch, including the smoke launch; an illegal grid exits with `LAUNCH-REFUSED` (code 2) and no kernel is launched. The same function is implemented in `crates/amdgpu-kernels/src/probes/g1250_launch_grid.rs` and both are tested against `tests/gpu/launch_grid_vectors.txt` (the Rust twin runs in `cargo test`, together with a test that every dispatch choice launches a legal grid).
 
-## Incident: the node2 cluster-barrier deadlock (2026-11-23)
+## Incident: a cluster-barrier deadlock
 
 **What hung.** The PCC-S GEMM (`gemm_..._c4x4_lock_persist_carry_sshuf_row1`) compiled with the experiment options `ifskip` + `AMDC_SCHED=1`
-`sweave=1/1/0/H` hung on node2 GPU 0 at 4096^3 for H = 1, 16 and 64. The runs were killed by the `gpurun` timeout, and GPU 0 was disturbed afterwards.
+`sweave=1/1/0/H` hung a GPU at 4096^3 for H = 1, 16 and 64. The runs were killed by the `gpurun` timeout, and the GPU was disturbed afterwards.
 
 **The cause** was a dependence the scheduler did not see.
 
@@ -171,24 +171,24 @@ variants has identical `S-1 B-1 S-3 B-3` sequences.
 **Lesson.** A pseudo-instruction that hides a branch must expose every implicit operand to the scheduler. A barrier arrival decided by
 SCC is a hang risk, so the branch's SCC producer is checked on the final text.
 
-## Incident: node2 / node4 node losses during high-power runs with PMC (2026-11-24)
+## Incident: node losses during high-power runs with PMC
 
-**What happened.** (1) node2, ~18:1x: a rocprofv3 counter session on a high-power GEMM (`..._sp3_wo2_sega_hreqb` at 16384^2 x 8192): counter
-pass 1 completed, pass 2 hung the device and node2 became unreachable. (2) node2 again, evening: the kernel alone without a profiler: OK; one
+**What happened.** (1) a rocprofv3 counter session on a high-power GEMM (`..._sp3_wo2_sega_hreqb` at 16384^2 x 8192): counter
+pass 1 completed, pass 2 hung the device and the node became unreachable. (2) the same node again, later: the kernel alone without a profiler: OK; one
 counter on a small launch: OK; a GL2C counter pass at the full shape: rocprofv3 returned rc 0, then within 1 - 2 minutes an `amd-smi`
-query hung and the node was lost. (3) node4 was lost during a read-only `amd-smi list` / `rocm-smi --showuse`. Earlier counter passes on
-the same kernels on node3 had completed: the failures are intermittent and can surface after a pass that itself succeeded.
+query hung and the node was lost. (3) a second node was lost during a read-only `amd-smi list` / `rocm-smi --showuse`. Earlier counter passes on
+the same kernels on a third node had completed: the failures are intermittent and can surface after a pass that itself succeeded.
 
 **Cause (the user's diagnosis): system instability triggered by high-power runs, especially with PMC enabled** - not a property of the
 kernels' protocol. The kernel was also checked statically: the scalar emulation of its emitted text (all 256 workgroups x 4 waves, both
 shapes) found every tensor descriptor in range, no zero-extent tile, no unretired tensor-store / later-write overlap of LDS, identical
 multicast requests, barrier counts equal to its base kernel, at most 5 tensor operations outstanding per wave.
 
-**Standing rules** (`docs/mi450-nodes.md` section 7): PMC passes only as short runs (`pmc_run.sh` / `rpc_run.sh` through
+**Standing rules** (`docs/mi450-nodes.md` section 5): PMC passes only as short runs (`pmc_run.sh` / `rpc_run.sh` through
 `tools/mi450/pmc_guard.sh`: capped pass time, a cool-down between passes, a small GPU-busy budget, an anomaly marker that stops later
 passes); sustained high-power runs limited (`energy_ab.sh`: at most 2 s per run, 2 rounds, at least 10 s cool-down between legs, ~60 s
-GPU-busy per payload); no smi metric query in payloads on node2 / node4 (`mi450-exec.ps1`); after any anomaly, stop and report.
+GPU-busy per payload); no smi metric query inside GPU payloads (`mi450-exec.ps1`); after any anomaly, stop and report.
 
 ## The vendor persistent GEMM kernel at K <= 512 (dispatch rule, 2026-11-23)
 
-The vendor `f4gemm` 256 x 256 persistent kernel hangs a cluster when K <= 512 (one K iteration): backend''s path-sensitive proof of the cluster-barrier signal counts shows a barrier phase that waits for workgroups that never signal it. Rule: no host, script or dispatch function may launch it at K <= 512. `g1250_gemm_dispatch::vendor_ps_safe(k)` is the predicate; every dispatch function keeps one of our kernels at K <= 512 (the skinny tiles down to a 2-slot 32-row kernel for N not a multiple of 64, the general tiles D / M4 / 128 x 128 / the single-tile bf16 kernel), checked by `no_dispatch_path_selects_the_vendor_ps_kernel_at_k_512` and bit-exact on node3 at K = 512 (64 x 32 / 64 x 64 skinny tiles at 64 x 32 / 64 x 96 / 128 x 2112 / 128 x 4096 / 128 x 32768, D at 256^2 / 1024^2, 128 x 128 at 2048^2, M4 at 1024^2 / 4096^2, bf16 single-tile at 4096^2). A `None` from a dispatch function at K <= 512 means no kernel of ours accepts the shape: refuse the launch.
+The vendor `f4gemm` 256 x 256 persistent kernel hangs a cluster when K <= 512 (one K iteration): backend''s path-sensitive proof of the cluster-barrier signal counts shows a barrier phase that waits for workgroups that never signal it. Rule: no host, script or dispatch function may launch it at K <= 512. `g1250_gemm_dispatch::vendor_ps_safe(k)` is the predicate; every dispatch function keeps one of our kernels at K <= 512 (the skinny tiles down to a 2-slot 32-row kernel for N not a multiple of 64, the general tiles D / M4 / 128 x 128 / the single-tile bf16 kernel), checked by `no_dispatch_path_selects_the_vendor_ps_kernel_at_k_512` and bit-exact at K = 512 (64 x 32 / 64 x 64 skinny tiles at 64 x 32 / 64 x 96 / 128 x 2112 / 128 x 4096 / 128 x 32768, D at 256^2 / 1024^2, 128 x 128 at 2048^2, M4 at 1024^2 / 4096^2, bf16 single-tile at 4096^2). A `None` from a dispatch function at K <= 512 means no kernel of ours accepts the shape: refuse the launch.

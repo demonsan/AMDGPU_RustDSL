@@ -9,7 +9,7 @@ GPU: MI355X / gfx950, node 53, **GPU 6**, `HIP_VISIBLE_DEVICES=6`, `BACKEND=own`
 
 Command: `HIP_VISIBLE_DEVICES=6 BACKEND=own bash tools/port_gate.sh fmha_fwd_hd128_mxfp8_dsl dsl_port`
 (the first attempt with the default `BACKEND=auto` failed before build because the LLVM tail needs
-`/shared/.../rocm-10.1.0/llc`; `own` is the complete tail used by all shipped builds today).
+`<shared-workdir>`; `own` is the complete tail used by all shipped builds today).
 
 | section | item | value | reference | verdict |
 |---|---|---|---|---|

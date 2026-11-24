@@ -51,7 +51,7 @@ our own kernels with them.
 **MLA decode, qh16, fp8 Q / KV, page size 64** (same ABI as the vendor kernel, so the host runs both; all results checked against an fp32
 reference, error equal to the vendor's):
 
-Dispatch table with mode 2 + `ralru` (node3 GPU 0, 2026-11-21 evening; `_ws` / `_ws2` / `_ws4` carry the `mode2` and `ralru` lowering
+Dispatch table with mode 2 + `ralru` (2026-11-21 evening; `_ws` / `_ws2` / `_ws4` carry the `mode2` and `ralru` lowering
 tokens: expert scheduling mode 2 with G5-checked text waits, fragment loads into the least recently freed registers; outputs bit-identical
 to mode 0; -1 .. -4 % vs mode 2 alone, -0.5 .. -3 % for mode 2 vs mode 0). Thresholds re-measured paired: 2 pages `_ws2` / `_ws4` 0.95 ..
 0.96; `_ws` / `_ws2` at 5 / 6 / 7 / 8 pages 1.13 / 1.12 / 1.00 .. 1.01 / 0.98 -> **1 page `_ws4`, 2 .. 7 `_ws2`, 8+ `_ws`**.
@@ -74,7 +74,7 @@ to mode 0; -1 .. -4 % vs mode 2 alone, -0.5 .. -3 % for mode 2 vs mode 0). Thres
 
 (The vendor at 1 .. 2 pages runs at the launch floor and swings 2.9 .. 3.9 us between runs; the table below is the earlier mode-0 run.)
 
-Final dispatch table (node3 GPU 0, Main d5386dcc, 2026-11-21; each shape paired twice against the vendor, 20 alternating launches,
+Final dispatch table (Main d5386dcc, 2026-11-21; each shape paired twice against the vendor, 20 alternating launches,
 us = mean per launch; the dispatched kernel: 1 page -> `_ws4`, 2 .. 6 -> `_ws2`, 7+ -> `_ws`; all MLA_OK):
 
 | B x ctx (pages / sequence) | kernel | vendor us | ours us | ours / vendor (run 1, run 2) |
@@ -101,7 +101,7 @@ wave 256 B apart, one LDS bank for the whole wave (a 32-way conflict on 64 b128 
 head on 8 consecutive 16-byte chunks, 8-byte output stores) took 8 .. 30 % off every shape. `_ws4` ends with direct bf16 stores (no
 cross-wave step) and the prologue issues its loads together. Dispatch: 1 page -> `_ws4`, 2 .. 7 -> `_ws2`, 8 and more -> `_ws`.
 
-All paired against the vendor on one node3 GPU, every run MLA_OK for our kernels. The vendor kernel itself hung once in a timed run at
+All paired against the vendor GPU, every run MLA_OK for our kernels. The vendor kernel itself hung once in a timed run at
 512 x 8192 (`GPU HANG ANALYSIS`, 1 of 4 runs; its other runs and ours were correct): that shape's vendor timings are from the runs that
 completed. KV-split kernels (`_wsk`, `_wskf`, `_cmb`) carry their launch ABI in the code object (`.amdc_launch_abi`, the workspace /
 counter extents); `g1250_mla_host` refuses a mismatched launch before any allocation (tools/mi450/launch_contract.sh).
@@ -110,9 +110,9 @@ Dispatch rule (2026-11-22, `_ws` with the 4-way direct merge, bit 51: -2.3 .. -6
 
 #### Large shapes: the bandwidth plateau, 2026-11-22 write-up
 
-Achieved KV read bandwidth (590 B / token) of `_ws` on node3: 128 x 8192 12.9 TB/s, 256 x 8192 14.0 .. 14.7, 512 x 8192 14.3 .. 14.7,
-512 x 16384 14.8; the vendor 11.2 / 14.1 / 14.4 / 14.5 (the same plateau; we are 0 .. 14 % faster in time). Roofs on node3: vector loads
-15.1 TB/s, TDM streaming 18.5 TB/s (4 GiB; backend's `probe_g1250_bw_*`, docs/mi450-nodes.md section 7); our exact page op (36 864 B,
+Achieved KV read bandwidth (590 B / token) of `_ws`: 128 x 8192 12.9 TB/s, 256 x 8192 14.0 .. 14.7, 512 x 8192 14.3 .. 14.7,
+512 x 16384 14.8; the vendor 11.2 / 14.1 / 14.4 / 14.5 (the same plateau; we are 0 .. 14 % faster in time). Roofs: vector loads
+15.1 TB/s, TDM streaming 18.5 TB/s (4 GiB; backend's `probe_g1250_bw_*`); our exact page op (36 864 B,
 pad, 1 in flight per wave, 1 WG / CU) alone streams at 18.2 .. 18.9.
 - Not the cause (each measured): page order (`SEQ_PAGES=1`: +-1 %), CU count at B < 256 (a fused KV split on today's form, `_wskfN`,
   loses everywhere), the op shape / pad / occupancy (the page-op probe hits the roof), work-group boundaries (a loads-only deletion of
@@ -129,10 +129,10 @@ pad, 1 in flight per wave, 1 WG / CU) alone streams at 18.2 .. 18.9.
 
 #### Short sequences (1 .. 6 pages), 2026-11-21 write-up
 
-The floor on node3: an empty kernel with the MLA ABI runs at 2.7 .. 2.9 us per back-to-back launch; the vendor's 1 .. 2-page MLA is at
+The floor: an empty kernel with the MLA ABI runs at 2.7 .. 2.9 us per back-to-back launch; the vendor's 1 .. 2-page MLA is at
 that floor (~2.9 us), so its own work is hidden by the launch rate. Ours, by deletion (kernels stopped at a point, timed - the stamp variant
 distorts first-execution phases and is not used for this): prologue +0.6 us over the empty kernel, the first page's arrival and compute
-mostly under it, the ending (merge, final reduce, stores) the largest avoidable part. What was done, in order (all paired on node3, each
+mostly under it, the ending (merge, final reduce, stores) the largest avoidable part. What was done, in order (all paired, each
 kept only where it won):
 - the final reduce's LDS reads had every lane 256 B apart (one bank for the wave, 32-way): lane-interleaved chunks -> `_ws` 0.70 .. 0.92,
   `_ws2` 0.80 .. 0.88 (the largest single win of the day: `_ws` / `_ws2` under the vendor from 5 pages on);
@@ -151,12 +151,12 @@ latency-bound compute; closing it would need the vendor's structure (async per-l
 pairs share a page), more -> `_ws` (each wave its own pages, private 2-slot ring, final cross-wave merge). `_ws` today: scalar loads for
 the sequence bounds / page ids, full page pairs + the sequence's last page computed apart (the only masked page; every other page
 without mask code), the lean softmax (exponents / exps / sums batched: no TRANS-WAR `v_nop`), the GEMM compile policy. 128 x 4096 and
-128 x 8192 are at or ahead of the vendor (node2: 0.93 / 0.97; node3: 0.95 / 1.01). Structure: [`gfx1250-replica.md`](gfx1250-replica.md) §9.
+128 x 8192 are at or ahead of the vendor (node A: 0.93 / 0.97; node B: 0.95 / 1.01). Structure: [`gfx1250-replica.md`](gfx1250-replica.md) §9.
 
 **MXFP4 GEMM** (all bit-exact against the CPU reference; ours f32 output with natural row-major A / B / scales, the vendor's bf16
 output with preshuffled B, 4 x 4 cluster, persistent grid):
 
-| kernel (node3, paired alternating with the vendor) | 4096^3 PF/s | 8192^3 PF/s | 8192 x 8192 x 16384 PF/s |
+| kernel (paired alternating with the vendor) | 4096^3 PF/s | 8192^3 PF/s | 8192 x 8192 x 16384 PF/s |
 |---|---|---|---|
 | `gemm_g1250_tdm_stage_f4_256x256_ks4_s2_epit_roles` (256 x 256, 4 waves, **K slots of 512 in a 2-slot ring**, TDM row padding, LDS-staged epilogue with a tensor store, wave roles) | 7.1 - 7.35 | **9.99 - 10.04** | 10.0 |
 | the same in a 4 x 4 lockstep multicast cluster (`..._epit_roles_c4x4_lock`) | **7.90** | 9.99 | |
@@ -219,7 +219,7 @@ were the largest single factor (2 - 2.5 x in each kernel); the TDM padding fixes
 | direct epilogue for `_ws4` (no cross-wave merge) | slower (5.1 vs 4.3 us) | - |
 | the rope reads added to the page plan's read model | 0 (same plan) | no single TDM pad serves both the 512-byte K rows and the 64-byte rope rows; the rope chunk stays at 2x its ideal (~0.3 us of 52); a separate rope TDM with its own pad would be needed |
 
-### Short sequences against the vendor (B = 4, node3, us; plain timed runs)
+### Short sequences against the vendor (B = 4, us; plain timed runs)
 
 | ctx | vendor | `_ws` | `_ws2` | `_ws4` | first kernel (`mla_g1250_qh16`) |
 |---|---|---|---|---|---|
@@ -254,7 +254,7 @@ encoding yet) and is built on demand.
 Two more debugging aids in the same host: `DUMP=<file>` writes the raw output (to diff two kernels element by element; it located the
 I1-select miscompile to 4 rows of both lane halves) and `BADMAP=1` prints which (head, 16-dim tile) blocks exceed the tolerance.
 
-### MLA structure study: summary (node3, 2026-11-20)
+### MLA structure study: summary (2026-11-20)
 
 What was measured, in the order of the subsections below, and what it says about how to structure the decode kernel. All with stub data and loop shader cycles unless "in situ".
 
@@ -272,7 +272,7 @@ hand-off (an LDS round trip per hop, one or two barriers per window, extra live 
 raw scores) and the lazy rescale, both already in `_ws` / `_w1v`; the remaining levers are VALU throughput (backend's opt-in VOPD dual issue: 1.7 - 1.9 x on VALU microbenchmarks, -1 .. -5 % on `_ws`) and fewer LDS fragment instructions per page. (kernel-opt's stamps of the out-of-loop tail pages first looked like a 24 - 33 % merge-barrier wait; a variant without
 any out-of-loop code (`_wsnt`) is 1 - 8 % slower, so that was a stamping artefact and not a cost.) Tools: `mla_g1250_qh16_ph_<mask>` (the phase kernels), `mla_g1250_qh16_roles[_mask]`, `mla_g1250_qh16_w1r`, `mla_g1250_qh16_wsp_<mask>`, `probe_g1250_waves_<hex>`; runners `tools/mi450/mla_phase.sh`, `mla_roles.sh`, `mla_w1r.sh`, `mla_w1r_pair.sh`, `waves.sh`.
 
-### Per-phase microbenchmarks of the window kernel (node3, 2026-11-20)
+### Per-phase microbenchmarks of the window kernel (2026-11-20)
 
 `mla_g1250_qh16_ph_<mask>` (`probes/g1250_mla_phase.rs`, `tools/mi450/mla_phase.sh`) runs only selected blocks of the one-barrier window kernel's loop (`_w1` / `_w1i` structure, same ABI, extents, padded LDS ring
 layout and fragment address expressions) on window 0 staged once into the ring, `nwin` times, and writes each wave's loop cycles to R. Blocks (mask bits): 1 = S (K fragments, 18 S WMMA), 2 = PV (P and V fragments, 16 PV WMMA),
@@ -298,7 +298,7 @@ blocks already take 0.68 us, 1.8 x the replica's whole window (staging, waits an
 the GEMM epilogue analysis found, and none of it overlaps the WMMAs (0.677 combined vs 0.635 as parts). With perfect hiding of the softmax and the alpha rescale under the MMA blocks the window would be about 0.26 - 0.3 us,
 which is the replica's 0.38 us budget: the lever is overlap (and the lazy rescale), not the MMA blocks.
 
-#### Does the interleave hide the softmax? (same microbenchmarks, node3, 2026-11-20)
+#### Does the interleave hide the softmax? (same microbenchmarks, 2026-11-20)
 
 More mask bits: 0x20 the w1i-style iteration (the softmax of window t + 1 emitted in 8 steps between the S / PV WMMAs, one barrier at the end), 0x40 lazy O rescale (a uniform `any_lane(alpha < 1)` branch),
 0x80 an independent VALU block (8 chains, 128 instructions; 0x200: mul + add instead of mul + exp2), 0x100 the WMMA stream ordered round-robin over the independent chains (a dependent WMMA never directly follows its
@@ -323,7 +323,7 @@ of the 0.72 us compute-only window. The replica's whole window is 0.379 us: its 
 us for 34 WMMA, twice the WMMA time: LDS-read bound, and worse when the waves are barrier-aligned) and the VALU count, not the interleave order. Not measured here (it needs a different structure): two waves per SIMD, where
 one wave's VALU runs under the other's WMMA (the occupancy result for the GEMM was negative, but that loop was WMMA-bound; here the VALU share is 44 %).
 
-#### Two waves per SIMD (node3, 2026-11-20)
+#### Two waves per SIMD (2026-11-20)
 
 `probe_g1250_waves_<hex g1 g0>` (`probes/g1250_waves.rs`, host `tests/gpu/g1250_waves_host.cpp`, `tools/mi450/waves.sh`): one 256-work-item work-group = 8 waves, waves w and w + 4 share a SIMD; group 0 = waves 0 - 3, group 1 =
 waves 4 - 7; per group a block set: 1 = a WMMA block (2 A + 16 B fragments from LDS, 16 fp8 16 x 16 x 64 WMMA into 8 accumulators), 2 = a VALU block (8 independent mul + exp2 chains, 128 instructions). Cycles per loop iteration per wave:
@@ -353,7 +353,7 @@ about 10 KiB per window and one more barrier phase of latency, not bandwidth.
 whole compute-only window 0.72 -> 0.96 us: the shifted addresses leave the padded layout's conflict-free pattern for `ds_load_tr8`. The aligned-waves collision seen with the barrier (PV 0.13 -> 0.19 us) needs a different remedy
 (for example the two-role structure above, which removes the barrier alignment of the MMA waves' V reads from the softmax phase).
 
-#### Two-role MLA prototype (node3, 2026-11-20)
+#### Two-role MLA prototype (2026-11-20)
 
 `mla_g1250_qh16_roles` (`probes/g1250_mla_roles.rs`, run by `tools/mi450/mla_roles.sh`, which builds the MLA host with 256 work-items): 8 waves, waves 0 - 3 = MMA waves (K / V / P fragments, 18 S WMMA + 16 PV WMMA, the S tile to the LDS ring
 `SBUF`), waves 4 - 7 = softmax waves (S from `SBUF`, partial maxima through `RED`, lean arithmetic, P to `PBUF`), one work-group barrier per window, the w1 pipeline one window deeper (iteration t: PV(t), S(t + 3) -> SBUF gen t + 3 /
@@ -377,19 +377,19 @@ So the roles do overlap the softmax with the MMA blocks (the softmax adds 0.03 u
 next steps (not built): issue the next window's K / V fragment loads before the barrier (the slot is already published), two windows per iteration (one barrier per two windows needs two more ring generations), counted
 `s_wait_dscnt` instead of `wait_lds(0)`. In situ the replica is 0.379 us and `_w1i` 0.958 us; with the roles the compute part falls by 0.27 us, so a real kernel (3-slot ring, KV streaming) would land around 0.7 us.
 
-#### Two-role prototype, follow-ups (node3, 2026-11-20)
+#### Two-role prototype, follow-ups (2026-11-20)
 
 - **Two windows per barrier** (`_roles_8`: every hop crosses a barrier, so the pipeline is 6 windows deep, rings of 4 slots, 496 VGPRs, LDS 203,776 B): 0.446 us per window vs 0.447 with one: the barrier is not the cost.
 - **Fragments hoisted out of the loop** (`_roles_20`, a measurement only: K, P and V fragments read once): 0.354 us per window, so the fragment-load latency chains are 0.09 us of the 0.446; the rest is the two roles' own paths (MMA about 0.35, softmax about 0.32: they overlap, the window is their max plus the barrier).
 - **Blocked on the tile protocol** (requests to backend): the split barrier across roles, the counted `s_wait_dscnt N` completion of stores (pre-barrier fragment loads, `_roles_4`), and N-way role branches (three waves per SIMD: S waves / softmax waves / PV waves, `_roles_10`, block 384, 336 VGPRs per wave): the role model has two roles and does not follow a wave-uniform sub-branch inside a role.
 
-#### `mla_g1250_qh16_w1r`: the two-role window kernel, in situ (node3, 2026-11-20)
+#### `mla_g1250_qh16_w1r`: the two-role window kernel, in situ (2026-11-20)
 
 `probes/g1250_mla_w1r.rs` on kernel-opt's `mla_w1_parts::W1Parts` (the parts: setup, `s_load` page ids, TDM stage, masked raw S, RED layout, lean P with packed ops, lazy rescale, epilogue): 8 waves, MMA waves (stage, K / V
 fragments, S and PV WMMAs, the O accumulators) and softmax waves (masked raw scores, maxima, P, running max / sum), handing over through the LDS rings SBUF (S, f32), RED, PBUF, ALPHA, with **two barriers per window**
 (phase A: S(t + 2) and the partial maxima of S(t + 1); phase B: P(t + 1) and PV(t)); a 4-slot KV ring (the PV of window t - 1 may not overlap the stage of t + 3, which rules out the one-barrier pipeline of the prototype
 here). LDS 326,336 B, 336 VGPRs. **Correct on the first build**: MLA_OK at B = 1 for ctx 64, 100, 128, 129, 200, 256, 320, 1000, 1100, 4113, 8192, and the 32 x 2048 output hash is **identical** to `_w1p` / `_w1v`
-(c4343096...). Paired alternating, node3, us (2 runs agree to 1 %):
+(c4343096...). Paired alternating, us (2 runs agree to 1 %):
 
 | B x ctx | `_w1r` | `_w1p` (1 role) | `_ws` | `_ws2` | `_ws4` | vendor |
 |---|---:|---:|---:|---:|---:|---:|
@@ -404,7 +404,7 @@ So the roles give the w1 family **-1 % (4 x 512) to -12 % (128 x 8192)** vs the 
 the second barrier and the clamped extra windows), and **no change to the dispatch**: the wave-split `_ws` family stays ahead of every w1 variant from 4 x 1000 up (`_ws2` at 4 x 512). The role structure's remaining cost
 is two barriers per window and the stage on the MMA waves' critical path; the next levers are the ones listed above (pre-barrier loads when the protocol models reads' completion, a third role).
 
-#### An 8-wave `_ws` (waves paired on a SIMD), stub measurements (node3, 2026-11-20)
+#### An 8-wave `_ws` (waves paired on a SIMD), stub measurements (2026-11-20)
 
 Idea: keep the `_ws` structure (each SIMD's pages, own online softmax, no cross-wave max exchange) but use two waves per SIMD so that one wave's softmax VALU overlaps the other's WMMA / LDS work. `probes/g1250_ws_pair.rs`
 (`mla_g1250_qh16_wsp_<mask>`, stub data, window 0 staged once, the loop runs page steps; runner `tools/mi450/mla_roles.sh`), cycles per page step of one SIMD's page (4 waves in the baseline, 8 in the others):
@@ -454,7 +454,7 @@ a pair can have two pages in flight; splitting a page's S, softmax and PV across
 - **Workgroup ids in a cluster launch**: the lowering of the workgroup-id ops reads TTMP9 / TTMP7, which hold the cluster ids in a
   cluster launch; cluster kernels compute their tile ids by hand (TTMP6 position + cluster id x dims). Planned: lower them that way when
   the kernel declares cluster dims, or reject the plain op there.
-- **MXFP4 GEMM** (node3 round, 2026-11-19): the best kernel is `..._256x256_ks4_s2_epit_roles` (512-K slots in a 2-slot ring: 10.0 PF/s at 8192^3, 7.1 - 7.9 at 4096^3,
+- **MXFP4 GEMM** (round, 2026-11-19): the best kernel is `..._256x256_ks4_s2_epit_roles` (512-K slots in a 2-slot ring: 10.0 PF/s at 8192^3, 7.1 - 7.9 at 4096^3,
   80 % / 65 - 72 % of the reference library kernel). Per-K-step stamps (`RingOpts::stamps`, host `STAMPS=1`) put the K loop at the reference's cycles per WMMA; the remaining
   gap is the per-tile prologue (7 %) and the staged epilogue (14 - 15 %, a fixed ~7,000-cycle tensor-store latency whatever the output width). Tried and dropped, all measured:
   one tile per CU (4096^3: prologue 4,960 / loop 19,100 / epilogue 5,600 - 7,700 cycles; the 4 x 4 lockstep multicast removes the K = 4096 anomaly: 7.9 vs 6.3 PF/s, dispatch table in the plan doc),

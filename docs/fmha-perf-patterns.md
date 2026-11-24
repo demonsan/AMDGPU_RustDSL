@@ -361,7 +361,7 @@
 
 ---
 
-## 附录 A. 出厂基线（`tools/port_gate.sh fmha_fwd_hd128_mxfp8 baseline`，2026-11-02，mi355-gpu-53 GPU 6，git `071f9c5`）
+## 附录 A. 出厂基线（`tools/port_gate.sh fmha_fwd_hd128_mxfp8 baseline`，2026-11-02，an MI355 node GPU 6，git `071f9c5`）
 
 | 段 | 项 | 值 | 结论 |
 |---|---|---|---|

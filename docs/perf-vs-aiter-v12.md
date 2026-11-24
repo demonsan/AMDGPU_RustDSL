@@ -1,6 +1,6 @@
 # Performance vs aiter, v12 (Main `4ec08dac`, 2026-11-15)
 
-Every number here was measured in the same process on the same data, on MI355X / gfx950 (`mi355-gpu-53`, GPU 0). Ratio = aiter (vendor) time / ours, so above 1 means ours is faster.
+Every number here was measured in the same process on the same data, on MI355X / gfx950 (`an MI355 node`, GPU 0). Ratio = aiter (vendor) time / ours, so above 1 means ours is faster.
 The v9.2 column is the previous full vendor table (2026-11-09; [`op-coverage-design.md`](op-coverage-design.md) sections 7.4 - 7.7, [`current-status.md`](current-status.md) section 1.1).
 The shapes are those of that table.
 

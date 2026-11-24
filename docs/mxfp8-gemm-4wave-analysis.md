@@ -1,7 +1,7 @@
 # MXFP8 blockscale GEMM「4-wave pin-AGPR」内核分析（aiter PR #6696, gfx950）
 
 目标实例：`opus_gemm_gfx950_4wave_pin_agpr_co_256x256x256x128_2x2_16x16x128_1x128x128_pm0_sp64_u2_gm16_wide1_vf1.co`（kid 14）。
-源码：`C:\Users\user\Documents\Workspace\aiter_pr6696`（branch `fyz/opus_blockscale_mxfp8_gemm`，shallow）。
+源码：`<workspace>\aiter_pr6696`（branch `fyz/opus_blockscale_mxfp8_gemm`，shallow）。
 
 引用缩写（相对 aiter_pr6696 根目录）：
 
@@ -300,7 +300,7 @@ hipModuleLaunchKernel(fn, N/256, M/256, 1, 256, 1, 1, 0, stream, nullptr, cfg);
 
 ---
 
-## 10. 实测基线与反汇编事实（2026-11-03，mi355-gpu-53 GPU 6，`tools/gemm_ref.sh`）
+## 10. 实测基线与反汇编事实（2026-11-03，an MI355 node GPU 6，`tools/gemm_ref.sh`）
 
 **正确性**：kid 14 在 4096×4096×8192 上对 64 行 × 4096 列做双精度 CPU 参考比对：bad=0，最大相对误差 3.9e-3（bf16 输出量化），说明 §8 的 ABI / B 预 shuffle / scale 布局推导正确（白名单 `supported_shapes` 只限制 aiter 分派，内核本身支持此形状）。
 
@@ -429,7 +429,7 @@ DMA 间隔 1/2 −5%/−0.2%、prefill −0.7%）都没有把这部分转化为�
 指针/描述符的 uniform select），本轮未实现。
 
 **结论**：v4 = 0.94–0.95× vendor 是本结构 + 本编译器下的稳定上限；剩余差距是 CU 内存前端（TA/TCP/返回路径）的拥塞时序，而不是指令数、单 CU 延迟或 L2/HBM
-带宽。下一步若要继续：(a) DSL 支持描述符 select 后做 wave 角色分工 + vendor 的 DMA/重载分相时序，(b) 用 SPM/ATT 的 TA/TCP 活动计数对齐两者的时序。
+带宽。下一步若要继续：(a) DSL 支持描述符 select 后做 wave 角色分工 + vendor 的 DMA/重载分相时序，(b) 用 ATT 的 TA/TCP 活动计数对齐两者的时序。
 
 ### 12.2 最后一轮：vendor 的请求形态（wave 角色分工）
 
@@ -454,18 +454,15 @@ TA_DATA_STALLED_BY_TC。所以前端拥塞计数器是请求形态的“症状�
 
 **最终上限**：gemm_mxfp8_bs_v4 = 0.94–0.95× vendor（门禁交错中位数 3060–3116 vs 3246–3267）。已排除：指令数/VALU、发射顺序、预取距离（单 CU 延迟）、
 寄存器形式（sched 微基准）、L2/HBM 带宽、请求形态与前端拥塞。未解释的剩余项只有 TA 数据路径（TA_DATA_STALLED_BY_TC 2.1×）——即 DMA 返回数据写 LDS 的
-路径——它对 LDS 写入与 ds_read 的仲裁敏感；进一步需要硬件级（SPM/ATT 的 TA/TD/LDS 活动）对齐实验。
+路径——它对 LDS 写入与 ds_read 的仲裁敏感；进一步需要硬件级（ATT 的 TA/TD/LDS 活动）对齐实验。
 
 ---
 
-## 13. rocprof-report 轮（2026-11-04）：计数器 A/B、reference notes 依据、热态时间分辨 ATT、收尾
+## 13. 计数器轮（2026-11-04）：计数器 A/B、热态时间分辨 ATT、收尾
 
-流程严格按 <workspace> 的 rocprof-report 技能（运行目录 `/shared/user/sessions/kopt_gemm/rr-20261104`：harness/ reports/
-analysis/ REPORT.md）：T0 kernel-trace（vendor .co 与我们的 kernel 在**同一进程**、同一输入）→ T1 triage（`bottleneck_pmc.py --triage`）→
-memory-bound / pipeline-stalls 两组 T2 → 手写 TA/TD/TCP/LDS pass；`rocprofv3 -L` + `--check-avail` → `capture_check.py` → `analyze_run.py` /
-`make_report.py`。GPU 5，rocprofv3 1.0.0（ROCm 7.0.2），时钟未改。性能数字一律来自交错门禁，计数器 pass 的时长只作诊断。
+流程：kernel-trace（vendor .co 与我们的 kernel 在**同一进程**、同一输入）→ 分诊计数器 pass → memory-bound / pipeline-stalls 两组 pass → 手写 TA/TD/TCP/LDS pass。GPU 5，rocprofv3 1.0.0（ROCm 7.0.2），时钟未改。性能数字一律来自交错门禁，计数器 pass 的时长只作诊断。
 
-### 13.1 计数器 A/B（每 dispatch 中位数，同 pass；verdict 来自 reference notes）
+### 13.1 计数器 A/B（每 dispatch 中位数，同 pass）
 
 | 指标 / 计数器 | vendor | ours | 比 | verdict |
 |---|---:|---:|---:|---|
@@ -489,13 +486,6 @@ memory-bound / pipeline-stalls 两组 T2 → 手写 TA/TD/TCP/LDS pass；`rocpro
 一句话：同样的 MFMA 工作量、同样的请求数、更好的 L2 局部性，但我们的 wave 更多地卡在**发射** LDS 指令（LDS 命令 FIFO 满 10×、等待 3.97×），
 TA/TD/TCP 的返回路径停顿更多。
 
-### 13.2 reference notes 依据（置信度 source-reported）
-
-* `mi350-arch-lds`：直接进 LDS 的加载经独立的 **TD→LDS 128 B 总线**返回（MI350 翻倍），不同于承载 ds 地址与写数据的 64 B SP→LDS 总线；
-  页面明确说明来源没有给出两者之间的仲裁/顺序模型。
-* `mi350-pmc-memory-latency-tlb`：TA_DATA_STALLED_BY_TC = TA 数据总线被 TCP 阻塞（P12 表 9）；TD_TC_STALL = TD 等待 TC 数据（P13 表 10）；
-  返回路径假设应同看 TCP_TCR_RDRET_STALL（两者均为 0）。
-
 ### 13.3 热态时间分辨 ATT（`--att-perfcounters`，SQ 计数器，72 周期采样，CU 1 全部 SIMD，`--kernel-iteration-range "[4]"`，中间 70%）
 
 | 每采样 | vendor | ours |
@@ -509,7 +499,7 @@ TA/TD/TCP 的返回路径停顿更多。
 
 LDS 总活动相同，但我们的 MFMA 管线空闲次数是 vendor 的 10 倍，且空闲窗口与 LDS 忙（块首 vmcnt 等待期间 DMA 数据落地 + 重载读）重合；
 vendor 少量的空闲窗口与它的 DMA 发射反压重合。TA_TA_BUSY / TD_TD_BUSY 在 ATT 流中全为 0（gfx950 上只有 SQ 计数器），TD→LDS 总线本身仍不可时间分辨；
-gfx950 上没有可用的 SPM 路径。注意：§12 的 ATT 追踪的是冷的第一次 dispatch（vendor 冷启动慢约 25%），本节的热态追踪更能代表稳态。
+注意：§12 的 ATT 追踪的是冷的第一次 dispatch（vendor 冷启动慢约 25%），本节的热态追踪更能代表稳态。
 
 ### 13.4 方向与结果（交错门禁）
 
@@ -527,7 +517,7 @@ gfx950 上没有可用的 SPM 路径。注意：§12 的 ATT 追踪的是冷的�
 wave（像 FMHA 的 A/B 角色乒乓）：每 SIMD 512 个 VGPR+AGPR 分给两个 wave → 每 wave 128×64 输出块（64 个累加寄存器 + 4 个 A + 4 个 B 片段，
 约 128 个 AGPR）加 scale/地址 VGPR；8 wave 的 barrier 与 DMA 角色分工、LDS 布局（同样 2 级）都要重做。属于独立项目（数天），不是调参。
 
-**本轮结论**：v4 = **0.951×** vendor（门禁 PASS，strict verify 0/0/0-unproven），gemm-rr 分支。摩擦记录 16 条已交给 sched（rocprof-report / reference notes 改进）。
+**本轮结论**：v4 = **0.951×** vendor（门禁 PASS，strict verify 0/0/0-unproven），gemm-rr 分支。摩擦记录 16 条已交给 sched（分析工具改进）。
 
 ### 13.6 补充：prologue voffset 位形式化简（backend-llvm-tail，origin/layout-affine @325fe80，已合并）
 

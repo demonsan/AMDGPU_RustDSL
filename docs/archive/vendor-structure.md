@@ -1,6 +1,6 @@
 # Vendor FMHA (MXFP8, hd128) - structure, and our final `_vs128` re-implementation
 
-Source: disassembly of `fwd_hd128_mxfp8.co` (9229 lines), rocprof counters, reference notes; cross-checked with `docs/vendor-spec.md` (kernel-occ).
+Source: disassembly of `fwd_hd128_mxfp8.co` (9229 lines), rocprof counters, the public CDNA4 ISA; cross-checked with `docs/vendor-spec.md` (kernel-occ).
 
 ## Phase structure (per 128-key step, per wave)
 Two groups of 4 waves (all 8 waves own 32 query rows) run the SAME code one barrier apart, so on a SIMD one wave is in its MFMA phase while the other is in its VALU phase.

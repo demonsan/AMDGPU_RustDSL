@@ -9,7 +9,7 @@ What was tried: the weaver stack (Main `28e99c30` / `1250bf8f`):
 
 These were applied to the filled shapes. The question was whether anything a weave can express closes the remaining gap to the vendor (0.89–0.96×).
 
-**Protocol**: all A/B are same-run interleaved, `REF_DATA=normal`, GPU 5 (mi355-gpu-53). Tables give the median of 5 runs unless marked; units are TF/s. Shapes are B1H8S2048 (per-CU; `ROWS_PER_BLOCK=256` → `_vs128`), B4H8S2048, B1H8S8192 and B8H8S8192. Accuracy of every variant: `bad = 0` at 16 / 64 rows.
+**Protocol**: all A/B are same-run interleaved, `REF_DATA=normal`, GPU 5 (an MI355 node). Tables give the median of 5 runs unless marked; units are TF/s. Shapes are B1H8S2048 (per-CU; `ROWS_PER_BLOCK=256` → `_vs128`), B4H8S2048, B1H8S8192 and B8H8S8192. Accuracy of every variant: `bad = 0` at 16 / 64 rows.
 
 ## 1. m_phase unit orders fed to the list scheduler (branch `weave-exp`)
 

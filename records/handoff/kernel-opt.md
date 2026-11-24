@@ -7,14 +7,14 @@ docs in Chinese in `docs/op-coverage-design.md` (relative links, `python tools\c
 
 ## Workflow (Windows host → MI355 node)
 
-- Local repo `C:\Users\user\Documents\Workspace\AMDGPU_RustDSL_fmha` (cwd of the session is `C:\Users\user\Documents\Workspace`, use absolute paths).
-- Node runs: `C:\Users\user\Documents\Workspace\kopt_m.ps1 -Cmd "<bash>" [-Gpus 8] [-Step hh:mm:ss] | select -Skip 4` — it auto-commits, pushes the branch
-  as a bundle and runs `<bash>` in a fresh checkout on mi355-gpu-53 (slurm job 9381). Use `export HIP_VISIBLE_DEVICES=5`. Steps over ~10 min move
+- Local repo `<workspace>\AMDGPU_RustDSL_fmha` (cwd of the session is `<workspace>`, use absolute paths).
+- Node runs: `<workspace>\kopt_m.ps1 -Cmd "<bash>" [-Gpus 8] [-Step hh:mm:ss] | select -Skip 4` — it auto-commits, pushes the branch
+  as a bundle and runs `<bash>` in a fresh checkout on an MI355 node (a slurm job). Use `export HIP_VISIBLE_DEVICES=5`. Steps over ~10 min move
   to a background job; host CPU references make the attention / MoE hosts slow at big shapes (use `CHECK=2`, smaller shapes, `timeout`).
 - Build: `bash tools/container/cargo.sh build -q --release --bin amdc` → `/tmp/target-kfmha/release/amdc`.
-- Emit + assemble: `$A emit <k> --backend own --out x.s && /opt/rocm-10.1.0/llvm/bin/clang -x assembler -target amdgcn-amd-amdhsa -mcpu=gfx950 -mcode-object-version=6 -o x.co x.s`.
-- Hosts: `/opt/rocm-7.0.2/bin/hipcc -O2 -std=c++17 tests/gpu/<host>.cpp -o ...`.
-- Vendor .co: `/shared/user/sessions/aiter_src/hsa/gfx950/{fmha_v3_fwd,fmha_v3_bwd,pa,f4gemm,i8gemm,fp8gemm_blockscale,bf16gemm,fmoe_2stages,...}`;
+- Emit + assemble: `$A emit <k> --backend own --out x.s && <rocm-install> -x assembler -target amdgcn-amd-amdhsa -mcpu=gfx950 -mcode-object-version=6 -o x.co x.s`.
+- Hosts: `<rocm-install> -O2 -std=c++17 tests/gpu/<host>.cpp -o ...`.
+- Vendor .co: `<shared-workdir>/sessions/aiter_src/hsa/gfx950/{fmha_v3_fwd,fmha_v3_bwd,pa,f4gemm,i8gemm,fp8gemm_blockscale,bf16gemm,fmoe_2stages,...}`;
   mangled names via `strings x.co | grep -m1 ^_ZN`. Upstream aiter sources: fetch from GitHub raw (the local tree lacks csrc).
 - Gate before every handoff: `cargo test -q --release --no-fail-fast` (506/0 now), `amdc gpu-verify --shipped` (26/100/0), `amdc gpu-verify <k> --strict`
   (0 errors) for touched kernels, md5 of the shipped kernels unchanged unless explained, doc-link check. Then message lead.
