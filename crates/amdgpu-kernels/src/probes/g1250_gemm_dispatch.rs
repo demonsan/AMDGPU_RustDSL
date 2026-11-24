@@ -73,6 +73,15 @@ pub fn choose_shuffled(m: i64, n: i64, k: i64) -> Option<F4Choice> {
 
 /// bf16 output on the vendor`s scale layout (host `OUT_BF16=1 BPRESHUF=1 SCALE_SHUF=1 CLUSTER=4,4`): the bf16 single-tile kernel with shuffled scales (4096^2 x 2048 9.38 -> 8.83 us, 3072^2 x 2048 8.55 -> 8.11), else `choose_shuffled`.
 pub fn choose_bf16_shuffled(m: i64, n: i64, k: i64) -> Option<F4Choice> {
+    // exactly one 256 x 256 tile per CU (256 tiles) on the persistent grid the carry kernel accepts (K a multiple of 1024, >= 2048, 256 workgroups = TX x GYS): the energy-lean persistent kernel beats the
+    // single-tile kernel SUSTAINED (node3 docker, >= 5 s per run, 2.5 kW cap, us M4-S -> P_S3 (vendor): 4096^2 x K 2048 9.55 -> 9.0 (8.8), 3072 12.5 -> 11.5 (11.1), 4096 15.4 -> 14.0 (12.8), 6144 21.6 -> 19.1 (17.7),
+    // 2048 x 8192 x 4096 15.3 -> 13.9, 8192 x 2048 x 4096 15.5 -> 13.9, 2048 x 8192 x 8192 27.5 -> 24.0 (21.9): -6 .. -13 %)
+    if m > 0 && n > 0 && m % 256 == 0 && n % 256 == 0 && (m / 256) % 4 == 0 && (n / 256) % 4 == 0 && (m / 256) * (n / 256) == 256 && k % 1024 == 0 && k >= 2048 && k <= 8192 {
+        let tx = n / 256;
+        if 256 % tx == 0 && (256 / tx) % 4 == 0 && (m / 256) % (256 / tx) == 0 {
+            return Some(F4Choice { kernel: PCC_BF16_P_S3, block: (256, 256, 128), cluster: Some((4, 4)), persistent: true, out_bf16: true, b_preshuffle: 1, scale_shuffle: true });
+        }
+    }
     let c = choose_bf16(m, n, k)?;
     if c.kernel == M4_BF16 {
         Some(F4Choice { kernel: M4_BF16_S, scale_shuffle: true, ..c })
@@ -220,7 +229,13 @@ mod tests {
         let bs = choose_bf16_shuffled(4096, 4096, 1024).unwrap();
         assert_eq!((bs.kernel, bs.out_bf16, bs.scale_shuffle), (M4_BF16_S, true, true));
         assert_eq!(choose_bf16_shuffled(8192, 8192, 8192).unwrap().kernel, PCC_BF16_P_S3);
-        assert_eq!(choose_bf16_shuffled(8192, 8192, 2048).unwrap().kernel, PCC_BF16_P_S3);   // K = 2048: the two-half epilogue
+        assert_eq!(choose_bf16_shuffled(8192, 8192, 2048).unwrap().kernel, PCC_BF16_P_S3);
+    assert_eq!(choose_bf16_shuffled(4096, 4096, 4096).unwrap().kernel, PCC_BF16_P_S3);   // one tile per CU, sustained -9 %
+    assert_eq!(choose_bf16_shuffled(4096, 4096, 2048).unwrap().kernel, PCC_BF16_P_S3);
+    assert_eq!(choose_bf16_shuffled(2048, 8192, 8192).unwrap().kernel, PCC_BF16_P_S3);
+    assert_eq!(choose_bf16_shuffled(8192, 2048, 4096).unwrap().kernel, PCC_BF16_P_S3);
+    assert_eq!(choose_bf16_shuffled(4096, 4096, 1536).unwrap().kernel, M4_BF16_S);   // K the carry does not accept
+    assert_eq!(choose_bf16_shuffled(3072, 3072, 4096).unwrap().kernel, M4_BF16_S);   // 144 tiles: TX = 12 is not a persistent grid   // K = 2048: the two-half epilogue
         assert_eq!(choose_bf16_shuffled(16384, 8192, 4096).unwrap().kernel, PCC_BF16_P_S3);
     assert_eq!(choose_bf16_shuffled(16384, 16384, 8192).unwrap().kernel, PCC_BF16_P_S3);   // sustained -6.9 % (757.8 vs 814.2 us at K = 16384; 394.9 vs 422 at K = 8192)
     assert_eq!(choose_bf16_shuffled(16384, 16384, 6144).unwrap().kernel, PCC_BF16_P_S3);
