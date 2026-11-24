@@ -5,11 +5,12 @@
 # src2 [5:4], dst [7:6]. Every variant declares 1024 VGPRs (same occupancy). `sw*`: the setting re-written before every WMMA.
 # AMDC_WB_CHECK=1: one workgroup per variant with the result checksum only (variants with dst window == src2 window must agree).
 set -u
+type mxbuild >/dev/null 2>&1 || mxbuild() { "$@"; }   # (mi450-exec defines it: HIP hosts are built inside the docker image on node3)
 cd "$SRC"; O=$W/wbanks; rm -rf $O; mkdir -p $O
 [ -z "${IDLE_GPU:-}" ] && { echo NO-IDLE-GPU; exit 251; }
 cargo build -q --release --bin amdc 2>&1 | grep -E "^error" | head -3
 A="$CARGO_TARGET_DIR/release/amdc"; CL=/opt/rocm/llvm/bin/clang
-/opt/rocm/bin/amdclang++ -x hip -O2 -w --offload-arch=gfx1250 --rocm-path=/opt/rocm -std=c++17 tests/gpu/g1250_loop_host.cpp -o $O/host -L/opt/rocm/lib -lamdhip64 -Wl,-rpath,/opt/rocm/lib || exit 6
+mxbuild /opt/rocm/bin/amdclang++ -x hip -O2 -w --offload-arch=gfx1250 --rocm-path=/opt/rocm -std=c++17 tests/gpu/g1250_loop_host.cpp -o $O/host -L/opt/rocm/lib -lamdhip64 -Wl,-rpath,/opt/rocm/lib || exit 6
 K=probe_g1250_wmma_loop
 $A emit $K --target gfx1250 --backend=own --out $O/base.s >/dev/null 2>&1 || { echo EMIT-FAIL; exit 4; }
 mk() {  # name imm(decimal) per_wmma

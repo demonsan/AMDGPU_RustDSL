@@ -6,6 +6,7 @@
 #   s2v0    the scale prefix's src2 = v0 instead of the inline 0 (the vendor's encoding; raw words)
 #   b78     the matrix half's op_sel_hi bit Inst{78} cleared (256 of the vendor's 1024 WMMAs; raw words)
 set -u
+type mxbuild >/dev/null 2>&1 || mxbuild() { "$@"; }   # (mi450-exec defines it: HIP hosts are built inside the docker image on node3)
 cd "$SRC"; O=$W/wmmaissue; rm -rf $O; mkdir -p $O
 [ -z "${IDLE_GPU:-}" ] && { echo NO-IDLE-GPU; exit 251; }
 cargo build -q --release -j 64 --bin amdc 2>&1 | grep -E "^error" | head -3
@@ -50,7 +51,7 @@ emit("b78", b78)
 print("patched", len(enc), "distinct WMMA lines")
 EOF
 for v in base noreuse row1 s2v0 b78; do $CL -x assembler -target amdgcn-amd-amdhsa -mcpu=gfx1250 -mcode-object-version=6 -o $O/$v.co $O/$v.s 2>&1 | grep -v warning | head -2; done
-/opt/rocm/bin/amdclang++ -x hip -O2 --offload-arch=gfx1250 --rocm-path=/opt/rocm -std=c++17 tests/gpu/g1250_loop_host.cpp -o $O/host -L/opt/rocm/lib -lamdhip64 -Wl,-rpath,/opt/rocm/lib 2>&1 | grep error | head -3
+mxbuild /opt/rocm/bin/amdclang++ -x hip -O2 --offload-arch=gfx1250 --rocm-path=/opt/rocm -std=c++17 tests/gpu/g1250_loop_host.cpp -o $O/host -L/opt/rocm/lib -lamdhip64 -Wl,-rpath,/opt/rocm/lib 2>&1 | grep error | head -3
 echo "GPU: $IDLE_GPU"; export PROBE_WATCHDOG_S=20
 for v in base noreuse row1 s2v0 b78; do echo "$v: $(gpurun $O/host $O/$v.co $K 1 4 3 2>&1 | grep -oE '"us":[0-9.]+|HANG|rror' | head -1) (1 WG)"; done
 for r in 1 2; do for v in base noreuse row1 s2v0 b78; do echo "$v: $(gpurun $O/host $O/$v.co $K 1024 2000 5 2>&1 | grep -oE '"us":[0-9.]+|HANG|rror' | head -1)"; done; done

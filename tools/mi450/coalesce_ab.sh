@@ -1,11 +1,12 @@
 # The opt-in copy coalescer (AMDC_COALESCE=1, new) vs off (old): correctness first (one cluster /
 # one workgroup, then a full check), then paired timing; the MLA through mla_pair.sh. Stop at the first anomaly.
 set -u
+type mxbuild >/dev/null 2>&1 || mxbuild() { "$@"; }   # (mi450-exec defines it: HIP hosts are built inside the docker image on node3)
 cd "$SRC"; O=$W/coal; rm -rf $O; mkdir -p $O
 [ -z "${IDLE_GPU:-}" ] && { echo NO-IDLE-GPU; exit 251; }
 cargo build -q --release --bin amdc 2>&1 | grep -E "^error" | head -3
 A="$CARGO_TARGET_DIR/release/amdc"; CL=/opt/rocm/llvm/bin/clang
-/opt/rocm/bin/amdclang++ -x hip -O2 --offload-arch=gfx1250 --rocm-path=/opt/rocm -std=c++17 -I tests/gpu tests/gpu/g1250_f4own_host.cpp -o $O/host -L/opt/rocm/lib -lamdhip64 -Wl,-rpath,/opt/rocm/lib 2>&1 | grep error | head -3
+mxbuild /opt/rocm/bin/amdclang++ -x hip -O2 --offload-arch=gfx1250 --rocm-path=/opt/rocm -std=c++17 -I tests/gpu tests/gpu/g1250_f4own_host.cpp -o $O/host -L/opt/rocm/lib -lamdhip64 -Wl,-rpath,/opt/rocm/lib 2>&1 | grep error | head -3
 export PROBE_WATCHDOG_S=60 CHECK_ROWS=16
 P=gemm_g1250_tdm_stage_f4_
 # kernel | env | small check shape | full check shape | timing shape

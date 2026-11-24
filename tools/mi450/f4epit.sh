@@ -1,11 +1,12 @@
 # the cluster-multicast MXFP4 kernels (128x128 tile, ks 2): one cluster first (the smallest launch), then the grid grows; hard timeouts; stops at the first hang / wrong result
 set -u
+type mxbuild >/dev/null 2>&1 || mxbuild() { "$@"; }   # (mi450-exec defines it: HIP hosts are built inside the docker image on node3)
 cd "$SRC"
 O="$W/f4cl"; rm -rf "$O"; mkdir -p "$O"
 cargo build --release --bin amdc -j 64 2>&1 | grep -E "^error|Finished" | head -3
 A="$CARGO_TARGET_DIR/release/amdc"
 CL=/opt/rocm/llvm/bin/clang
-/opt/rocm/bin/amdclang++ -x hip -O2 --offload-arch=gfx1250 --rocm-path=/opt/rocm -std=c++17 tests/gpu/g1250_f4own_host.cpp -o $O/own_host -L/opt/rocm/lib -lamdhip64 -Wl,-rpath,/opt/rocm/lib || exit 6
+mxbuild /opt/rocm/bin/amdclang++ -x hip -O2 --offload-arch=gfx1250 --rocm-path=/opt/rocm -std=c++17 tests/gpu/g1250_f4own_host.cpp -o $O/own_host -L/opt/rocm/lib -lamdhip64 -Wl,-rpath,/opt/rocm/lib || exit 6
 echo "GPU: ${IDLE_GPU:-none}"
 export PROBE_WATCHDOG_S=10 CHECK_ROWS=${CHECK_ROWS:-256}
 for k in ${NAMES:-gemm_g1250_tdm_stage_f4_256x256_ks2_epit gemm_g1250_tdm_stage_f4_256x256_ks2_epit_relax gemm_g1250_tdm_stage_f4_256x256_ks2_epit_roles gemm_g1250_tdm_stage_f4_256x256_ks2_epit_roles_relax}; do
