@@ -92,9 +92,9 @@ movs), four back-to-back `v_smfmac_f32_16x16x128_fp8_fp8 v[24:27], ...`, `s_nop 
 
 ## Adversarial review - what holds and what does not
 
-Independent review (kernel-occ) of `crates/amdgpu-safeasm` @ Main `a50369d`. Reproducers live in
-`scratch/safeasm-review/` (not a workspace member; `run_cases.sh` compiles each case with rustc against the
-crate rlibs, `hw/run_hw.sh` runs raw-asm ISA probes on GPU 5). The crate's own suite passes (5 ui/queue
+Independent review (kernel-occ) of `crates/amdgpu-safeasm` @ Main `a50369d`. The review used
+standalone reproducer cases (each compiled with rustc against the crate rlibs) and raw-asm ISA probes on one
+GPU; they were not kept in the repository. The crate's own suite passes (5 ui/queue
 tests, 18 compile-fail cases, `pv_phase`).
 
 ### Coverage table: (a)-(l) from the review brief
@@ -331,8 +331,8 @@ tested schedules, not a proof.
 
 Independent re-review (kernel-occ) after token ownership, the poison flag + `Seq::finish() -> Result`, the hazard
 verifier (`verify.rs`), opcode-typed tokens, `vcc() -> Option`, the `AsmBlock`/`Op::Asm` bridge and the DS/VMEM
-`Pending` tokens. Reproducers: `scratch/safeasm-review2/` (`run_cases.sh` compiles each case against the crate rlibs
-in the pinned container; `hw/run_hw.sh` runs the raw-asm wait-state probes on GPU 5). The crate's own suite (15
+`Pending` tokens. The review used standalone reproducer cases
+(compiled against the crate rlibs) and raw-asm wait-state probes on one GPU; they were not kept in the repository. The crate's own suite (15
 tests incl. the attack tests) and the compiler's `tests/safeasm.rs` (15 tests) pass.
 
 ### Coverage: closed vs still open
@@ -396,7 +396,7 @@ sequence cannot produce a wrong kernel" is used.
 **Final integration claim (`_vs128` row-sum behind the safe-asm flag): NOT YET VERIFIABLE** - as of Main/`backend-tail`
 `7aecae5` the bridge exists (`Op::Asm`, `examples::rowsum_chain_block`, compiler tests pass incl. identical asm vs
 the DSL chain) but the kernel does not use it behind a flag yet, so the 15-shape md5 + determinism comparison could
-not be run. Re-run `scratch/safeasm-review2` + the standard 15-shape harness as soon as the flag lands.
+not be run. Re-run the review cases + the standard 15-shape harness as soon as the flag lands.
 
 ## Status: complete
 
