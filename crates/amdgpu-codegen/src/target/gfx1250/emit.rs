@@ -188,6 +188,24 @@ pub fn emit_kd(m: &MFunction, a: &Alloc, kd: &[(String, i64)]) -> Result<String,
         if super::mode2_enabled(m) {
             out.push_str("    s_setreg_imm32_b32 hwreg(HW_REG_WAVE_SCHED_MODE, 0, 2), 2\n");
         }
+        // EXPERIMENT (opt-in, never default): extra mode-register writes at the entry of every wave, `AMDC_SETREG_EXTRA=REG:off:size:value[,..]`
+        // with REG = SCHED_MODE | MODE (e.g. `SCHED_MODE:2:1:1` = the vendor GEMM's scheduling-mode bit 2): for power / energy A/B runs.
+        // The text goes through the same asm rules as every kernel (GV-1250-SCHED-MODE / PRIV / SETREG-MSB)
+        if let Ok(spec) = std::env::var("AMDC_SETREG_EXTRA") {
+            for item in spec.split(',').map(|s| s.trim()).filter(|s| !s.is_empty()) {
+                let f: Vec<&str> = item.split(':').collect();
+                let reg = match f.first().copied() {
+                    Some("SCHED_MODE") => "HW_REG_WAVE_SCHED_MODE",
+                    Some("MODE") => "HW_REG_WAVE_MODE",
+                    _ => return Err(format!("AMDC_SETREG_EXTRA: `{item}`: REG must be SCHED_MODE or MODE")),
+                };
+                let n = |k: usize| f.get(k).and_then(|x| x.parse::<u32>().ok());
+                match (n(1), n(2), n(3)) {
+                    (Some(o), Some(s), Some(v)) if o < 32 && (1..=32).contains(&s) && o + s <= 32 => out.push_str(&format!("    s_setreg_imm32_b32 hwreg({reg}, {o}, {s}), {v}\n")),
+                    _ => return Err(format!("AMDC_SETREG_EXTRA: `{item}`: expected REG:offset:size:value")),
+                }
+            }
+        }
     }
     // the split-counter waits (gfx1250 waits.rs): the shared pass's waits re-expressed, plus XCNT
     // exact mode: the author's waits and padding are verified (check.rs), never added to

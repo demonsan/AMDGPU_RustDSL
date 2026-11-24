@@ -3274,12 +3274,31 @@ pub fn verify_asm(asm: &str) -> Vec<Violation> {
             viol(&mut v, "GV-1250-PRIV", format!("line {}: `s_sethalt`: privileged state", ins.line));
         }
         if ins.mn.starts_with("s_setreg") {
-            let up = ins.ops.to_uppercase();
+            // a NUMERIC register id (the DSL's `set_reg_imm` writes `hwreg(26, 2, 1)`): spelled by name for the checks below; an id
+            // outside the mode registers is refused as possibly privileged (the names are what the checks recognise)
+            let num_id = ins.ops.find("hwreg(").and_then(|p| ins.ops[p + 6..].split(|c: char| c == ',' || c == ')').next()).and_then(|x| parse_int(x.trim()));
+            let named;
+            let ops_s: &str = match num_id {
+                Some(1) => {
+                    named = ins.ops.replacen(&format!("hwreg({}", ins.ops[ins.ops.find("hwreg(").unwrap() + 6..].split(|c: char| c == ',' || c == ')').next().unwrap_or("")), "hwreg(HW_REG_WAVE_MODE", 1);
+                    &named
+                }
+                Some(26) => {
+                    named = ins.ops.replacen(&format!("hwreg({}", ins.ops[ins.ops.find("hwreg(").unwrap() + 6..].split(|c: char| c == ',' || c == ')').next().unwrap_or("")), "hwreg(HW_REG_WAVE_SCHED_MODE", 1);
+                    &named
+                }
+                Some(id) => {
+                    viol(&mut v, "GV-1250-PRIV", format!("line {}: `{} {}`: a write to hardware register id {id} by number: only the mode registers (1, 26) may be written by number", ins.line, ins.mn, ins.ops));
+                    &ins.ops
+                }
+                None => &ins.ops,
+            };
+            let up = ops_s.to_uppercase();
             if ["PRIV", "TRAP", "TTMP", "POPS"].iter().any(|k| up.contains(k)) {
                 viol(&mut v, "GV-1250-PRIV", format!("line {}: `{} {}`: privileged register", ins.line, ins.mn, ins.ops));
             }
             if up.contains("SCHED_MODE") {
-                if let Some(why) = sched_mode_problem(&ins.mn, &ins.ops) {
+                if let Some(why) = sched_mode_problem(&ins.mn, ops_s) {
                     viol(&mut v, "GV-1250-SCHED-MODE", format!("line {}: `{} {}`: {why}", ins.line, ins.mn, ins.ops));
                 }
             } else if up.contains("MODE") && insts.get(k + 1).map(|n| n.mn == "s_set_vgpr_msb").unwrap_or(false) {
