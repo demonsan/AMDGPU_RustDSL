@@ -86,8 +86,9 @@ struct Ev {
     plain: bool,
     /// the carry form of the persistent tile loop: this produce event is the NEXT tile's first stage (live until the body ends)
     carried: bool,
-    /// the LDS bytes [lo, hi) the event's accesses may touch (their union, over the simulated wave's lanes); None = unknown (the whole slot)
-    bytes: Option<(i64, i64)>,
+    /// per wave w of the workgroup (its lanes 32w .. 32w + 31): the LDS bytes [lo, hi) the event's accesses would touch if w issued them
+    /// (their union); empty before the first access. Which waves run the event is not known here, so a check over every w is conservative
+    bytes: Vec<(i64, i64)>,
     /// some access of the event has an unknown byte range
     bytes_unknown: bool,
 }
@@ -312,8 +313,10 @@ struct Sim<'a> {
     tail_publish: Option<u32>,
     /// the defining operation of every value (byte ranges of LDS accesses)
     defs: std::rc::Rc<HashMap<ValueId, Op>>,
-    /// the work-item ids the byte-range evaluation assumes (the lanes of the wave whose private-region key the event names)
+    /// the work-item ids the byte-range evaluation assumes (the lanes of one wave)
     lanes: std::cell::Cell<Option<(i64, i64)>>,
+    /// `taint_index` of the function
+    taint: std::rc::Rc<Taint>,
 }
 
 /// The most runtime ifs inside loops that one simulated path may decide (2^6 paths of this kind at most per role): beyond it the kernel is rejected as unsupported.
@@ -321,6 +324,80 @@ const LOOP_IF_BUDGET: usize = 6;
 
 thread_local! {
     static DEFS_INDEX: std::cell::RefCell<Option<(String, usize, std::rc::Rc<HashMap<ValueId, Op>>)>> = const { std::cell::RefCell::new(None) };
+}
+
+/// The values / variables of `f` that may differ between lanes or waves (WorkitemId, TTMP reads, and everything computed from them, through
+/// loop variables): the simulator's constant for them is the representative lane's, not every wave's.
+fn lane_tainted(f: &Function) -> (HashSet<ValueId>, HashSet<VarId>) {
+    taint_with(f, &|op| matches!(op, Op::WorkitemId | Op::ReadTtmp { .. }), &|_| false)
+}
+
+/// The values / variables that may differ between the LANES of one wave: WorkitemId and what is computed from it, except through a
+/// ReadFirstLane (wave-uniform) or a TTMP read.
+fn lane_varying_sets(f: &Function) -> (HashSet<ValueId>, HashSet<VarId>) {
+    taint_with(f, &|op| matches!(op, Op::WorkitemId), &|op| matches!(op, Op::ReadFirstLane(_) | Op::ReadTtmp { .. }))
+}
+
+fn taint_with(f: &Function, seed: &dyn Fn(&Op) -> bool, kill: &dyn Fn(&Op) -> bool) -> (HashSet<ValueId>, HashSet<VarId>) {
+    let mut tv: HashSet<ValueId> = HashSet::default();
+    let mut tvars: HashSet<VarId> = HashSet::default();
+    let tainted = |o: &Opnd, tv: &HashSet<ValueId>, tvars: &HashSet<VarId>| match o {
+        Opnd::Val(v) => tv.contains(v),
+        Opnd::Var(v) => tvars.contains(v),
+        _ => false,
+    };
+    loop {
+        let mut changed = false;
+        for st in f.stmts() {
+            match st {
+                Stmt::Let { dst, op } => {
+                    let t = !kill(op) && (seed(op) || op.operands().iter().any(|o| tainted(o, &tv, &tvars)));
+                    if t && tv.insert(*dst) {
+                        changed = true;
+                    }
+                }
+                Stmt::SetVar { var, value } => {
+                    if tainted(value, &tv, &tvars) && tvars.insert(*var) {
+                        changed = true;
+                    }
+                }
+                Stmt::BeginLoop { vars, init } | Stmt::DeclareVars { vars, init } => {
+                    for (v, i0) in vars.iter().zip(init.iter()) {
+                        if tainted(i0, &tv, &tvars) && tvars.insert(*v) {
+                            changed = true;
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        if !changed {
+            return (tv, tvars);
+        }
+    }
+}
+
+thread_local! {
+    static TAINT_INDEX: std::cell::RefCell<Option<(String, usize, std::rc::Rc<Taint>)>> = const { std::cell::RefCell::new(None) };
+}
+
+/// `lane_tainted` (differs between lanes or waves) and `lane_varying_sets` (differs between the lanes of one wave) of a function.
+struct Taint {
+    wave: (HashSet<ValueId>, HashSet<VarId>),
+    lane: (HashSet<ValueId>, HashSet<VarId>),
+}
+
+fn taint_index(f: &Function) -> std::rc::Rc<Taint> {
+    TAINT_INDEX.with(|d| {
+        if let Some((a, n, m)) = d.borrow().as_ref() {
+            if *a == f.name && *n == f.stmts().len() {
+                return m.clone();
+            }
+        }
+        let m = std::rc::Rc::new(Taint { wave: lane_tainted(f), lane: lane_varying_sets(f) });
+        *d.borrow_mut() = Some((f.name.clone(), f.stmts().len(), m.clone()));
+        m
+    })
 }
 
 /// The defining op of every `Let` value of `f` (shared by the traces of one function: keyed by the function's name and size).
@@ -353,15 +430,23 @@ impl<'a> Sim<'a> {
         }
         match o {
             Opnd::I32(c) => Some((*c as i64, *c as i64)),
-            Opnd::Var(_) => match self.cv(o) {
-                CV::K(x) => Some((x, x)),
-                CV::U => None,
+            Opnd::Var(v) => match self.cv(o) {
+                CV::K(x) if if self.lane_tid.is_some() { !self.taint.lane.1.contains(v) } else { !self.taint.wave.1.contains(v) } => Some((x, x)),
+                _ => None,
             },
             Opnd::Val(v) => {
-                if let CV::K(x) = self.cv(o) {
-                    return Some((x, x));
+                // (a known simulated value is used only when it cannot depend on the lane / wave (`lane_tainted`): the simulator
+                // evaluates WorkitemId as a representative lane, which is not every lane of the waves checked here)
+                // (N-way roles: the simulated values are the representative wave's - the one evaluated - except a LANE-dependent value, which
+                // is the representative lane's: re-evaluated structurally over the wave's lanes)
+                let lane_dep = if self.lane_tid.is_some() { self.taint.lane.0.contains(v) } else { self.taint.wave.0.contains(v) };
+                let known = if !lane_dep { if let CV::K(x) = self.cv(o) { Some((x, x)) } else { None } } else { None };
+                if known.is_some() {
+                    return known;
                 }
-                let op = self.defs.get(v)?;
+                let Some(op) = self.defs.get(v) else {
+                    return None;
+                };
                 let go = |x: &Opnd| self.iv(x, depth + 1);
                 let nonneg = |r: (i64, i64)| r.0 >= 0;
                 Some(match op {
@@ -469,22 +554,39 @@ impl<'a> Sim<'a> {
 
     /// Adds an access's byte range to the open event `e`.
     fn add_bytes(&mut self, e: usize, st: &Stmt) {
-        // a private region's slot is the issuing wave's key (its wave index, `lds_private`): the event's lanes are that wave's
-        if self.f.contract.tiles[self.evs[e].tile].private {
-            let s = self.evs[e].slot;
-            self.lanes.set(Some((s * 32, s * 32 + 31)));
+        if self.evs[e].bytes_unknown {
+            return;
         }
-        let r = self.lds_bytes(st);
-        self.lanes.set(None);
-        match r {
-            Some((lo, hi)) => {
-                let ev = &mut self.evs[e];
-                ev.bytes = Some(match ev.bytes {
-                    Some((a, b)) => (a.min(lo), b.max(hi)),
-                    None => (lo, hi),
-                });
+        // the waves to evaluate: with N-way roles the trace IS its representative wave (the simulator's values are that wave's, exact);
+        // with the two-role convention the issuing wave is unknown, so every wave of the workgroup (values that may differ between waves
+        // are then not taken from the simulation)
+        let waves: Vec<i64> = match self.lane_tid {
+            Some(t) => vec![t / 32],
+            None => (0..((self.f.workgroup_size as i64 + 31) / 32).max(1)).collect(),
+        };
+        let nw = waves.len() as i64;
+        let mut per: Vec<(i64, i64)> = Vec::with_capacity(waves.len());
+        for &w in &waves {
+            self.lanes.set(Some((w * 32, w * 32 + 31)));
+            let r = self.lds_bytes(st);
+            match r {
+                Some(r) => per.push(r),
+                None => break,
             }
-            None => self.evs[e].bytes_unknown = true,
+        }
+        self.lanes.set(None);
+        let ev = &mut self.evs[e];
+        if per.len() as i64 != nw {
+            ev.bytes_unknown = true;
+            ev.bytes.clear();
+            return;
+        }
+        if ev.bytes.is_empty() {
+            ev.bytes = per;
+        } else {
+            for (b, r) in ev.bytes.iter_mut().zip(per) {
+                *b = (b.0.min(r.0), b.1.max(r.1));
+            }
         }
     }
 
@@ -802,7 +904,7 @@ impl<'a> Sim<'a> {
                     self.open = None;
                     return;
                 }
-                let ev = Ev { produce, tile: ti, slot: s, ver: v, ord: self.ord, stmt: i, start: self.items.len(), last: self.items.len(), dma: false, ds: false, tensor: false, asyncld: false, atomic: false, plain: false, carried: false, n_acc: 0, global, coherent: true, outer: self.outer, bytes: None, bytes_unknown: false };
+                let ev = Ev { produce, tile: ti, slot: s, ver: v, ord: self.ord, stmt: i, start: self.items.len(), last: self.items.len(), dma: false, ds: false, tensor: false, asyncld: false, atomic: false, plain: false, carried: false, n_acc: 0, global, coherent: true, outer: self.outer, bytes: Vec::new(), bytes_unknown: false };
                 self.evs.push(ev);
                 let idx = self.evs.len() - 1;
                 self.items.push(Item::Open);
@@ -1761,7 +1863,7 @@ fn role_split(f: &Function, div: &HashSet<usize>) -> Option<Vec<i64>> {
         let mut diags = Vec::new();
         let mut untagged = BTreeSet::new();
         let mut unsupported = Vec::new();
-        let mut sim = Sim { f, role: 0, n: 1, div, vals: HashMap::default(), vars: HashMap::default(), items: Vec::new(), evs: Vec::new(), ord: 0, sig: 0, open: None, outer: -1, diags: &mut diags, untagged: &mut untagged, steps: 0, break_taken: false, decisions: Vec::new(), dpos: 0, taken: Vec::new(), loop_depth: 0, in_role: false, unsupported: &mut unsupported, brk_ord: 0, exit_body: false, loop_ifs: false, loop_decisions: 0, occ: HashMap::default(), cond_memo: HashMap::default(), lane_tid: Some(tid), role_sig: Vec::new(), tail_stores: Vec::new(), tail_publish: None, defs: defs_index(f), lanes: std::cell::Cell::new(None) };
+        let mut sim = Sim { f, role: 0, n: 1, div, vals: HashMap::default(), vars: HashMap::default(), items: Vec::new(), evs: Vec::new(), ord: 0, sig: 0, open: None, outer: -1, diags: &mut diags, untagged: &mut untagged, steps: 0, break_taken: false, decisions: Vec::new(), dpos: 0, taken: Vec::new(), loop_depth: 0, in_role: false, unsupported: &mut unsupported, brk_ord: 0, exit_body: false, loop_ifs: false, loop_decisions: 0, occ: HashMap::default(), cond_memo: HashMap::default(), lane_tid: Some(tid), role_sig: Vec::new(), tail_stores: Vec::new(), tail_publish: None, defs: defs_index(f), lanes: std::cell::Cell::new(None), taint: taint_index(f) };
         sim.exec(0, f.stmts().len());
         let mut s = sim.role_sig.clone();
         s.sort();
@@ -1796,7 +1898,7 @@ fn enumerate_traces_at(f: &Function, role: usize, n: usize, div: &HashSet<usize>
             diags.push(("GV-TILE-UNSUPPORTED", Severity::Error, 0, format!("more than 256 control-flow paths through the wave-uniform runtime ifs of role {role}: the tile protocol is not simulated for all of them")));
             break;
         }
-        let mut sim = Sim { f, role, n, div, vals: HashMap::default(), vars: HashMap::default(), items: Vec::new(), evs: Vec::new(), ord: 0, sig: 0, open: None, outer: -1, diags, untagged, steps: 0, break_taken: false, decisions: prefix.clone(), dpos: 0, taken: Vec::new(), loop_depth: 0, in_role: false, unsupported: &mut unsupported, brk_ord: 0, exit_body: false, loop_ifs: f.kd.iter().any(|(k, v)| k == "g5:loop_ifs_explored" && *v != 0), loop_decisions: 0, occ: HashMap::default(), cond_memo: HashMap::default(), lane_tid, role_sig: Vec::new(), tail_stores: Vec::new(), tail_publish: None, defs: defs_index(f), lanes: std::cell::Cell::new(None) };
+        let mut sim = Sim { f, role, n, div, vals: HashMap::default(), vars: HashMap::default(), items: Vec::new(), evs: Vec::new(), ord: 0, sig: 0, open: None, outer: -1, diags, untagged, steps: 0, break_taken: false, decisions: prefix.clone(), dpos: 0, taken: Vec::new(), loop_depth: 0, in_role: false, unsupported: &mut unsupported, brk_ord: 0, exit_body: false, loop_ifs: f.kd.iter().any(|(k, v)| k == "g5:loop_ifs_explored" && *v != 0), loop_decisions: 0, occ: HashMap::default(), cond_memo: HashMap::default(), lane_tid, role_sig: Vec::new(), tail_stores: Vec::new(), tail_publish: None, defs: defs_index(f), lanes: std::cell::Cell::new(None), taint: taint_index(f) };
         sim.exec(0, f.stmts().len());
         if sim.steps > 2_000_000 {
             sim.diags.push(("GV-TILE-UNSUPPORTED", Severity::Error, 0, "the tile simulation exceeded its step budget (2M statements): it is incomplete, so the protocol is NOT certified".to_string()));
@@ -1853,7 +1955,7 @@ fn check_tail_stores(f: &Function, traces: &[&Trace], diags: &mut Vec<(&'static 
         let t = &f.contract.tiles[e.tile];
         (t.base + e.slot * t.slot_size, t.base + (e.slot + 1) * t.slot_size)
     };
-    let span = |e: &Ev| if e.bytes_unknown { slot_span(e) } else { e.bytes.unwrap_or_else(|| slot_span(e)) };
+    let span = |e: &Ev| if e.bytes_unknown || e.bytes.is_empty() { slot_span(e) } else { e.bytes.iter().fold((i64::MAX, i64::MIN), |a, b| (a.0.min(b.0), a.1.max(b.1))) };
     let mut push = |diags: &mut Vec<(&'static str, Severity, usize, String)>, stmt: usize, msg: String| {
         if !diags.iter().any(|d| d.0 == "GV-TILE-RACE" && d.2 == stmt) {
             diags.push(("GV-TILE-RACE", Severity::Error, stmt, msg));
@@ -1987,11 +2089,14 @@ fn check_pair(f: &Function, traces: &[&Trace], n: usize, diags: &mut Vec<(&'stat
                     let t = &f.contract.tiles[e.tile];
                     (t.base + e.slot * t.slot_size, t.base + (e.slot + 1) * t.slot_size)
                 };
-                let span = |e: &Ev| if e.bytes_unknown { slot_span(e) } else { e.bytes.unwrap_or_else(|| slot_span(e)) };
-                let (clo, chi) = span(&c.ev);
+                // the same wave issues both events: they conflict when, for some wave w, w's bytes of the two overlap (unknown: the slot)
+                let hull = |e: &Ev| if e.bytes_unknown || e.bytes.is_empty() { slot_span(e) } else { e.bytes.iter().fold((i64::MAX, i64::MIN), |a, b| (a.0.min(b.0), a.1.max(b.1))) };
+                let (clo, chi) = hull(&c.ev);
                 for p in own.iter().filter(|p| p.ev.start > c.ev.start) {
-                    let (plo, phi) = span(&p.ev);
-                    if plo >= chi || clo >= phi {
+                    let (plo, phi) = hull(&p.ev);
+                    let known = !c.ev.bytes_unknown && !p.ev.bytes_unknown && !c.ev.bytes.is_empty() && !p.ev.bytes.is_empty();
+                    let overlap = if known { c.ev.bytes.iter().zip(p.ev.bytes.iter()).any(|(a, b)| a.0 < b.1 && b.0 < a.1) } else { plo < chi && clo < phi };
+                    if !overlap {
                         continue;
                     }
                     if !c.done.map_or(false, |d| d < p.ev.start) {
@@ -2696,7 +2801,7 @@ mod plan_ring_tests {
     use crate::sched::waits::RingModel;
 
     fn ev(produce: bool, dma: bool, stmt: usize, slot: i64) -> Ev {
-        Ev { produce, tile: 0, slot, ver: 0, ord: 3, stmt, start: 0, last: 0, dma, ds: !dma, tensor: false, asyncld: false, atomic: false, plain: false, carried: false, n_acc: 1, global: false, coherent: true, outer: Default::default(), bytes: None, bytes_unknown: false }
+        Ev { produce, tile: 0, slot, ver: 0, ord: 3, stmt, start: 0, last: 0, dma, ds: !dma, tensor: false, asyncld: false, atomic: false, plain: false, carried: false, n_acc: 1, global: false, coherent: true, outer: Default::default(), bytes: Vec::new(), bytes_unknown: false }
     }
 
     fn model(slots: u32, dma_iter: i64, read_iter: i64) -> RingModel {
