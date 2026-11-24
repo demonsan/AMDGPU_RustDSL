@@ -39,8 +39,12 @@ case "$WHAT" in
   *) echo "rpc_run: unknown mode '$WHAT'"; exit 2 ;;
 esac
 [ "$#" -ge 1 ] || { echo "rpc_run: no application"; exit 2; }
-# NO profiles at all until further notice (2026-11-24; tools/mi450/cluster_guard.sh)
-bash "$(dirname "$0")/cluster_guard.sh" "$@" || { echo "rpc_run: (profile not run)"; exit 3; }
+# profiles run only as SHORT runs (2026-11-24, the user's diagnosis: high-power kernels can trigger system-instability hangs, especially
+# with PMC): the whole profile (all its passes) within 60 s, a cool-down, a small GPU-busy budget, stop after any anomaly (tools/mi450/pmc_guard.sh);
+# select a block / set (RPC_OPTS="-b ..") to keep the pass count small
+[ "$PROFILE_TIMEOUT" -gt 60 ] && { echo "rpc_run: PROFILE_TIMEOUT=$PROFILE_TIMEOUT capped to 60 s (short PMC runs only)"; PROFILE_TIMEOUT=60; }
+bash "$(dirname "$0")/pmc_guard.sh" check "$RPC_ROOT" || { echo "rpc_run: (profile not run)"; exit 3; }
+T_START=$(date +%s)
 # the PME state of GPU $GPU (read only; the same tool and card mapping as pmc_run.sh)
 PME_TOOL="${PMC_PME_TOOL:-/data/user/profiling-tool/scripts/pm_enable.sh}"
 UMR_BIN="${UMR_BIN:-/data/user/umr-build/src/app/umr}"
@@ -67,5 +71,6 @@ gpu-lock timeout -s KILL $((PROFILE_TIMEOUT + 60)) "${DOCK[@]}" \
   "$IMAGE" \
   -c "ulimit -f 2097152; timeout -s KILL $PROFILE_TIMEOUT $RPC profile -n $TAG $NOROOF -d $OUT/workload ${RPC_OPTS:-} -- $*; r=\$?; chown -R $(id -u):$(id -g) $OUT; exit \$r" 2>&1 | grep -vE '^\s*$' | tee "$OUT/profile_log.txt" | tail -n 40
 rc=${PIPESTATUS[0]}
+bash "$(dirname "$0")/pmc_guard.sh" done "$RPC_ROOT" $(( $(date +%s) - T_START )) $rc
 du -sh "$OUT" | sed 's/^/rpc_run: output /'
 exit $rc

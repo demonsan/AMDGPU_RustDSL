@@ -40,8 +40,13 @@ case "$WHAT" in
          PROF="/opt/rocm/bin/rocprofv3 --pmc $WHAT --output-format csv -d $P -o run --" ; APP="$*" ;;
 esac
 [ "$WHAT" = list ] || [ -n "$APP" ] || { echo "pmc_run: no application"; exit 2; }
-# NO counter passes at all until further notice (2026-11-24; tools/mi450/cluster_guard.sh): kernel traces only
-case "$WHAT" in list|trace) ;; *) bash "$(dirname "$0")/cluster_guard.sh" "$@" || { echo "pmc_run: (pass not run)"; exit 3; } ;; esac
+# PMC passes run only as SHORT runs (2026-11-24, the user's diagnosis: high-power kernels can trigger system-instability hangs, especially
+# with PMC): a pass timeout of at most 30 s, a cool-down between passes, a small GPU-busy budget, stop after any anomaly (tools/mi450/pmc_guard.sh)
+if [ "$WHAT" != list ]; then
+  [ "$PASS_TIMEOUT" -gt 30 ] && { echo "pmc_run: PASS_TIMEOUT=$PASS_TIMEOUT capped to 30 s (short PMC runs only)"; PASS_TIMEOUT=30; }
+  bash "$(dirname "$0")/pmc_guard.sh" check "$PMC_ROOT" || { echo "pmc_run: (pass not run)"; exit 3; }
+fi
+T_START=$(date +%s)
 echo "pmc_run: tag=$TAG gpu=$GPU pass=$(basename "$P") what='$WHAT'"
 echo "$WHAT | $APP" > "$P/request.txt"
 # the PME state (host side, read only; never armed here)
@@ -79,6 +84,7 @@ gpu-lock timeout -s KILL $((PASS_TIMEOUT + 60)) docker run --rm --network none \
   -v /data/user:/data/user -w "$P" --entrypoint /bin/bash "$IMAGE" \
   -c "ulimit -f 2097152; timeout -s KILL $PASS_TIMEOUT $PROF $APP; r=\$?; chown -R $(id -u):$(id -g) $P; rm -rf $P/.rocprofv3; exit \$r" 2>&1 | grep -vE '^\s*$' | tee "$P/log.txt" | tail -n 40
 rc=${PIPESTATUS[0]}
+[ "$WHAT" != list ] && bash "$(dirname "$0")/pmc_guard.sh" done "$PMC_ROOT" $(( $(date +%s) - T_START )) $rc
 du -sh "$P" | sed 's/^/pmc_run: output /'
 ls "$P" | sed 's/^/  /' | head -20
 exit $rc

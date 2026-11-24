@@ -171,41 +171,23 @@ variants has identical `S-1 B-1 S-3 B-3` sequences.
 **Lesson.** A pseudo-instruction that hides a branch must expose every implicit operand to the scheduler. A barrier arrival decided by
 SCC is a hang risk, so the branch's SCC producer is checked on the final text.
 
-## Incident: a counter pass on a cluster kernel hung node2 and the node was lost (2026-11-24, ~18:1x)
+## Incident: node2 / node4 node losses during high-power runs with PMC (2026-11-24)
 
-**What happened.** A rocprofv3 counter session on `..._sp3_wo2_sega_hreqb` (the persistent-cluster bf16 GEMM with the activation ring
-loaded by two half-row TDMs, `PCC_BF16_P_S3H`) at 16384^2 x 8192 on node2: counter pass 1 completed, **pass 2 hung the device**, and node2
-became unreachable (no remote access until reset). Earlier counter passes on the same kernel family (and the vendor ps kernel) on node3 had
-completed, so the failure is **intermittent**.
+**What happened.** (1) node2, ~18:1x: a rocprofv3 counter session on a high-power GEMM (`..._sp3_wo2_sega_hreqb` at 16384^2 x 8192): counter
+pass 1 completed, pass 2 hung the device and node2 became unreachable. (2) node2 again, evening: the kernel alone without a profiler: OK; one
+counter on a small launch: OK; a GL2C counter pass at the full shape: rocprofv3 returned rc 0, then within 1 - 2 minutes an `amd-smi`
+query hung and the node was lost. (3) node4 was lost during a read-only `amd-smi list` / `rocm-smi --showuse`. Earlier counter passes on
+the same kernels on node3 had completed: the failures are intermittent and can surface after a pass that itself succeeded.
 
-**The kernel is statically clean.** The scalar emulation of its emitted text (exact SALU and the lane-0 VALU chain, VGPR windows, the
-host's launch geometry; all 256 workgroups x 4 waves, 16384^2 x 8192 and 4096^2 x 8192): every tensor descriptor of both halves inside
-its buffer and inside LDS, no zero-extent tile, no same-wave tensor store -> later write of its LDS bytes before a retiring
-`s_wait_tensorcnt`, no unordered cross-wave overlap, every multicast request identical (and in the same order) across the workgroups of
-its mask, barrier counts identical to the base kernel, every `s_wait_tensorcnt` a full drain, at most 5 tensor operations outstanding per
-wave (the vendor's peak is 5 too; GV-1250-TDM-DRAIN keeps it at most 11). The kernel had also completed pass 1 at the same shape.
+**Cause (the user's diagnosis): system instability triggered by high-power runs, especially with PMC enabled** - not a property of the
+kernels' protocol. The kernel was also checked statically: the scalar emulation of its emitted text (all 256 workgroups x 4 waves, both
+shapes) found every tensor descriptor in range, no zero-extent tile, no unretired tensor-store / later-write overlap of LDS, identical
+multicast requests, barrier counts equal to its base kernel, at most 5 tensor operations outstanding per wave.
 
-**Working hypothesis (not proven).** A counter pass serialises / replays the dispatch and reprograms the counters between replays; a
-cluster rendezvous (a multicast tensor load, the cluster barrier -3) whose partner workgroups are not all resident at the same time waits
-forever - the cluster hangs the device exactly like this.
-
-**Second occurrence (2026-11-24, evening): the rule is now a prohibition.** The isolation sequence on the rebooted node2 went:
-(a) the kernel alone, no profiler: OK; (b) one trivial counter on a one-cluster launch: OK; (c) a GL2C counter pass at the full shape:
-**rocprofv3 returned rc 0**, then within 1 - 2 minutes an `amd-smi` query hung and the node was lost (no ssh). Separately, node4 was lost
-during a read-only `amd-smi list` / `rocm-smi --showuse` after its GPU enumeration already looked wrong (one GPU with two bus ids).
-The failure is intermittent (earlier counter passes on the family on node3 had completed) and can surface AFTER the pass itself
-succeeded, in the next touch of the driver.
-
-**The user's diagnosis (2026-11-24, later):** not cluster kernels per se - high-power kernels can currently trigger system-instability
-hangs, especially with PMC enabled. Standing rules since: no PMC at all on any node until further notice (`pmc_run.sh` / `rpc_run.sh`
-refuse every counter pass / profile); sustained high-power runs limited (`energy_ab.sh`: at most 2 s per run, 2 rounds, a cool-down of at
-least 10 s between legs, ~60 s GPU-busy per payload); after any anomaly, stop.
-
-**Rules (before that diagnosis).** (1) Counter passes on cluster or multicast kernels (the PCC / persist family, the vendor ps kernel) are FORBIDDEN; kernel traces
-only. `pmc_run.sh` / `rpc_run.sh` refuse them (`tools/mi450/cluster_guard.sh`); no environment override - only a user-approved flag file
-`.allow_cluster_pmc` next to `cluster_guard.sh` (today's date, `approved-by:`; intentionally absent from the repository), never committed. (2) On node2 / node4 no smi metric query in a payload
-(only a timed `amd-smi list`; `mi450-exec.ps1` refuses and shadows the tools; GPU payloads name their GPU with `-GpuIdx`). See
-`docs/mi450-nodes.md` section 7.
+**Standing rules** (`docs/mi450-nodes.md` section 7): PMC passes only as short runs (`pmc_run.sh` / `rpc_run.sh` through
+`tools/mi450/pmc_guard.sh`: capped pass time, a cool-down between passes, a small GPU-busy budget, an anomaly marker that stops later
+passes); sustained high-power runs limited (`energy_ab.sh`: at most 2 s per run, 2 rounds, at least 10 s cool-down between legs, ~60 s
+GPU-busy per payload); no smi metric query in payloads on node2 / node4 (`mi450-exec.ps1`); after any anomaly, stop and report.
 
 ## The vendor persistent GEMM kernel at K <= 512 (dispatch rule, 2026-11-23)
 
