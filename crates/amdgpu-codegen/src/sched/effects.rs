@@ -88,7 +88,7 @@ fn effects_core(m: &MFunction, inst: &MInst) -> Effects {
     };
     // fence-only instructions (nops, waits, barriers, setprio, endpgm): no register effects - EXCEPT their implicit `scc` / `vcc` reads and
     // writes (the `ifskip` signal `s_cbranch_scc* .Lsk; s_barrier_signal` reads SCC: dropping that read let the scheduler move the leader
-    // compare away from it, the branch tested a stale SCC and the cluster barrier deadlocked on node2, 2026-11-23; docs/gfx1250-hang-rules.md)
+    // compare away from it, the branch tested a stale SCC and the cluster barrier deadlocked on MI450 node, 2026-11-23; docs/gfx1250-hang-rules.md)
     if at.fence_only {
         e.fence = fence;
         if at.vcc_read {

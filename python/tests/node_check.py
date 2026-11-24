@@ -25,8 +25,8 @@ sys.path.insert(0, os.path.join(REPO, "python"))
 import amdgpu_jit as aj  # noqa: E402
 from amdgpu_jit import hip  # noqa: E402
 
-ROC = os.environ.get("ROCM_PATH", "/opt/rocm-7.0.2")
-VENDOR_FMHA = os.environ.get("REF_CO", "/shared/user/sessions/ref_mxfp8.co")
+ROC = os.environ.get("ROCM_PATH", "/opt/rocm")
+VENDOR_FMHA = os.environ.get("REF_CO", "")   # the reference harness code object (required: set REF_CO)
 BUILD = os.path.join(REPO, "build", "pyjit")
 RESULTS = []
 
@@ -95,6 +95,9 @@ def fmha_identity(B, H, S, SK, gqa=1):
                REF_CO2=co[aj.ops.FMHA_VS128], REF_KNAME2=aj.ops.FMHA_VS128, REF_CO2_SMALL=co[aj.ops.FMHA_T128], REF_KNAME2_SMALL=aj.ops.FMHA_T128,
                REF_CO2_SPLIT=co[aj.ops.FMHA_KVSPLIT], REF_KNAME2_SPLIT=aj.ops.FMHA_KVSPLIT, REF_CO2_COMBINE=co[aj.ops.FMHA_COMBINE],
                REF_KNAME2_COMBINE=aj.ops.FMHA_COMBINE, REF_COMBINE_ELEMS="8", REF_SPLIT="0", REF_INPUT_DUMP=pre, REF_DUMP2=pre + ".out")
+    if not VENDOR_FMHA:
+        result(f"fmha B{B}H{H}S{S}SK{SK} harness", False, "REF_CO is not set (the reference harness code object)")
+        return
     r = subprocess.run([exe, VENDOR_FMHA], env=env, capture_output=True, text=True, cwd=REPO)
     if r.returncode != 0 or "REF_KERNEL_OK" not in r.stdout:
         result(f"fmha B{B}H{H}S{S}SK{SK} harness", False, (r.stdout + r.stderr)[-800:])

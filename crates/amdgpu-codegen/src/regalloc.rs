@@ -429,7 +429,7 @@ fn allocate_policy_once(m: &MFunction, policy: Policy) -> Result<Alloc, String> 
     let wide_high = (WIDE_HIGH.with(|c| c.get()) || acc_high) && vgpr_count() > 256;
     // the window plan of the retry: wide tuples above v255; with `AMDC_ACCWIN` only the matrix accumulators (D / C of the matrix ops), so a
     // matrix op reads its A / B fragments in the low window and its accumulator in a high one with one MSB setting for all of them
-    // opt-in (`AMDC_ACCWIN`): measured neutral on the 256x128 MXFP4 kernel (node2: 4096^3 1614 vs 1619, 8192^3 2097 vs 2136 TFLOPS) despite
+    // opt-in (`AMDC_ACCWIN`): measured neutral on the 256x128 MXFP4 kernel (MI450 node: 4096^3 1614 vs 1619, 8192^3 2097 vs 2136 TFLOPS) despite
     // 14 -> 3 MSB switches per loop; the default stays every tuple of 8+ dwords high
     let acc = if !wide_high {
         std::collections::HashSet::new()

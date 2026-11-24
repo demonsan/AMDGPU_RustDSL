@@ -1,13 +1,13 @@
 #!/usr/bin/env bash
-# gfx1250 assembler smoke checks: every snippet in this directory must assemble with the rocm-10.1 clang for -mcpu=gfx1250, and every
+# gfx1250 assembler smoke checks: every snippet in this directory must assemble with the ROCm clang for -mcpu=gfx1250, and every
 # `# EXPECT-FAIL` snippet must be rejected (`*.asm`: `*.s` is git-ignored in this repo). `probe_*` snippets record what this toolchain
 # accepts for the open questions of docs/target-gfx1250.md. They pin the instruction syntax the document refers to (phase G of
 # docs/refactor-4layer-plan.md: specification only - assembler, no code generation, no hardware runs). The instruction forms come from
 # the public upstream LLVM MC tests (llvm/test/MC/AMDGPU/gfx1250_asm_*.s).
-# usage (any node with /shared mounted): bash tests/gfx1250_smoke/run.sh [-v]
-#   env: ROCM (default /opt/rocm-10.1.0)
+# usage (any node with a ROCm install): bash tests/gfx1250_smoke/run.sh [-v]
+#   env: ROCM (default /opt/rocm)
 set -u
-ROCM=${ROCM:-/opt/rocm-10.1.0}
+ROCM=${ROCM:-/opt/rocm}
 CL=$ROCM/llvm/bin/clang
 DIS=$ROCM/llvm/bin/llvm-objdump
 D=$(cd "$(dirname "$0")" && pwd)

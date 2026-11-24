@@ -46,9 +46,9 @@ pub fn compile(f: &Function) -> Result<crate::Compiled, String> {
     compile_with(f, "own")
 }
 
-/// The pinned gfx1250 llc directory (backend.gfx1250.lock): `ROCM_LLVM_BIN_GFX1250`, else the MI450 nodes' build.
+/// The pinned gfx1250 llc directory (backend.gfx1250.lock): `ROCM_LLVM_BIN_GFX1250`, else `/opt/rocm/llvm/bin`.
 pub fn llvm_bin() -> std::path::PathBuf {
-    std::env::var("ROCM_LLVM_BIN_GFX1250").map(std::path::PathBuf::from).unwrap_or_else(|_| "/data/user/llvm-tools/rocm-10.2.0/bin".into())
+    std::env::var("ROCM_LLVM_BIN_GFX1250").map(std::path::PathBuf::from).unwrap_or_else(|_| "/opt/rocm/llvm/bin".into())
 }
 
 /// Compiles `f` for gfx1250 with the `own` tail (the gfx1250 emitter) or the `llvm-tail` (the allocated MIR through the pinned gfx1250 llc

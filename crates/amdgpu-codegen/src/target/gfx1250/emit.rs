@@ -470,7 +470,7 @@ pub fn emit_kd(m: &MFunction, a: &Alloc, kd: &[(String, i64)]) -> Result<String,
     // WMMA of the same opcode reading the same A (B) register text - no line in between, so no window change and no write between -
     // tells the matrix core to keep them (`matrix_a_reuse` / `matrix_b_reuse`, as the vendor kernels do; LLVM exposes the bits as operands
     // of the WMMA intrinsics). After the mode-2 completion, so no inserted wait can separate a flagged pair. Not in exact mode (the
-    // author's bits). Measured (node3, 2026-11-21, paired): the persistent-cluster GEMM 8192^3 -0.4 % us in 3 of 3 short-run pairs, neutral
+    // author's bits). Measured (MI450 node, 2026-11-21, paired): the persistent-cluster GEMM 8192^3 -0.4 % us in 3 of 3 short-run pairs, neutral
     // under sustained load at the power cap (2.5 kW, ~1.52 GHz either way); the MLA has no adjacent WMMA pair.
     if !m.exact && kdv("wmma_reuse").unwrap_or(1) != 0 && std::env::var("AMDC_NO_WMMA_REUSE").is_err() {
         out = wmma_reuse(&out);

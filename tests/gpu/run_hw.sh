@@ -3,7 +3,7 @@
 # Usage: KERNEL=hw_roles ATTN_BLOCK=128 tests/gpu/run_hw.sh
 set -euo pipefail
 REPO="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
-ROC="${ROCM_PATH:-/opt/rocm-7.0.2}"
+ROC="${ROCM_PATH:-/opt/rocm}"
 KERNEL="${KERNEL:-hw_roles}"
 SRC="${SRC:-tools/${KERNEL}.s}"
 cd "$REPO"

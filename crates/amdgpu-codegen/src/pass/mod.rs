@@ -295,7 +295,7 @@ fn run_bweave_order(s: &mut MirState, cx: &PassCtx) -> Result<(), String> {
     // (`AMDC_NO_INTERLEAVE`: the B4 merges off, for A/B measurements)
     if let Some(p) = cx.f.plan.as_ref().filter(|_| std::env::var("AMDC_NO_INTERLEAVE").is_err()) {
         // gfx1250: a VALU density per WMMA, opt-in (kd `interleave_density`, `AMDC_IDENSITY` for A/B; 0 or unset = the even spread). Measured
-        // on node3 2026-11-21: `_wsi` -1..-2 % with density 1, `_wsp` +1..+1.6 % (the even spread hides more fillers there): mixed, so not default.
+        // on MI450 node 2026-11-21: `_wsi` -1..-2 % with density 1, `_wsp` +1..+1.6 % (the even spread hides more fillers there): mixed, so not default.
         let density = if crate::target::cur().name == "gfx1250" {
             let kd = cx.f.kd.iter().rev().find(|x| x.0 == "interleave_density").map(|x| x.1 as usize);
             let env = std::env::var("AMDC_IDENSITY").ok().and_then(|v| v.parse::<usize>().ok());

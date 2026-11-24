@@ -28,7 +28,7 @@ def _candidates():
     rocm = os.environ.get("ROCM_PATH")
     if rocm:
         yield os.path.join(rocm, "lib", "libamdhip64.so")
-    for root in ("/opt/rocm-7.0.2", "/opt/rocm"):
+    for root in ("/opt/rocm", "/opt/rocm"):
         yield os.path.join(root, "lib", "libamdhip64.so")
     yield "libamdhip64.so"
 

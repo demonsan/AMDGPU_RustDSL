@@ -1,6 +1,6 @@
 //! O3 (read before overwrite) for tensor STORES, whose LDS reads run asynchronously until a counted `s_wait_tensorcnt` retires them:
 //! * a wave's own (private) region: the wave may not rewrite bytes an in-flight store still reads (byte-precise: a disjoint part of the
-//!   slot is fine) - program order does not order the TDM read against the later write (node3: `tools/mi450/tdm_sl_probe.sh` shows a later
+//!   slot is fine) - program order does not order the TDM read against the later write (MI450 node: `tools/mi450/tdm_sl_probe.sh` shows a later
 //!   tensor load overtaking an earlier store's read under load);
 //! * `g5:persistent_tile_overlap_stores`: epilogue stores left in flight across the persistent tile boundary are retired by the next tile's
 //!   first counted wait (in-order completion) and published by the barrier after it; every write of their bytes in the next tile must come
