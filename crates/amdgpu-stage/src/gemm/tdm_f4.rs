@@ -690,10 +690,11 @@ impl TdmF4Body {
                         let first_c = this.first_tile;
                         let normal = |this: &mut TdmF4Body, b: &mut FnBuilder| {
                             let st = b.bind_i32(e_x.clone() * 4 + (j + 4));
-                            let stc = if kind == 3 { b.let_(Op::MinI32(Opnd::Val(st), Opnd::Val(nsteps_m1))) } else { st };
-                            b.assume_trusted(stc, amdgpu_dsl::Ext::c(0), nkv_bound.clone() - amdgpu_dsl::Ext::c(1), "stage index of the step's issue in [0, nkv - 1] (clamped past the last stage in a non-persistent kernel; steady edges of a persistent tile issue at most the last stage)");
-                            let key = b.bind_i32(ev(stc) * ks_stage);
-                            b.assume_trusted(key, amdgpu_dsl::Ext::c(0), amdgpu_dsl::Ext::ka(40) - amdgpu_dsl::Ext::c(ks_stage as i64), "stage offset: stage x 256 K with K a multiple of the slot's K");
+                            // the stage index and its offset are CLAMPED into the tensor (GV-ASSUME-COMPUTED: no range claims about computed values; the steady edges of a persistent tile issue at most the last stage, so the clamp never fires there)
+                            let stc = b.bind_i32(ev(st).min(ev(nsteps_m1)).max(0));
+                            let kq = b.let_(Op::KernargI32 { offset: 40 });
+                            let kmax = b.bind_i32(ev(kq) - (ks_stage as i32));
+                            let key = b.bind_i32((ev(stc) * ks_stage).min(ev(kmax)).max(0));
                             let gen1 = b.bind_i32(e_x.clone() + 1);
                             this.stage_impl(b, role, &ev(key), &SlotIdx::new(Opnd::I32(j), Opnd::Val(gen1)));
                         };
