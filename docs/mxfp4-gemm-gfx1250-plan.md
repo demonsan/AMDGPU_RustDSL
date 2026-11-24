@@ -214,7 +214,7 @@ state with the pre-loop prologue state) with a staging buffer outside the ring, 
 - **Prologue (3.2 - 3.5 k cycles).** The first `tensor_load_to_lds` is instruction 166 of 6,121 (150 SALU / address instructions, about 300 cycles); everything after it is the wait for
   the first stage (147 KiB per workgroup, 256 workgroups at once), so issuing the first stage before the rest of the setup, or precomputing descriptor words, can save at most the
   300 cycles. Not changed.
-- **Epilogue (about 7 k cycles).** LDS staging is 2,300 cycles = the LDS write bandwidth (4 waves x 64 KiB at 128 B per clock = 2,048); the tensor-store phase is 3,000 - 5,000 cycles
+- **Epilogue (about 7 k cycles).** LDS staging measures 2,300 cycles (4 waves x 64 KiB; about 114 B per clock); the tensor-store phase is 3,000 - 5,000 cycles
   for 256 KiB per workgroup (about 52 B per cycle per CU, the L2 write rate), the two waves served first finish at 3,000, the other two at 5,000, so it is throughput-bound, not
   latency-bound.
 - **Banded epilogue** (`RingOpts::epi_bands` = 2 or 4: each 32 / 64-row band of the wave's block is stored by its own tensor store as soon as it is staged, so the staging of the next band

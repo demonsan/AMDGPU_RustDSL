@@ -89,7 +89,7 @@ in its softmax/VALU phase or waiting at the barrier, yields. The A and B role pa
 so on a SIMD the two resident waves are in complementary setprio states - the "ping-pong". This is
 **not** two independent softmax-phase shifts; it is priority-steered interleaving at the two barriers.
 
-## 3. MFMA inventory and cycle accounting (Verified opcodes, cycle table source-reported)
+## 3. MFMA inventory and cycle accounting (Verified opcodes, cycle table from the public CDNA4 ISA)
 
 Per 128-key step per wave:
 
