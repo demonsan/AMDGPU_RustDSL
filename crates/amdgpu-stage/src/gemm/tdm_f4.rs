@@ -596,7 +596,7 @@ impl TdmF4Body {
                     (0, 1) | (0, 2) => 0,
                     (2, 3) => 2,
                     (4, 1) => 2,
-                    (6, 0) => 0,   // vlite: drain everything of this tile before the carried stage is issued (the tile protocol: only the carried stages and the epilogue stores may be outstanding at the end of the body)
+                    (6, 0) | (5, 0) => 0,   // vlite: drain everything of this tile before the carried stage is issued (the tile protocol: only the carried stages and the epilogue stores may be outstanding at the end of the body)
                     (4, 2) | (4, 3) => 0,
                     _ => 4,
                 };
