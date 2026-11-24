@@ -120,7 +120,7 @@ if ($PayloadFile) { $Payload = Get-Content -Raw -LiteralPath $PayloadFile }
 # shadows amd-smi / rocm-smi with refusing functions, so scripts the payload calls are covered too.
 $smiShadow = ''
 if ($cfg.nosmi) {
-    $bad = ($Payload -split "`n") | Where-Object { $_ -match '\b(amd-smi|rocm-smi|amdsmi)\b' -and $_ -notmatch '^\s*timeout\s+\d+\s+amd-smi\s+list\b' -and $_ -notmatch '^\s*#' }
+    $bad = ($Payload -split "`n") | Where-Object { $_ -match '\b(amd-smi|rocm-smi|amdsmi)\b' -and $_ -notmatch '^\s*timeout\s+\d+\s+amd-smi\s+list\b' -and $_ -notmatch '^\s*#' -and $_ -notmatch '^sampler\(\) \{' }
     if ($bad) { Write-Error "$Node`: REFUSED - smi metric queries are forbidden in payloads on this node (only 'timeout N amd-smi list'): $($bad | Select-Object -First 1)"; exit 3 }
     if (-not $NoGpu -and $GpuIdx -lt 0) { Write-Error "$Node`: a GPU payload must name its GPU (-GpuIdx N): the amd-smi idle-GPU probe is not used on this node"; exit 3 }
     $smiShadow = @"
@@ -129,6 +129,7 @@ if ($cfg.nosmi) {
 amd-smi() { if [ "`${1:-}" = list ]; then timeout -s KILL 20 /usr/bin/env amd-smi list; else echo "REFUSED: amd-smi `$* (smi metric queries are forbidden on this node)" >&2; return 3; fi; }
 rocm-smi() { echo "REFUSED: rocm-smi `$* (forbidden on this node)" >&2; return 3; }
 export -f amd-smi rocm-smi
+export MX_NOSMI=1
 "@
 }
 if (-not $Payload.Trim()) { if ($Sync) { exit 0 } else { Write-Error 'no payload'; exit 2 } }

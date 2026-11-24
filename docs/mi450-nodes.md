@@ -93,7 +93,7 @@ FORBIDDEN** - the persistent-cluster GEMMs (PCC / persist family, `_c4x4_*`), th
 with rocprofv3 `--pmc` or rocprof-compute `profile`. Kernel traces (`pmc_run.sh <tag> <gpu> trace ..`) stay allowed. `pmc_run.sh`
 (counter passes) and `rpc_run.sh` (profile) refuse such a run (`tools/mi450/cluster_guard.sh`: a code object argument whose metadata
 has `.cluster_workgroups` > 1, an assembly text with it, `CLUSTER=x,y` with x * y > 1 in the environment, or the vendor ps code
-object). There is **no environment override**: only a flag file `tools/mi450/.allow_cluster_pmc`, created by hand for one run the
+object). There is **no environment override**: only a flag file `.allow_cluster_pmc` next to `tools/mi450/cluster_guard.sh` (intentionally absent from the repository), created by hand for one run the
 USER approved, whose first line is today's date (`YYYY-MM-DD`) and whose second line is `approved-by: <name>`; delete it afterwards and
 never commit it.
 

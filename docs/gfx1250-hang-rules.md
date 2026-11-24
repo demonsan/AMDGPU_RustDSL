@@ -198,7 +198,7 @@ succeeded, in the next touch of the driver.
 
 **Rules.** (1) Counter passes on cluster or multicast kernels (the PCC / persist family, the vendor ps kernel) are FORBIDDEN; kernel traces
 only. `pmc_run.sh` / `rpc_run.sh` refuse them (`tools/mi450/cluster_guard.sh`); no environment override - only a user-approved flag file
-`tools/mi450/.allow_cluster_pmc` (today's date, `approved-by:`), never committed. (2) On node2 / node4 no smi metric query in a payload
+`.allow_cluster_pmc` next to `cluster_guard.sh` (today's date, `approved-by:`; intentionally absent from the repository), never committed. (2) On node2 / node4 no smi metric query in a payload
 (only a timed `amd-smi list`; `mi450-exec.ps1` refuses and shadows the tools; GPU payloads name their GPU with `-GpuIdx`). See
 `docs/mi450-nodes.md` section 7.
 
