@@ -1,4 +1,4 @@
-﻿# vendor f4gemm_bf16_mxfp4_BpreShuffle_256x256_4x4_ps (aiter gfx1250 asm, persistent, B pre-shuffled by tests/gpu/g1250_f4gemm_host.cpp), bf16 out; node A, 2026-11-22 22:3x, us = median of 20 timed launches (plain back-to-back), F4GEMM_OK = fp32 CPU reference on 16 sampled rows
+﻿# vendor f4gemm_bf16_mxfp4_BpreShuffle_256x256_4x4_ps (aiter gfx1250 asm, persistent, B pre-shuffled by tests/gpu/g1250_f4gemm_host.cpp), bf16 out; us = median of 20 timed launches (plain back-to-back), F4GEMM_OK = fp32 CPU reference on 16 sampled rows
 M,N,K,us,check
 1,7168,2048,4.902,F4GEMM_OK
 8,7168,2048,4.981,F4GEMM_OK

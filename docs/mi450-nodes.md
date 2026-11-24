@@ -34,22 +34,27 @@ reported as `HANG`.
 - Same-process paired measurement (`CO2=` / `KERNEL2=` in the hosts), alternating rounds, min or median of N; compare only within one
   node.
 - Sustained energy A/B at the power cap: `tools/mi450/energy_ab.sh` (configuration files `tools/mi450/energy_ab*.conf`; kinds `own`,
-  `vendorB`, `vendorAB`, `vco` for any vendor-ABI code object). Bursts of a few launches hide throttling; sustained numbers are the
-  reference for large GEMMs.
+  `vendorB`, `vendorAB`, `vco` for any vendor-ABI code object; limits in section 5). Bursts of a few launches hide throttling;
+  sustained numbers are the reference for large GEMMs.
 
-## 5. Performance counters
+## 5. Performance counters and high-power runs
 
-Counter collection uses the public ROCm profilers (`rocprofv3`, `rocprof-compute`) inside the pinned container.
+High-power kernels can currently trigger system instability, especially with performance counters enabled. Counter collection uses
+the public ROCm profilers (`rocprofv3`, `rocprof-compute`) inside the pinned container, for ANY kernel, but only as short runs:
 
-- `tools/mi450/pmc_run.sh <tag> <gpu> "<COUNTER ...>" <app> [args]`: one per-dispatch counter pass; `tools/mi450/pmc_sum.py` gives
-  per-kernel medians.
-- `tools/mi450/rpc_run.sh <tag> <gpu> profile|analyze ...`: rocprof-compute (profile always `--no-roof` unless a block filter is given;
-  `RPC_OPTS="-k <kernel> -b <blocks>"` for a kernel / block filter; `analyze -k <top-kernel index>`).
+- `tools/mi450/pmc_run.sh <tag> <gpu> "<COUNTER ...>" <app> [args]`: one per-dispatch counter pass (`tools/mi450/pmc_sum.py` gives
+  per-kernel medians). `tools/mi450/rpc_run.sh <tag> <gpu> profile|analyze ...`: rocprof-compute (`RPC_OPTS="-k <kernel> -b <blocks>"`
+  for a kernel / block filter; `analyze -k <top-kernel index>`).
+- Both go through `tools/mi450/pmc_guard.sh`: at most **30 s per counter pass** and **60 s per rocprof-compute profile** (all its passes),
+  the application itself a short run (a few launches, not a sustained loop); a **cool-down of at least 10 s** between passes; at most
+  **60 s of pass time in any 15-minute window**; a pass that ends with a non-zero status (kill, hang, error) leaves an anomaly marker that
+  refuses every later pass until a person has checked the node and removed it.
 - Only per-dispatch counter passes and kernel traces; no streaming / thread-trace modes from these scripts.
-- Counter passes on cluster / multicast kernels are suspended by default (a guard in the profiling scripts); an approved isolation run
-  (`PMC_ALLOW_CLUSTER=1`) goes step by step: the kernel alone without a profiler, then one trivial counter on a one-cluster launch, then
-  the real pass, checking that the node answers between steps.
-- Device-wide counters (L2 / memory: `GL2C_*`, `GL2C_EA_*`, `GRBM_*`) are per device and need only the GPU's own lock.
+- Sustained energy runs (`tools/mi450/energy_ab.sh`) are capped the same way: at most 2 s per run, at most 2 rounds, at least 10 s
+  cool-down between legs, about 60 s of GPU-busy time per payload.
+- On some nodes the driver script refuses device-metric queries (`amd-smi` / `rocm-smi` metric calls) inside payloads (only a bounded
+  `amd-smi list` is allowed) and a GPU payload must name its GPU (`-GpuIdx`).
+- After any anomaly: stop and report.
 
 **rocprof-compute 3.10.0 on gfx1250 - metrics observed to be wrong** (do not quote them): `Active WGPs` / `IPC` read 0 for small grids;
 `Pipeline Utilization - XDL` exceeds 100 %; `LDS Utilization - Load / Store / Atomics` exceeds 100 % for kernels without LDS

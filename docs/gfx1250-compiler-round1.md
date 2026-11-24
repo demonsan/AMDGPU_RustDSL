@@ -3,7 +3,7 @@
 The first round of back-end work on the gfx1250 (MI450) target, driven by instruction-level comparisons of our generated loops with a reference
 implementation (the comparison method is [`gfx1250-replica.md`](gfx1250-replica.md); this note records only what we measured on our own code).
 Every row says what changed, the measured effect, whether it is **kept** (default), **opt-in** or **rejected**, and where the evidence is.
-Numbers are from the MI450 nodes node A / node B (compared only within one node); "not measured separately" means the change went in with
+Numbers are from two MI450 nodes (compared only within one node); "not measured separately" means the change went in with
 others and the repo has no isolated A/B for it.
 
 ## 1. What the first comparison found
@@ -49,7 +49,7 @@ The rows below are the compiler changes behind that table, plus the correctness 
 | item | change | measured effect | state | evidence |
 |---|---|---|---|---|
 | gfx1250 machine model | list-scheduler latencies from the public LLVM speed model for gfx1250 (`AMDC_SCHED_MODEL950` selects the old model for A/B) | no gain on its own: the K loop's order is fixed by the template's software pipeline (fragment reads of sub-step s + 1 issued before the WMMAs of s); reordering with it is the -28 .. -33 % case of the next row | kept | `5e3607ca` |
-| Scheduler preset `SchedPreset::Gemm` (scoreboard waits + DS-read hoisting, no instruction reordering) | adopted for the wave-split MLA (`_wsg`) | **+2 - 5 %**, paired on node B (backend g25, kernel-opt `_wsg`); list-scheduler reordering (either machine model) **-28 .. -33 %** | preset opt-in per kernel (kept for the MLA); reordering rejected | `docs/lgkm-lookahead.md` (the preset), [`gfx1250-status.md`](gfx1250-status.md) §5 |
+| Scheduler preset `SchedPreset::Gemm` (scoreboard waits + DS-read hoisting, no instruction reordering) | adopted for the wave-split MLA (`_wsg`) | **+2 - 5 %**, paired (backend g25, kernel-opt `_wsg`); list-scheduler reordering (either machine model) **-28 .. -33 %** | preset opt-in per kernel (kept for the MLA); reordering rejected | `docs/lgkm-lookahead.md` (the preset), [`gfx1250-status.md`](gfx1250-status.md) §5 |
 | Scheduling mode | our code runs in mode 0 by default; mode 2 (the relaxed mode) is an opt-in token `mode2` with compiler-planned `s_wait_alu` waits and two verification layers (§8) | MLA `_ws` -1 .. -2.6 %, `_ws2` -0.7 .. -1.2 %, `_ws4` -0.2 .. -0.7 %; the MXFP4 GEMM -2 .. -4 % at 8192^3 (§8) | **opt-in** (MLA candidates; the GEMM stays in mode 0) | §8 below, `tools/mi450/mode2_ab2.sh` |
 
 ## 5. Data movement (kernel templates, found by the same comparisons)
@@ -115,7 +115,7 @@ Tests: G5 mutation / positive streams (`mut_mode2_wait`, `pos_mode2_wait`: a VAL
 above the same-class issues, a store's data register overwritten, a window change). Every planned wait dropped in turn is caught. The real
 kernel mutation `mode2_ws4_stale_address_wait_is_rejected` puts the old `va_vdst(3)` back into `_ws4`.
 
-Hardware (node B, paired; every run correct): the G1 probes; `_ws4` at ctx 64 .. 4113 is **bit-identical** in mode 0 and mode 2
+Hardware (paired; every run correct): the G1 probes; `_ws4` at ctx 64 .. 4113 is **bit-identical** in mode 0 and mode 2
 (`tools/mi450/ws4_mode2_repro.sh`).
 
 | kernel, mode 0 -> mode 2 | 4 x 1000 | 32 x 2048 | 128 x 4096 | 128 x 8192 | 512 x 8192 |
