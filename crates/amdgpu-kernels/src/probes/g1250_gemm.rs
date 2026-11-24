@@ -930,13 +930,14 @@ pub fn gemm_tdm_stage_f4_ring(name: &str, sh: F4Shape, coop: bool, grouped: bool
     let segb = name.contains("_segb");
     let sega = name.contains("_sega");   // the A ring starts at 30,720: its two row halves (A_0 | A_1 of slot 0) straddle the 64 KiB segment boundary exactly (A_0 in segment 0, A_1 in segment 1)
     let segs = name.contains("_segs");
+    let segv = name.contains("_segv");   // the 4-slot ks 2 ring: the A ring starts at 10,240 so that the two row halves of slot 1 straddle the 64 KiB boundary (16 KiB of slack in the 320 KiB)
     let (ra, rb, rsa, rsb) = if segs {
         let slot_bytes = (bm * row_l + bn * row_l_b + (bm + bn) * 4 * sh.ks) as i64;
         assert!(slot_bytes <= 163840, "_segs: a slot must fit in 160 KiB");
         let [ra, rb, rsa, rsb, _pad] = lds.ring_group(ring.slots as u32, [("A", (bm * row_l) as i64, Layout::Linear), ("B", (bn * row_l_b) as i64, Layout::Linear), ("SA", (bm * 4 * sh.ks) as i64, Layout::Linear), ("SB", (bn * 4 * sh.ks) as i64, Layout::Linear), ("SEGPAD", 163840 - slot_bytes, Layout::Linear)]);
         (ra, rb, rsa, rsb)
-    } else if segb || sega {
-        let lead: i64 = if sega { 30720 } else { 0 };
+    } else if segb || sega || segv {
+        let lead: i64 = if sega { 30720 } else if segv { 10240 } else { 0 };
         if lead > 0 {
             let _ = lds.ring("SEGPAD0", lead, 1, Layout::Linear);
         }
