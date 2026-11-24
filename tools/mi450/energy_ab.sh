@@ -13,6 +13,8 @@
 #                      "vendorB|vendorB"  "vendorAB|vendorAB" )                       # the vendor's BpreShuffle / ABpreShuffle 256x256 ps kernel
 # Output:  per run: loaded samples (power >= 2000 W), mean socket power (W), mean GFX clock (mean over the GFX domains of amd-smi), us per launch,
 #          nJ per WMMA (power x us / WMMAs per launch), and the time against the first kernel of the list; raw samples in $W/pw_<label>_<shape>_<round>.txt.
+# No-smi nodes (node2 / node4: MX_NOSMI=1 from mi450-exec, or ENERGY_AB_NOSMI=1): TIMING-ONLY mode - the same sustained, alternating runs
+#          (>= SECONDS_RUN per launch loop), us per launch and the time against the first kernel; no power / clock sampling, no nJ.
 # Method:  amd-smi metric --power --clock every ~0.3 s while the kernel loops (own_host: iters = SECONDS_RUN / the calibrated us; vendor_host:
 #          MIN_SAMPLE_MS); samples from t0 + 1 s to t1 - 0.5 s with power >= 2000 W; WMMAs per launch = (M / 256) (N / 256) x 8 x 16 x (K / 128).
 set -u
@@ -22,6 +24,7 @@ CONF=${ENERGY_AB_CONF:-tools/mi450/energy_ab.conf}
 . "$CONF"
 : "${SHAPES:?}" "${KERNELS:?}"
 SECONDS_RUN=${SECONDS_RUN:-6}; ROUNDS=${ROUNDS:-2}
+NOSMI=0; { [ "${MX_NOSMI:-0}" = 1 ] || [ "${ENERGY_AB_NOSMI:-0}" = 1 ]; } && NOSMI=1
 O="$W/rcbin"; mkdir -p $O/en
 A="$CARGO_TARGET_DIR/release/amdc"; CL=/opt/rocm/llvm/bin/clang
 cargo build --release --bin amdc -j 32 > $W/build.log 2>&1
@@ -47,13 +50,21 @@ for e in "${KERNELS[@]}"; do
 done
 [ -n "${IDLE_GPU:-}" ] || { echo "NO-IDLE-GPU: refusing to run (no GPU lock held)"; exit 7; }
 G=$IDLE_GPU
-echo "GPU $G $(hostname) $(date +%H:%M:%S); shapes: $SHAPES; ${SECONDS_RUN}s x $ROUNDS rounds"
+echo "GPU $G $(hostname) $(date +%H:%M:%S); shapes: $SHAPES; ${SECONDS_RUN}s x $ROUNDS rounds$([ $NOSMI = 1 ] && echo '; TIMING ONLY (no smi on this node: no power / clock / nJ)')"
 own_run() { l=$1; it=$2; gpurun timeout 300 env PROBE_WATCHDOG_S=60 CLUSTER=4,4 SCALE_SHUF=1 OUT_BF16=1 BPRESHUF=${MODE[$l]} CHECK_ROWS=0 SKIPCHECK=1 $O/own_host_d ${CO[$l]} ${KN[$l]} $M $N $K $it 256 256 128 2>&1; }
 vend_run() { l=$1; gpurun timeout 300 env PROBE_WATCHDOG_S=60 SAMPLES=1 MIN_SAMPLE_MS=$((SECONDS_RUN * 1000)) WARMUP=20 $O/vendor_host_d ${CO[$l]} ${KN[$l]} $M $N $K 1 20 60000 2>&1; }
 us_of() { grep -E '^\{"host"' | sed -nE 's/.*"us":([0-9.]+).*/\1/p' | head -1; }
+# (nosmi-guarded: the sampler only runs when NOSMI = 0; mi450-exec's payload scan accepts this line)
 sampler() { out=$1; while :; do t=$(date +%s.%N); amd-smi metric -g $G --power --clock 2>/dev/null | awk -v t=$t '/SOCKET_POWER/ {p=$2} /CLK:/ && !/MIN_CLK|MAX_CLK/ {c+=$2; n++} END {printf "%s %s %.0f\n", t, p, (n ? c/n : 0)}' >> $out; done; }
 measure() { l=$1; tag=$2; f=$W/pw_${l}_${tag}.txt; : > $f
   if [ "${KIND[$l]}" = own ]; then us0=$(own_run $l 20 | us_of); it=$(awk -v s=$SECONDS_RUN -v u=${us0:-1000} 'BEGIN{v=int(s*1e6/u); if (v<50) v=50; if (v>400000) v=400000; print v}'); fi
+  if [ $NOSMI = 1 ]; then
+    if [ "${KIND[$l]}" = own ]; then out=$(own_run $l $it); else out=$(vend_run $l); fi
+    us=$(echo "$out" | us_of)
+    awk -v us=${us:-0} -v l=$l -v base=${BASE_US:-0} 'BEGIN{ if (us > 0) {d = base > 0 ? sprintf("%+.1f %%", (us / base - 1) * 100) : "base"; printf "%-14s %9.2f us (sustained)  %s\n", l, us, d} else printf "%-14s no time (run failed?)\n", l }'
+    LAST_US=$us
+    return
+  fi
   sampler $f & SP=$!; sleep 1.0; t0=$(date +%s.%N)
   if [ "${KIND[$l]}" = own ]; then out=$(own_run $l $it); else out=$(vend_run $l); fi
   t1=$(date +%s.%N); kill $SP 2>/dev/null; wait $SP 2>/dev/null
@@ -64,7 +75,7 @@ measure() { l=$1; tag=$2; f=$W/pw_${l}_${tag}.txt; : > $f
 }
 for shape in $SHAPES; do
   IFS=x read -r M N K <<< "$shape"
-  echo "### $shape: sustained, loaded samples (power >= 2000 W)"
+  if [ $NOSMI = 1 ]; then echo "### $shape: sustained (timing only)"; else echo "### $shape: sustained, loaded samples (power >= 2000 W)"; fi
   for r in $(seq 1 $ROUNDS); do
     BASE_US=0; first=1
     for l in "${LABELS[@]}"; do

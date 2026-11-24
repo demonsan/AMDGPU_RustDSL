@@ -36,9 +36,9 @@ if (-not $Repo) { $Repo = (Get-Location).Path }
 $cfg = @{
     node1 = @{ host = '192.0.2.1'; work = '/data/user/amdrustdsl'; lock = $false }
     # node2: docker (user rule 2026-11-24); the only image present with ROCm 10.2 + amdclang++ + rocprofv3 (none pulled); the work dir is under $HOME
-    node2 = @{ host = 'gpu-node.example.invalid'; work = '$HOME/amdrustdsl'; lock = $true; pergpu = $true; docker = $true; image = '<node-image>'; mount = '$HOME/amdrustdsl' }   # the per-GPU gpu-lock (-g) since 2026-11-22
+    node2 = @{ host = 'gpu-node.example.invalid'; work = '$HOME/amdrustdsl'; lock = $true; pergpu = $true; nosmi = $true; docker = $true; image = '<node-image>'; mount = '$HOME/amdrustdsl' }   # the per-GPU gpu-lock (-g) since 2026-11-22
     # node4 (gpu-node.example.invalid): key login as user; shared node (other users): the node's gpu-lock is the old whole-node one (no -g)
-    node4 = @{ host = 'gpu-node.example.invalid'; work = '/data/user/amdrustdsl'; lock = $true }
+    node4 = @{ host = 'gpu-node.example.invalid'; work = '/data/user/amdrustdsl'; lock = $true; nosmi = $true }
     node3 = @{ host = '192.0.2.3'; user = 'amd'; work = '/data/user/amdrustdsl'; lock = $true; pergpu = $true; password = $true; docker = $true; image = '<node-image>'; mount = '/data/user'; extra = 'export HIPCC_COMPILE_FLAGS_APPEND=--gcc-install-dir=/usr/lib/gcc/x86_64-linux-gnu/15 CCC_OVERRIDE_OPTIONS=+--gcc-install-dir=/usr/lib/gcc/x86_64-linux-gnu/15' }   # Ubuntu 26.04: gcc 16 has no libstdc++ headers; clang must use gcc 15
 }[$Node]
 $user = if ($cfg.user) { $cfg.user } else { 'user' }
@@ -115,6 +115,23 @@ if ($Sync) {
 }
 
 if ($PayloadFile) { $Payload = Get-Content -Raw -LiteralPath $PayloadFile }
+# node2 / node4 (2026-11-24: both nodes were lost within minutes of an amd-smi / rocm-smi query after GPU work): no smi METRIC queries in a
+# payload - only `timeout <s> amd-smi list` - and a GPU payload names its GPU (-GpuIdx: no amd-smi idle-GPU probe). The bootstrap also
+# shadows amd-smi / rocm-smi with refusing functions, so scripts the payload calls are covered too.
+$smiShadow = ''
+if ($cfg.nosmi) {
+    $bad = ($Payload -split "`n") | Where-Object { $_ -match '\b(amd-smi|rocm-smi|amdsmi)\b' -and $_ -notmatch '^\s*timeout\s+\d+\s+amd-smi\s+list\b' -and $_ -notmatch '^\s*#' -and $_ -notmatch '^sampler\(\) \{' }
+    if ($bad) { Write-Error "$Node`: REFUSED - smi metric queries are forbidden in payloads on this node (only 'timeout N amd-smi list'): $($bad | Select-Object -First 1)"; exit 3 }
+    if (-not $NoGpu -and $GpuIdx -lt 0) { Write-Error "$Node`: a GPU payload must name its GPU (-GpuIdx N): the amd-smi idle-GPU probe is not used on this node"; exit 3 }
+    $smiShadow = @"
+
+# (node2 / node4) smi queries are forbidden after GPU work: amd-smi only as 'amd-smi list' under a 20 s timeout, rocm-smi never
+amd-smi() { if [ "`${1:-}" = list ]; then timeout -s KILL 20 /usr/bin/env amd-smi list; else echo "REFUSED: amd-smi `$* (smi metric queries are forbidden on this node)" >&2; return 3; fi; }
+rocm-smi() { echo "REFUSED: rocm-smi `$* (forbidden on this node)" >&2; return 3; }
+export -f amd-smi rocm-smi
+export MX_NOSMI=1
+"@
+}
 if (-not $Payload.Trim()) { if ($Sync) { exit 0 } else { Write-Error 'no payload'; exit 2 } }
 
 $lockCmd = if ($cfg.pergpu) { '/usr/local/bin/gpu-lock -g $IDLE_GPU ' } elseif ($cfg.lock) { '/usr/local/bin/gpu-lock ' } else { '' }
@@ -168,6 +185,7 @@ if [ -n "`$IDLE_GPU" ]; then export HIP_VISIBLE_DEVICES=`$IDLE_GPU; fi
 export PERF_AB_GPU_WRAP="${lockCmd}timeout -s KILL `$GPU_TIMEOUT"
 $envLines
 export MX_DOCKER=$useDocker MX_IMAGE='$DockerImage' MX_MOUNT=$dockerMount
+$smiShadow
 # the container leaf: `mx_docker CMD..` (inside gpu-lock + timeout on the host)
 mx_docker() {
   local name=mx-$Tag-`$`$-`$RANDOM

@@ -189,10 +189,18 @@ wave (the vendor's peak is 5 too; GV-1250-TDM-DRAIN keeps it at most 11). The ke
 cluster rendezvous (a multicast tensor load, the cluster barrier -3) whose partner workgroups are not all resident at the same time waits
 forever - the cluster hangs the device exactly like this.
 
-**Rule until isolated.** No rocprofv3 / rocprof-compute counter passes on cluster or multicast kernels (the PCC / persist family, the
-vendor ps kernel); kernel traces only. `pmc_run.sh` and `rpc_run.sh` refuse such a run (`tools/mi450/cluster_guard.sh`;
-`PMC_ALLOW_CLUSTER=1` for an approved isolation run: the kernel alone first without the profiler, then one trivial counter on a
-one-cluster launch under the watchdog). See `docs/mi450-nodes.md` section 7.
+**Second occurrence (2026-11-24, evening): the rule is now a prohibition.** The isolation sequence on the rebooted node2 went:
+(a) the kernel alone, no profiler: OK; (b) one trivial counter on a one-cluster launch: OK; (c) a GL2C counter pass at the full shape:
+**rocprofv3 returned rc 0**, then within 1 - 2 minutes an `amd-smi` query hung and the node was lost (no ssh). Separately, node4 was lost
+during a read-only `amd-smi list` / `rocm-smi --showuse` after its GPU enumeration already looked wrong (one GPU with two bus ids).
+The failure is intermittent (earlier counter passes on the family on node3 had completed) and can surface AFTER the pass itself
+succeeded, in the next touch of the driver.
+
+**Rules.** (1) Counter passes on cluster or multicast kernels (the PCC / persist family, the vendor ps kernel) are FORBIDDEN; kernel traces
+only. `pmc_run.sh` / `rpc_run.sh` refuse them (`tools/mi450/cluster_guard.sh`); no environment override - only a user-approved flag file
+`.allow_cluster_pmc` next to `cluster_guard.sh` (today's date, `approved-by:`; intentionally absent from the repository), never committed. (2) On node2 / node4 no smi metric query in a payload
+(only a timed `amd-smi list`; `mi450-exec.ps1` refuses and shadows the tools; GPU payloads name their GPU with `-GpuIdx`). See
+`docs/mi450-nodes.md` section 7.
 
 ## The vendor persistent GEMM kernel at K <= 512 (dispatch rule, 2026-11-23)
 
