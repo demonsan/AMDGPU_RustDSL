@@ -3225,6 +3225,33 @@ impl<'a> An<'a> {
         }
     }
 
+    /// Why `o` is not a launch-input value (None: it is): constants, TTMP / workgroup / work-item ids, kernargs, through + and - , * / << by a
+    /// constant, >> by a constant and & with a constant mask (bit fields), moves and readfirstlane.
+    fn computed_cone(&self, o: &Opnd, depth: u32) -> Option<String> {
+        if depth > 32 {
+            return Some("too deep".into());
+        }
+        let k = |x: &Opnd| matches!(x, Opnd::I32(_)) || matches!(x, Opnd::Val(v) if matches!(self.defs.get(v), Some(Op::ConstI32(_))));
+        match o {
+            Opnd::I32(_) => None,
+            Opnd::F32(_) => Some("a float".into()),
+            Opnd::Var(w) => Some(format!("loop variable var{}", w.0)),
+            Opnd::Val(v) => match self.defs.get(v) {
+                None => Some(format!("v{v} has no definition")),
+                Some(op) => match op {
+                    Op::ConstI32(_) | Op::ReadTtmp { .. } | Op::WorkgroupIdX | Op::WorkgroupIdY | Op::WorkgroupIdZ | Op::WorkitemId | Op::KernargI32 { .. } => None,
+                    Op::MovS { a, .. } | Op::MovV { a, .. } | Op::ReadFirstLane(a) | Op::AddK { a, .. } => self.computed_cone(a, depth + 1),
+                    Op::AddI32(a, b) => self.computed_cone(a, depth + 1).or_else(|| self.computed_cone(b, depth + 1)),
+                    Op::MulI32(a, b) | Op::ShlI32(a, b) if k(b) => self.computed_cone(a, depth + 1),
+                    Op::MulI32(a, b) if k(a) => self.computed_cone(b, depth + 1),
+                    Op::LshrI32(a, b) | Op::AndI32(a, b) if k(b) => self.computed_cone(a, depth + 1),
+                    Op::AndI32(b, a) if k(b) => self.computed_cone(a, depth + 1),
+                    other => Some(format!("v{v} = {}", format!("{other:?}").chars().take(60).collect::<String>())),
+                },
+            },
+        }
+    }
+
     fn assume(&mut self, target: &Opnd, lo: &Ext, hi: &Ext, trusted: &Option<String>) {
         let a = Itv { lo: ext_itv(&self.cx, lo).lo, hi: ext_itv(&self.cx, hi).hi };
         match target {
@@ -3259,6 +3286,16 @@ impl<'a> An<'a> {
             Opnd::Val(v) => {
                 let cur = self.int_of(target);
                 let proved = cur.within(&a, &self.cx);
+                // an UNPROVED range claim is a trusted launch fact: allowed only on a value computed from launch / hardware inputs (TTMP,
+                // workgroup / work-item ids, kernargs, constants) through simple affine steps. A claim about the kernel's own arithmetic
+                // (variable shifts or masks, min / max, loop variables, loaded data) must be ENFORCED instead (a clamp, a guarded exit) so
+                // the analysis proves it: such a claim hid a mis-mapped tile walk that faulted on the device (GV-ASSUME-COMPUTED)
+                if !proved {
+                    if let Some(why) = self.computed_cone(target, 0) {
+                        let m = format!("stmt {}: assume v{v} in {}{}: a range claim about a COMPUTED value ({why}) is not a launch fact: enforce it (min / max clamp or a guarded exit) so it is proved", self.idx, a.show(), trusted.as_ref().map(|r| format!(" ({r})")).unwrap_or_default());
+                        self.rep.add("GV-ASSUME-COMPUTED", Severity::Error, m);
+                    }
+                }
                 let refined = cur.meet(&a);
                 self.env.insert(*v, AV::Int(refined));
                 self.assumed_vals.insert(*v);
