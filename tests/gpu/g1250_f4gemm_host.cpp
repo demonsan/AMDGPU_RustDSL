@@ -148,12 +148,13 @@ int main(int argc, char** argv) {
     static_assert(sizeof(KA) == 80, "kernarg size");
     // STAMP_DBG=1: a stamped replica variant (kernarg 88: a debug-buffer pointer @80, 16 zeroed dwords the kernel adds counters into);
     // the counters of the FIRST launch are printed after it (`stamp_dbg ...`)
-    struct __attribute__((packed)) KA2 { KA a; void* dbg; } ka2{ka, nullptr};
+    // STAMP_DBG=1: a stamped replica variant adds its counters (u32) into the first 16 dwords of the A buffer (the only pointer it can reach
+    // reliably; kernarg bytes beyond 80 are not delivered with the preload); the host prints the deltas of the FIRST launch (`stamp_dbg ...`)
     const bool stamp_dbg = getenv("STAMP_DBG") != nullptr;
-    void* dDbg = nullptr;
-    if (stamp_dbg) { HC(hipMalloc(&dDbg, 64)); HC(hipMemset(dDbg, 0, 64)); ka2.dbg = dDbg; }
-    size_t ksz = stamp_dbg ? sizeof(ka2) : sizeof(ka);
-    void* cfg[] = {HIP_LAUNCH_PARAM_BUFFER_POINTER, stamp_dbg ? (void*)&ka2 : (void*)&ka, HIP_LAUNCH_PARAM_BUFFER_SIZE, &ksz, HIP_LAUNCH_PARAM_END};
+    uint32_t dbg0[16] = {};
+    if (stamp_dbg) HC(hipMemcpy(dbg0, dA, sizeof dbg0, hipMemcpyDeviceToHost));
+    size_t ksz = sizeof(ka);
+    void* cfg[] = {HIP_LAUNCH_PARAM_BUFFER_POINTER, &ka, HIP_LAUNCH_PARAM_BUFFER_SIZE, &ksz, HIP_LAUNCH_PARAM_END};
 
     hipModule_t mod;
     hipFunction_t f;
@@ -199,9 +200,9 @@ int main(int argc, char** argv) {
     std::printf("output hash %016llx\n", (unsigned long long)dhash);
     if (stamp_dbg) {
         uint32_t c[16];
-        HC(hipMemcpy(c, dDbg, sizeof c, hipMemcpyDeviceToHost));
+        HC(hipMemcpy(c, dA, sizeof c, hipMemcpyDeviceToHost));
         std::printf("stamp_dbg");
-        for (int i = 0; i < 8; ++i) std::printf(" %u", c[i]);
+        for (int i = 0; i < 8; ++i) std::printf(" %u", c[i] - dbg0[i]);
         std::printf("\n");
     }
 
