@@ -204,6 +204,8 @@ pub struct TdmF4Body {
     pub vfour: bool,
     /// `skew`: the B-role waves load the B fragments (and SB) BEFORE the A fragments in every sub-step (the A-role waves A first): the two LDS pipes (waves 0 / 2 and 1 / 3) do not read the same segment in the same phase
     pub skew: bool,
+    /// `ablL` (ENERGY ACCOUNTING ONLY, wrong results): no in-window fragment loads: every sub-step re-reads the first set
+    pub abl_l: bool,
     /// the role of the arm being generated (set by the stage calls; read by the window's item order)
     pub role_b: bool,
     /// `vlite`: the carry of two stages WITHOUT a special edge: the last edge issues the next tile's stages 0 and 1 in its steps 0 and 1, the next tile issues stage 2 after `tensorcnt 1` (the half-0 store retired) and stage 3 after `tensorcnt 2` (half 1 retired) straight before its loop
@@ -1503,7 +1505,7 @@ impl PipeBody for TdmF4Body {
             };
             let mut sp3_items: Vec<(i32, It)> = Vec::new();
             let mut sp3_pds: Vec<(i32, Pend)> = Vec::new();
-            if !sp3_jobs.is_empty() {
+            if !sp3_jobs.is_empty() && !self.abl_l {
                 for &js in &sp3_jobs {
                     for it in items_for(js) {
                         sp3_items.push((js, it));
@@ -1582,7 +1584,9 @@ impl PipeBody for TdmF4Body {
                 let f = finish(b, pd);
                 sp3_ready.push((js, f));
             }
-            if self.sp3 && s + 1 < sh.ks && use_spread {
+            if self.abl_l && self.sp3 && s + 1 < sh.ks && use_spread {
+                spread_next = Some(Frags { fa: cur.fa.clone(), sa: cur.sa.clone(), fb: cur.fb.clone(), sb: cur.sb.clone() });
+            } else if self.sp3 && s + 1 < sh.ks && use_spread {
                 let pos = sp3_ready.iter().position(|(k, _)| *k == s + 1).expect("sp3: the next sub-step's set is loaded");
                 spread_next = Some(sp3_ready.remove(pos).1);
             }

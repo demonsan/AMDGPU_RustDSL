@@ -9,7 +9,7 @@
 #            SHAPES="16384x16384x8192 8192x8192x4096"        # MxNxK, M and N multiples of 256, K a multiple of 1024
 #            SECONDS_RUN=6                                   # sustained duration of every run (>= 5)
 #            ROUNDS=2                                        # alternating rounds (kernels are interleaved inside a round)
-#            KERNELS=( "label|own|<kernel name for `amdc emit`>|<BPRESHUF mode>"      # our kernel, bf16 output, host mode 1 (BPRESHUF=1), 4 (A + B tiles), 5
+#            KERNELS=( "label|own|<kernel name for `amdc emit`>|<BPRESHUF mode>[|<VAR=value for the emit, e.g. AMDC_NO_WMMA_REUSE=1>]"      # our kernel, bf16 output, host mode 1 (BPRESHUF=1), 4 (A + B tiles), 5
 #                      "vendorB|vendorB"  "vendorAB|vendorAB" )                       # the vendor's BpreShuffle / ABpreShuffle 256x256 ps kernel
 # Output:  per run: loaded samples (power >= 2000 W), mean socket power (W), mean GFX clock (mean over the GFX domains of amd-smi), us per launch,
 #          nJ per WMMA (power x us / WMMAs per launch), and the time against the first kernel of the list; raw samples in $W/pw_<label>_<shape>_<round>.txt.
@@ -32,11 +32,11 @@ VD=$BASE/vendor/gfx1250/f4gemm
 declare -A CO KN MODE KIND
 LABELS=()
 for e in "${KERNELS[@]}"; do
-  IFS='|' read -r label kind name mode <<< "$e"
+  IFS='|' read -r label kind name mode eenv <<< "$e"
   LABELS+=("$label"); KIND[$label]=$kind
   case $kind in
     own) KN[$label]=$name; MODE[$label]=${mode:-1}; CO[$label]=$O/en/$label.co
-         $A emit $name --target gfx1250 --backend=own --out $O/en/$label.s > $O/en/$label.log 2>&1 || { echo "EMIT-FAIL $label: $(head -2 $O/en/$label.log | cut -c1-240)"; exit 4; }
+         env ${eenv:-X=1} $A emit $name --target gfx1250 --backend=own --out $O/en/$label.s > $O/en/$label.log 2>&1 || { echo "EMIT-FAIL $label: $(head -2 $O/en/$label.log | cut -c1-240)"; exit 4; }
          $CL -x assembler -target amdgcn-amd-amdhsa -mcpu=gfx1250 -mcode-object-version=6 -o ${CO[$label]} $O/en/$label.s 2>/dev/null || { echo "CLANG-FAIL $label"; exit 5; } ;;
     vendorB)  CO[$label]=$VD/f4gemm_bf16_mxfp4_BpreShuffle_256x256_4x4_ps.co;  KN[$label]=_ZN5aiter44f4gemm_bf16_mxfp4_BpreShuffle_256x256_4x4_psE ;;
     vendorAB) CO[$label]=$VD/f4gemm_bf16_mxfp4_ABpreShuffle_256x256_4x4_ps.co; KN[$label]=_ZN5aiter45f4gemm_bf16_mxfp4_ABpreShuffle_256x256_4x4_psE ;;
