@@ -10,9 +10,11 @@ if [ -n "${CLUSTER:-}" ]; then
 fi
 for a in "$@"; do
   [ -n "$why" ] && break
+  # the vendor persistent cluster GEMM (aiter `*_4x4_ps`: its cluster launch is set by its host, not by metadata)
+  case "$a" in *4x4_ps*) why="$a: the vendor persistent cluster kernel"; break ;; esac
   [ -f "$a" ] || continue
   case "$a" in
-    *.s) n=$(sed -nE 's/^[[:space:]]*\.cluster_workgroups:[[:space:]]*([0-9]+).*/\1/p' "$a" | sort -n | tail -1); [ -n "$n" ] && [ "$n" -gt 1 ] && why="$a: .cluster_workgroups $n" ;;
+    *.s) n=$(sed -nE 's/^[[:space:]]*\.cluster_workgroups:[[:space:]]*([0-9]+).*/\1/p' "$a" | awk 'BEGIN{m=0} {if ($1+0 > m) m = $1+0} END{print m}'); [ -n "$n" ] && [ "$n" -gt 1 ] && why="$a: .cluster_workgroups $n" ;;
     *.co|*.hsaco|*.o)
       n=$(python3 - "$a" <<'PY'
 import sys
