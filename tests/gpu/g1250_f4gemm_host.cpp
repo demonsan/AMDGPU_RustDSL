@@ -152,6 +152,13 @@ int main(int argc, char** argv) {
     } ka{dD, dA, dB, dSA, dSB, (uint32_t)N * 2, (uint32_t)K / 2, (uint32_t)K / 2, (uint32_t)(K / 128 * 4), (uint32_t)(K / 128 * 4),
          (uint32_t)M, (uint32_t)N, (uint32_t)K, persistent ? lgx : 0u, persistent ? lgy : 0u};
     static_assert(sizeof(KA) == 80, "kernarg size");
+    // STAMP_DBG=1: a stamped replica variant (kernarg 88: a debug-buffer pointer @80, 16 zeroed dwords the kernel adds counters into);
+    // the counters of the FIRST launch are printed after it (`stamp_dbg ...`)
+    // STAMP_DBG=1: a stamped replica variant adds its counters (u32) into the first 16 dwords of the A buffer (the only pointer it can reach
+    // reliably; kernarg bytes beyond 80 are not delivered with the preload); the host prints the deltas of the FIRST launch (`stamp_dbg ...`)
+    const bool stamp_dbg = getenv("STAMP_DBG") != nullptr;
+    uint32_t dbg0[16] = {};
+    if (stamp_dbg) HC(hipMemcpy(dbg0, dA, sizeof dbg0, hipMemcpyDeviceToHost));
     size_t ksz = sizeof(ka);
     void* cfg[] = {HIP_LAUNCH_PARAM_BUFFER_POINTER, &ka, HIP_LAUNCH_PARAM_BUFFER_SIZE, &ksz, HIP_LAUNCH_PARAM_END};
 
@@ -197,6 +204,13 @@ int main(int argc, char** argv) {
         dhash = (dhash ^ (x >> 8)) * 1099511628211ull;
     }
     std::printf("output hash %016llx\n", (unsigned long long)dhash);
+    if (stamp_dbg) {
+        uint32_t c[16];
+        HC(hipMemcpy(c, dA, sizeof c, hipMemcpyDeviceToHost));
+        std::printf("stamp_dbg");
+        for (int i = 0; i < 8; ++i) std::printf(" %u", c[i] - dbg0[i]);
+        std::printf("\n");
+    }
 
     // reference on sampled rows (fp32)
     const int cr = std::min(M, envi("CHECK_ROWS", 16));
