@@ -40,6 +40,7 @@ for e in "${KERNELS[@]}"; do
          $CL -x assembler -target amdgcn-amd-amdhsa -mcpu=gfx1250 -mcode-object-version=6 -o ${CO[$label]} $O/en/$label.s 2>/dev/null || { echo "CLANG-FAIL $label"; exit 5; } ;;
     vendorB)  CO[$label]=$VD/f4gemm_bf16_mxfp4_BpreShuffle_256x256_4x4_ps.co;  KN[$label]=_ZN5aiter44f4gemm_bf16_mxfp4_BpreShuffle_256x256_4x4_psE ;;
     vendorAB) CO[$label]=$VD/f4gemm_bf16_mxfp4_ABpreShuffle_256x256_4x4_ps.co; KN[$label]=_ZN5aiter45f4gemm_bf16_mxfp4_ABpreShuffle_256x256_4x4_psE ;;
+    vco)      CO[$label]=$name; KN[$label]=$mode ;;   # any vendor-ABI code object (e.g. a replica built outside the repo): "label|vco|<co path>|<kernel>"
     *) echo "unknown kind $kind"; exit 2 ;;
   esac
 done
