@@ -133,7 +133,13 @@ int main(int argc, char** argv) {
     HC(hipMalloc(&dSA, SAs.size()));
     HC(hipMalloc(&dSB, SBs.size()));
     HC(hipMalloc(&dD, (size_t)M * N * 2));
-    HC(hipMemcpy(dA, A.data(), A.size(), hipMemcpyHostToDevice));
+    // ABpreShuffle kernels (the vendor's A- and B-preshuffled variant): A in the same 16 x 16 byte tiles as B ([tileM, tileK, m, k])
+    const bool a_pre = strstr(argv[2], "ABpreShuffle") != nullptr;
+    std::vector<uint8_t> As(a_pre ? A.size() : 0);
+    if (a_pre)
+        for (int m = 0; m < M; m++)
+            for (int k = 0; k < kp; k++) As[((size_t)(m / 16) * (kp / 16) + k / 16) * 256 + (m % 16) * 16 + k % 16] = A[(size_t)m * kp + k];
+    HC(hipMemcpy(dA, a_pre ? As.data() : A.data(), A.size(), hipMemcpyHostToDevice));
     HC(hipMemcpy(dB, Bs.data(), Bs.size(), hipMemcpyHostToDevice));
     HC(hipMemcpy(dSA, SAs.data(), SAs.size(), hipMemcpyHostToDevice));
     HC(hipMemcpy(dSB, SBs.data(), SBs.size(), hipMemcpyHostToDevice));
