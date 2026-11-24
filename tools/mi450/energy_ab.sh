@@ -1,0 +1,74 @@
+# Sustained power / energy A/B of GEMM kernels at the node's power cap (a mi450-exec payload; Docker flow: the GPU run goes through gpurun).
+#
+# Why: at 16384^2 the MI450 sits at its 2.5 kW socket cap in sustained runs, so time = energy per WMMA / power: a kernel that spends fewer joules per
+# WMMA wins even with more cycles per tile, and 12-launch bursts (the usual timing loop) hide the throttling (the shipped bf16 kernel is 8 - 17 % slower
+# sustained than in bursts, the vendor 1 - 2 %). Sustained numbers are the production truth for big GEMMs.
+#
+# Usage:   mi450-exec.ps1 -Node node3 -Sync -Tag <tag> -Repo <checkout> -TimeoutSec 3000 -GpuTimeoutSec 2600 -PayloadFile tools/mi450/energy_ab.sh
+# Config:  a shell file (default tools/mi450/energy_ab.conf in the synced checkout; override with ENERGY_AB_CONF=<path relative to the checkout>) that sets
+#            SHAPES="16384x16384x8192 8192x8192x4096"        # MxNxK, M and N multiples of 256, K a multiple of 1024
+#            SECONDS_RUN=6                                   # sustained duration of every run (>= 5)
+#            ROUNDS=2                                        # alternating rounds (kernels are interleaved inside a round)
+#            KERNELS=( "label|own|<kernel name for `amdc emit`>|<BPRESHUF mode>"      # our kernel, bf16 output, host mode 1 (BPRESHUF=1), 4 (A + B tiles), 5
+#                      "vendorB|vendorB"  "vendorAB|vendorAB" )                       # the vendor's BpreShuffle / ABpreShuffle 256x256 ps kernel
+# Output:  per run: loaded samples (power >= 2000 W), mean socket power (W), mean GFX clock (mean over the GFX domains of amd-smi), us per launch,
+#          nJ per WMMA (power x us / WMMAs per launch), and the time against the first kernel of the list; raw samples in $W/pw_<label>_<shape>_<round>.txt.
+# Method:  amd-smi metric --power --clock every ~0.3 s while the kernel loops (own_host: iters = SECONDS_RUN / the calibrated us; vendor_host:
+#          MIN_SAMPLE_MS); samples from t0 + 1 s to t1 - 0.5 s with power >= 2000 W; WMMAs per launch = (M / 256) (N / 256) x 8 x 16 x (K / 128).
+set -u
+cd "$SRC"
+CONF=${ENERGY_AB_CONF:-tools/mi450/energy_ab.conf}
+[ -f "$CONF" ] || { echo "no config $CONF"; exit 2; }
+. "$CONF"
+: "${SHAPES:?}" "${KERNELS:?}"
+SECONDS_RUN=${SECONDS_RUN:-6}; ROUNDS=${ROUNDS:-2}
+O="$W/rcbin"; mkdir -p $O/en
+A="$CARGO_TARGET_DIR/release/amdc"; CL=/opt/rocm/llvm/bin/clang
+cargo build --release --bin amdc -j 32 > $W/build.log 2>&1
+H="-x hip -O2 -w --offload-arch=gfx1250 --rocm-path=/opt/rocm -std=c++17 -Itests/gpu -L/opt/rocm/lib -lamdhip64 -Wl,-rpath,/opt/rocm/lib"
+[ -x $O/own_host_d ] && [ $O/own_host_d -nt tests/gpu/g1250_f4own_host.cpp ] || mxbuild /opt/rocm/bin/amdclang++ $H tests/gpu/g1250_f4own_host.cpp -o $O/own_host_d || { echo "HOST-BUILD-FAIL own"; exit 6; }
+[ -x $O/vendor_host_d ] && [ $O/vendor_host_d -nt tests/gpu/g1250_f4gemm_host.cpp ] || mxbuild /opt/rocm/bin/amdclang++ $H tests/gpu/g1250_f4gemm_host.cpp -o $O/vendor_host_d || { echo "HOST-BUILD-FAIL vendor"; exit 6; }
+VD=$BASE/vendor/gfx1250/f4gemm
+declare -A CO KN MODE KIND
+LABELS=()
+for e in "${KERNELS[@]}"; do
+  IFS='|' read -r label kind name mode <<< "$e"
+  LABELS+=("$label"); KIND[$label]=$kind
+  case $kind in
+    own) KN[$label]=$name; MODE[$label]=${mode:-1}; CO[$label]=$O/en/$label.co
+         $A emit $name --target gfx1250 --backend=own --out $O/en/$label.s > $O/en/$label.log 2>&1 || { echo "EMIT-FAIL $label: $(head -2 $O/en/$label.log | cut -c1-240)"; exit 4; }
+         $CL -x assembler -target amdgcn-amd-amdhsa -mcpu=gfx1250 -mcode-object-version=6 -o ${CO[$label]} $O/en/$label.s 2>/dev/null || { echo "CLANG-FAIL $label"; exit 5; } ;;
+    vendorB)  CO[$label]=$VD/f4gemm_bf16_mxfp4_BpreShuffle_256x256_4x4_ps.co;  KN[$label]=_ZN5aiter44f4gemm_bf16_mxfp4_BpreShuffle_256x256_4x4_psE ;;
+    vendorAB) CO[$label]=$VD/f4gemm_bf16_mxfp4_ABpreShuffle_256x256_4x4_ps.co; KN[$label]=_ZN5aiter45f4gemm_bf16_mxfp4_ABpreShuffle_256x256_4x4_psE ;;
+    *) echo "unknown kind $kind"; exit 2 ;;
+  esac
+done
+[ -n "${IDLE_GPU:-}" ] || { echo "NO-IDLE-GPU: refusing to run (no GPU lock held)"; exit 7; }
+G=$IDLE_GPU
+echo "GPU $G $(hostname) $(date +%H:%M:%S); shapes: $SHAPES; ${SECONDS_RUN}s x $ROUNDS rounds"
+own_run() { l=$1; it=$2; gpurun timeout 300 env PROBE_WATCHDOG_S=60 CLUSTER=4,4 SCALE_SHUF=1 OUT_BF16=1 BPRESHUF=${MODE[$l]} CHECK_ROWS=0 SKIPCHECK=1 $O/own_host_d ${CO[$l]} ${KN[$l]} $M $N $K $it 256 256 128 2>&1; }
+vend_run() { l=$1; gpurun timeout 300 env PROBE_WATCHDOG_S=60 SAMPLES=1 MIN_SAMPLE_MS=$((SECONDS_RUN * 1000)) WARMUP=20 $O/vendor_host_d ${CO[$l]} ${KN[$l]} $M $N $K 1 20 60000 2>&1; }
+us_of() { grep -E '^\{"host"' | sed -nE 's/.*"us":([0-9.]+).*/\1/p' | head -1; }
+sampler() { out=$1; while :; do t=$(date +%s.%N); amd-smi metric -g $G --power --clock 2>/dev/null | awk -v t=$t '/SOCKET_POWER/ {p=$2} /CLK:/ && !/MIN_CLK|MAX_CLK/ {c+=$2; n++} END {printf "%s %s %.0f\n", t, p, (n ? c/n : 0)}' >> $out; done; }
+measure() { l=$1; tag=$2; f=$W/pw_${l}_${tag}.txt; : > $f
+  if [ "${KIND[$l]}" = own ]; then us0=$(own_run $l 20 | us_of); it=$(awk -v s=$SECONDS_RUN -v u=${us0:-1000} 'BEGIN{v=int(s*1e6/u); if (v<50) v=50; if (v>400000) v=400000; print v}'); fi
+  sampler $f & SP=$!; sleep 1.0; t0=$(date +%s.%N)
+  if [ "${KIND[$l]}" = own ]; then out=$(own_run $l $it); else out=$(vend_run $l); fi
+  t1=$(date +%s.%N); kill $SP 2>/dev/null; wait $SP 2>/dev/null
+  us=$(echo "$out" | us_of)
+  awk -v a=$t0 -v b=$t1 -v us=${us:-0} -v l=$l -v M=$M -v N=$N -v K=$K -v base=${BASE_US:-0} 'BEGIN{s=0;c=0;n=0} {if ($1 > a + 1.0 && $1 < b - 0.5 && $2 >= 2000) {s += $2; c += $3; n++}}
+    END {if (n && us > 0) {p = s / n; w = (M / 256) * (N / 256) * 8 * 16 * (K / 128); jl = p * us * 1e-6; d = base > 0 ? sprintf("%+.1f %%", (us / base - 1) * 100) : "base"; printf "%-14s %2d samples  %7.1f W  %5.0f MHz  %9.2f us  %7.3f nJ/WMMA  %s\n", l, n, p, c / n, us, jl / w * 1e9, d} else printf "%-14s no usable samples (%d, us %s)\n", l, n, us}' $f
+  LAST_US=$us
+}
+for shape in $SHAPES; do
+  IFS=x read -r M N K <<< "$shape"
+  echo "### $shape: sustained, loaded samples (power >= 2000 W)"
+  for r in $(seq 1 $ROUNDS); do
+    BASE_US=0; first=1
+    for l in "${LABELS[@]}"; do
+      measure $l ${shape}_$r
+      [ $first = 1 ] && { BASE_US=$LAST_US; first=0; }
+    done
+    echo "--"
+  done
+done

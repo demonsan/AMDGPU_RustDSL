@@ -202,6 +202,10 @@ pub struct TdmF4Body {
     pub sp3: bool,
     /// `vfour`: the persistent vloop with ALL FOUR ring stages carried across tiles (the staging is outside the ring: `_vchunk`): the last edge issues the next tile's stages 0 .. 3 (its steps 0 .. 3), no special edge
     pub vfour: bool,
+    /// `skew`: the B-role waves load the B fragments (and SB) BEFORE the A fragments in every sub-step (the A-role waves A first): the two LDS pipes (waves 0 / 2 and 1 / 3) do not read the same segment in the same phase
+    pub skew: bool,
+    /// the role of the arm being generated (set by the stage calls; read by the window's item order)
+    pub role_b: bool,
     /// `vlite`: the carry of two stages WITHOUT a special edge: the last edge issues the next tile's stages 0 and 1 in its steps 0 and 1, the next tile issues stage 2 after `tensorcnt 1` (the half-0 store retired) and stage 3 after `tensorcnt 2` (half 1 retired) straight before its loop
     pub vlite: bool,
     /// wide scale loads: ONE `ds_load_b128` per scale row block at the start of the window returns the scales of all four sub-steps (16 bytes per row = K / 32 for 512 K): 8 - 12 LDS instructions per window instead of 48
@@ -805,6 +809,7 @@ impl PipeBody for TdmF4Body {
     }
 
     fn stage(&mut self, b: &mut FnBuilder, role: Role, key0: &amdgpu_dsl::I32, slot: &SlotIdx) {
+        self.role_b = role == Role::B;
         if self.dov && self.steady {
             if let Some((_, not_first)) = self.first_win {
                 // a later window: the stage goes out now; the first window of the tile: in the middle of the window (see `window`)
@@ -823,6 +828,7 @@ impl PipeBody for TdmF4Body {
     }
 
     fn stage_tile0(&mut self, b: &mut FnBuilder, role: Role, slot: &SlotIdx) {
+        self.role_b = role == Role::B;
         if self.carry {
             if let Some(first) = self.first_tile {
                 b.begin_if(Opnd::Val(first));
@@ -835,6 +841,7 @@ impl PipeBody for TdmF4Body {
     }
 
     fn stage_next_tile(&mut self, b: &mut FnBuilder, role: Role, slot: &SlotIdx) {
+        self.role_b = role == Role::B;
         let n = self.next_orgs.expect("carry: the next tile's origins");
         let saved = (self.a_org, self.b_org, self.sa_org, self.sb_org);
         (self.a_org, self.b_org, self.sa_org, self.sb_org) = (n[0], n[1], n[2], n[3]);
@@ -851,6 +858,7 @@ impl PipeBody for TdmF4Body {
     }
 
     fn stage_prologue_k(&mut self, b: &mut FnBuilder, role: Role, key: &amdgpu_dsl::I32, slot: &SlotIdx) {
+        self.role_b = role == Role::B;
         // multi-stage carry: only the first tile of the loop stages its own prologue, the others find stages 1 .. slots - 2 carried
         if self.carry && self.rcarry {
             if let Some(first) = self.first_tile {
@@ -864,6 +872,7 @@ impl PipeBody for TdmF4Body {
     }
 
     fn stage_next_tile_j(&mut self, b: &mut FnBuilder, role: Role, slot: &SlotIdx, j: u8) {
+        self.role_b = role == Role::B;
         let n = self.next_orgs.expect("carry: the next tile's origins");
         let saved = (self.a_org, self.b_org, self.sa_org, self.sb_org);
         (self.a_org, self.b_org, self.sa_org, self.sb_org) = (n[0], n[1], n[2], n[3]);
@@ -1251,6 +1260,7 @@ impl PipeBody for TdmF4Body {
             psb: Vec<Opnd>,
         }
         let spread_ord = self.spread_ord;
+        let skew_b = self.skew && self.role_b;
         let wmma_order0 = self.wmma_order == 0;
         let items_for = |_s: i32| -> Vec<It> {
             let mut v = Vec::new();
@@ -1271,6 +1281,10 @@ impl PipeBody for TdmF4Body {
             }
             for p in 0..(if row1_c { sh.tn / 2 } else { sh.tn }) {
                 v.push(It::Sb(p));
+            }
+            if skew_b {
+                // B first: the A fragments (tm x 4) and SA (tm) go last
+                v.rotate_left((sh.tm * 4 + sh.tm) as usize);
             }
             if spread_ord && wmma_order0 {
                 // earliest slot (after WMMA index e of the sub-step) at which the load of an item is free of WAR waits: e = last reader of its destination in the previous sub-step + 8 - N
