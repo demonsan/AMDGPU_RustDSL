@@ -40,13 +40,13 @@ pub struct LlvmTools {
 }
 
 impl LlvmTools {
-    /// `ROCM_LLVM_BIN`, else `$ROCM_PATH/llvm/bin`, else the ROCm 7.0.2 install on the node.
+    /// `ROCM_LLVM_BIN`, else `$ROCM_PATH/llvm/bin`, else `/opt/rocm/llvm/bin`.
     pub fn locate() -> LlvmTools {
         if let Ok(p) = std::env::var("ROCM_LLVM_BIN") {
             return LlvmTools { bin: PathBuf::from(p) };
         }
-        // Primary pin: llc built against the ROCm 10.1.0 libLLVM (ROCm 10 ships no llc binary).
-        let pin = Path::new("/shared/user/llvm-tools/rocm-10.1.0/bin");
+        // Default: the llc of the default ROCm install (point `ROCM_LLVM_BIN` at a pinned llc build to reproduce the golden manifests).
+        let pin = Path::new("/opt/rocm/llvm/bin");
         // An explicit ROCM_PATH is honoured; there is deliberately NO silent fallback to another LLVM.
         if let Ok(roc) = std::env::var("ROCM_PATH") {
             return LlvmTools { bin: Path::new(&roc).join("llvm").join("bin") };

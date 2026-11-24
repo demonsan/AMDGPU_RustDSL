@@ -62,7 +62,7 @@ def clang_path():
     p = os.environ.get("AMDGPU_JIT_CLANG")
     if p:
         return p
-    roots = [os.environ.get("ASM_ROC"), os.environ.get("ROCM_PATH"), "/opt/rocm-10.1.0", "/opt/rocm"]
+    roots = [os.environ.get("ASM_ROC"), os.environ.get("ROCM_PATH"), "/opt/rocm", "/opt/rocm"]
     p = _first_existing([os.path.join(r, "llvm", "bin", "clang") for r in roots if r])
     if not p:
         raise CompileError("ROCm clang not found: set AMDGPU_JIT_CLANG")

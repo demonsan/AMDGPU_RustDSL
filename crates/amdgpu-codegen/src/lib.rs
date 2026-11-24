@@ -290,7 +290,7 @@ fn lower_and_allocate_inner(f: &amdgpu_dsl::Function, extra: &[&str], inner_star
         base.reg_hints.pins_v.clear();
         base.reg_hints.pins_s.clear();
     }
-    // (opt-in, gfx1250: `AMDC_COALESCE=1` coalesces the vector copies before scheduling / allocation; node3 paired: correct, neutral to
+    // (opt-in, gfx1250: `AMDC_COALESCE=1` coalesces the vector copies before scheduling / allocation; MI450 node paired: correct, neutral to
     // -1 % (tools/mi450/coalesce_ab.sh), so not the default)
     if !f.exact && crate::target::cur().name == "gfx1250" && std::env::var("AMDC_COALESCE").map_or(false, |v| v == "1") {
         let k = coalesce::run(&mut base);

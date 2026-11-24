@@ -3,7 +3,7 @@
 //! way - is removed. The value-level DCE before allocation cannot see these: a tensor descriptor's group words are first assembled from one
 //! template, then partly rewritten (the kernel prologue of the MXFP4 GEMM wrote 4 x 8 SGPR words twice, and computed an address into them
 //! that the second write discarded). Repeats until nothing changes (removing a write can make its operands' producers dead).
-//! Opt-in (`AMDC_DSE=1`, and `AMDC_TDM_FIRST=1` for `tdm_first`): measured neutral on the MXFP4 GEMM and the MLA (node3, 2026-11-19;
+//! Opt-in (`AMDC_DSE=1`, and `AMDC_TDM_FIRST=1` for `tdm_first`): measured neutral on the MXFP4 GEMM and the MLA (MI450 node, 2026-11-19;
 //! the prologue 159 -> 106 instructions before the first tensor load).
 
 use crate::mir::*;

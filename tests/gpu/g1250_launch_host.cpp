@@ -1,5 +1,5 @@
 // Generic, hang-safe launcher for a gfx1250 code object (replica harness; docs/exact-mode.md). It launches ONE kernel with a kernarg blob and a
-// launch spec and refuses anything the spec does not pin down. Rules (MI450 hang hazards; reference notes mi400 async-multicast / barriers pages):
+// launch spec and refuses anything the spec does not pin down. Rules (MI450 hang hazards):
 //   - a kernel that needs a cluster (cluster barriers, cluster ids, TDM cluster loads) is launched ONLY with the cluster dims it was built for;
 //     the caller (tools/g1250_launch.py) decides that from the code; this host refuses cluster dims that do not divide the grid;
 //   - the kernarg blob size must equal the code object's kernarg segment size (passed in by the caller, read from the metadata);

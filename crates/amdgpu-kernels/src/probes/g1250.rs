@@ -1011,7 +1011,7 @@ pub fn probe_g1250_mcast_scan(name: &str, mask: u16) -> Function {
     f
 }
 
-/// Evidence about per-wave TDM ordering (a store then a load into the same LDS bytes, no wait; node3 2026-11-23: NOT ordered under load, see tools/mi450/tdm_sl_probe.sh): each of the 4 waves of a workgroup loads its 4 KiB tile of `a` into its own
+/// Evidence about per-wave TDM ordering (a store then a load into the same LDS bytes, no wait; MI450 node 2026-11-23: NOT ordered under load, see tools/mi450/tdm_sl_probe.sh): each of the 4 waves of a workgroup loads its 4 KiB tile of `a` into its own
 /// LDS slice, waits, stores the slice to `dst` with a tensor store and IMMEDIATELY loads its tile of `b` into the same slice (no wait between the
 /// store and the load: only per-wave in-order TDM processing keeps the store reading `a`'s data), then waits; `REPS` times. The host checks
 /// that every stored block holds `a`'s tile (a block holding `b`'s data = the load overwrote the slice before the store read it).

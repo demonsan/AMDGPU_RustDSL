@@ -167,10 +167,10 @@ fn f32_of(b: &mut FnBuilder, v: ValueId) -> ValueId {
     b.let_(Op::BitcastF32(Opnd::Val(v)))
 }
 
-/// VOPD dual issue for the shipped kernels (lowering token `vopd`; measured on node3 2026-11-20: `_ws` -1.3 .. -4.9 % per shape, every shape
+/// VOPD dual issue for the shipped kernels (lowering token `vopd`; measured on MI450 node 2026-11-20: `_ws` -1.3 .. -4.9 % per shape, every shape
 /// MLA_OK)
 /// expert scheduling mode 2 (the `mode2` lowering token): the scheduler owns the VALU dependency waits (s_wait_alu), checked on the final
-/// text by G5 (GV-1250-MODE2-WAIT); node3: `_ws` -1 .. -3 %, `_ws2` -1 %, `_ws4` -0.5 %, bit-identical outputs
+/// text by G5 (GV-1250-MODE2-WAIT); MI450 node: `_ws` -1 .. -3 %, `_ws2` -1 %, `_ws4` -0.5 %, bit-identical outputs
 fn with_mode2(mut f: Function) -> Function {
     f.lower_opts.push("mode2".into());
     // fragment loads into the least recently freed registers (fewer mode-2 WAR waits on WMMA operands; 1 wave / SIMD: the whole file is free): -1 .. -4 %
@@ -374,7 +374,7 @@ pub fn mla_g1250_qh16_wsx1() -> Function {
 /// `_ws` with every wave taking every page and owning 128 of the V dims (S computed by all four): a 4x shorter PV chain per page, for
 /// sequences with few pages.
 pub fn mla_g1250_qh16_ws4() -> Function {
-    // (2026-11-21: the direct bf16-store ending of `_ws4D`: no cross-wave step; -5 .. -8 % at 1 .. 4 pages on node3)
+    // (2026-11-21: the direct bf16-store ending of `_ws4D`: no cross-wave step; -5 .. -8 % at 1 .. 4 pages on MI450 node)
     // (2026-11-21: direct stores packed to 8 bytes by an in-quad transpose: bits 34, 35)
     with_mode2(with_vopd(mla_ws_with("mla_g1250_qh16_ws4", false, 64 | 256 | 4096 | 65536 | 536870912 | 1073741824 | (1u64 << 34) | (1u64 << 35) | 1048576 | (1u64 << 53), false)))
 }
@@ -1933,7 +1933,7 @@ fn mla_ws_with(name: &str, dsplit: bool, branchless: u64, pipe: bool) -> Functio
         return b.finish();
     }
     let t0 = SlotIdx::new(Opnd::I32(0), Opnd::I32(0));
-    // (measured slower than the merge path below on node3 - 5.1 vs 4.3 us at 1 x 64 - and kept off: bit 15 set in `_ws4`)
+    // (measured slower than the merge path below on MI450 node - 5.1 vs 4.3 us at 1 x 64 - and kept off: bit 15 set in `_ws4`)
     if dg == 4 && !split && !tstamp && branchless & 32768 == 0 {
         // every wave saw every page: its O (128 dims) is complete and its max / sums are the work-group's. No cross-wave merge: the
         // row sum of head m = the two lane halves' partials (v_permlane16_swap), 1 / L of row 8 g + r by v_readlane, then the scaled O through

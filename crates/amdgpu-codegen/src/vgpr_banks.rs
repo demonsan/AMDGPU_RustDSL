@@ -1,5 +1,4 @@
-//! Static VGPR read-bank report for gfx1250 code (the final instruction text). Model (the MI400 register file as the team measured /
-//! documented it): the VGPRs live in 8 RAMs round-robin (register % 8; a 256-register window adds a multiple of 8, so the low number the
+//! Static VGPR read-bank report for gfx1250 code (the final instruction text). Model (the gfx1250 register file as measured on hardware): the VGPRs live in 8 RAMs round-robin (register % 8; a 256-register window adds a multiple of 8, so the low number the
 //! text shows has the same RAM), one read per RAM per cycle; a VALU instruction whose distinct VGPR sources need k reads from the busiest
 //! RAM spends k - 1 extra read cycles. Reads served without a RAM access: a source in the wave's 4-entry source cache (the last four
 //! distinct VGPRs read; LRU; cleared by an EXEC write or a readlane / writelane) and a source written by one of the previous 4 VALU

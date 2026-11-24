@@ -1,5 +1,5 @@
 //! Kernel selection for the gfx1250 MXFP4 GEMM (C[M][N] f32 = A[M][K] x B[N][K]^T, fp4 operands with E8M0 block-32 scales) from the output / K shape.
-//! The rules are the measured dispatch table of docs/mxfp4-gemm-gfx1250-plan.md (node3, 2026-11-20 .. 22, paired against the vendor f4gemm); every choice
+//! The rules are the measured dispatch table of docs/mxfp4-gemm-gfx1250-plan.md (MI450 node, 2026-11-20 .. 22, paired against the vendor f4gemm); every choice
 //! names a kernel that satisfies its own launch contract for the shape (tile divisibility, the cluster grid, K slots), so a host following `choose` never
 //! trips a LAUNCH-REFUSED.
 //!
@@ -38,22 +38,22 @@ const M4_BF16: &str = "gemm_g1250_tdm_stage_f4_256x256_ks4_s2_epit_roles_c4x4_lo
 /// the bf16-output persistent kernels (swap, B pre-shuffled, 128-column staging chunks with the diagonal lane rotation): the multi-tile shapes, natural / vendor scale layout
 const PCC_BF16: &str = "gemm_g1250_tdm_stage_f4_256x256_ks4_s2_epit_roles_c4x4_lock_persist_carry_bf16_cw128_diag";
 const PCC_BF16_S: &str = "gemm_g1250_tdm_stage_f4_256x256_ks4_s2_epit_roles_c4x4_lock_persist_carry_bf16_cw128_diag_sshuf_row1";
-/// the same with the epilogue staged and stored in two pipelined 64-row halves: K = 2048 (4 windows per tile, the epilogue is the larger part of the tile): node3 quiet, min of 10: 8192^2 31.98 vs 33.32 us (-4.0 %), 16384^2 125.74 vs 127.74 (-1.6 %), 8192 x 16384 62.44 vs 64.85 (-3.7 %), 16384 x 8192 62.26 vs 65.08 (-4.3 %); at K >= 3072 it is 1 - 3 % SLOWER
+/// the same with the epilogue staged and stored in two pipelined 64-row halves: K = 2048 (4 windows per tile, the epilogue is the larger part of the tile): MI450 node quiet, min of 10: 8192^2 31.98 vs 33.32 us (-4.0 %), 16384^2 125.74 vs 127.74 (-1.6 %), 8192 x 16384 62.44 vs 64.85 (-3.7 %), 16384 x 8192 62.26 vs 65.08 (-4.3 %); at K >= 3072 it is 1 - 3 % SLOWER
 /// K >= 4096: the vendor-pattern window (loads interleaved with the WMMAs, per-slot address registers, split cluster barrier, VGPR-window grouping) in the relaxed scheduling mode 2 (backend's verified plan):
-/// node3 quiet, 2026-11-23, min of 8 alternating reps, bit-exact: f32 8192^2 x 4096 58.54 -> 56.06 us (-4.2 %), 8192^3 100.71 -> 97.23 (-3.5 %), 16384^2 x 4096 228.82 -> 218.73 (-4.4 %), x 8192 438.15 -> 415.32 (-5.2 %); bf16 8192^2 x 4096 52.13 -> 50.96 (-2.2 %), 8192^3 95.00 -> 93.32 (-1.8 %), 16384^2 x 4096 207.80 -> 199.62 (-3.9 %), x 8192 409.83 -> 391.29 (-4.5 %). At K = 2048 it is neutral (f32 -0 .. -1.4 %, bf16 -0.4 .. -1.6 %: the shipped kernels stay), K in (2048, 4096) is not measured.
+/// MI450 node quiet, 2026-11-23, min of 8 alternating reps, bit-exact: f32 8192^2 x 4096 58.54 -> 56.06 us (-4.2 %), 8192^3 100.71 -> 97.23 (-3.5 %), 16384^2 x 4096 228.82 -> 218.73 (-4.4 %), x 8192 438.15 -> 415.32 (-5.2 %); bf16 8192^2 x 4096 52.13 -> 50.96 (-2.2 %), 8192^3 95.00 -> 93.32 (-1.8 %), 16384^2 x 4096 207.80 -> 199.62 (-3.9 %), x 8192 409.83 -> 391.29 (-4.5 %). At K = 2048 it is neutral (f32 -0 .. -1.4 %, bf16 -0.4 .. -1.6 %: the shipped kernels stay), K in (2048, 4096) is not measured.
 const PCC_S_V2: &str = "gemm_g1250_tdm_stage_f4_256x256_ks4_s2_epit_roles_c4x4_lock_persist_carry_sshuf_row1_static_spread_split_mode2_msbg";
 const PCC_BF16_S_V2: &str = "gemm_g1250_tdm_stage_f4_256x256_ks4_s2_epit_roles_c4x4_lock_persist_carry_bf16_cw128_diag_sshuf_row1_static_spread_split_mode2_msbg";
 /// The vendor's bf16 staging (decoded from its epilogue): rows of 272 bytes (256 + 16 of padding: conflict-free `ds_store_b128` with one base register, no rotation VALU), the wave tile staged and stored in two 64-row halves, each
-/// stored by a tensor store whose TILE is 272 bytes wide over a TENSOR extent of 256 bytes (the store reads the LDS rows at the 272-byte pitch, the hardware drops the 16 bytes beyond the extent), on top of the window kernel: node3 quiet, min of 8,
+/// stored by a tensor store whose TILE is 272 bytes wide over a TENSOR extent of 256 bytes (the store reads the LDS rows at the 272-byte pitch, the hardware drops the 16 bytes beyond the extent), on top of the window kernel: MI450 node quiet, min of 8,
 /// bit-exact: 8192^2 x 2048 32.27 -> 31.74 us, x 4096 51.27 -> 49.68, 8192^3 93.87 -> 92.25, 16384^2 x 2048 126.10 -> 122.46, x 4096 200.28 -> 197.09, x 8192 392.42 -> 387.41 (-1.3 .. -3.1 % against the shipped hv / window kernels).
 const PCC_BF16_P_S: &str = "gemm_g1250_tdm_stage_f4_256x256_ks4_s2_epit_roles_c4x4_lock_persist_carry_bf16_cw128_pad272_sshuf_row1_static_spread_split_mode2_msbg";
 /// the same with three live fragment sets in the spread window (`sp3`: no `s_wait_alu` WAR waits), the wave order transposed (`wo2`) and the A ring starting at 30,720 (`sega`: its two row halves in different 64 KiB LDS segments): LDS 325,632 B.
 /// At the power cap (2.5 kW, sustained >= 6 s: tools/mi450/energy_ab.sh) the kernel is energy bound and wins 7 - 9 % over `PCC_BF16_P_S` everywhere in the persistent bf16 domain (us, shipped -> this (vendor B)): 8192^2 x K 2048 35.4 -> 33.0 (34.1), 3072 46.8 -> 43.5 (44.0), 4096 58.0 -> 53.4 (52.1), 6144 80.9 -> 74.4 (73.2), 8192 104.2 -> 94.4 (90.4); 16384 x 8192 x 8192 210.2 -> 194.0 (174.4); 16384^2 x 2048 141.1 -> 130.1 (131.5), 3072 186.3 -> 171.8 (163.0), 4096 232.4 -> 213.2 (195.4), 6144 325.5 -> 302.2 (274.6), 8192 422 -> 394.9 (346.4), 12288 613.7 -> 572.9 (528.9), 16384 814.2 -> 757.8 (678.6); bit-exact on 17 shapes. 12-launch bursts hide it (and show +3 % at 8192^2 x 4096 / 16384^2 x 4096): the shipped kernel loses 8 - 17 % to throttling sustained, the vendor 1 - 2 %.
 const PCC_BF16_P_S3: &str = "gemm_g1250_tdm_stage_f4_256x256_ks4_s2_epit_roles_c4x4_lock_persist_carry_bf16_cw128_pad272_sshuf_row1_static_spread_split_mode2_msbg_sp3_wo2_sega";
-/// `PCC_BF16_P_S3` with the activation ring loaded by two HALF-ROW TDMs (128-byte requests: the vendor's A-operand request shape; `hreqb`): sustained (node3 / node2 docker, >= 5 s, 2 rounds, us plain -> this): 4096^2 x 8192 26.3 -> 23.6
+/// `PCC_BF16_P_S3` with the activation ring loaded by two HALF-ROW TDMs (128-byte requests: the vendor's A-operand request shape; `hreqb`): sustained (MI450 node / MI450 node docker, >= 5 s, 2 rounds, us plain -> this): 4096^2 x 8192 26.3 -> 23.6
 /// (-10 %), x 4096 14.4 -> 13.7 (-4.7 %); 2048 x 8192 x 8192 26.2 -> 23.8 (-9 %); 8192 x 2048 x 8192 26.3 -> 23.6 (-10 %), x 4096 14.4 -> 13.7 (-4.5 %); 4096 x 8192 x 8192 47.95 -> 46.6 (-2.9 %); 8192^3 99.5 -> 94.2 (-5 %);
 /// it loses at many tiles per CU and long K (16384 x 8192 x 8192 +1.2 %, 16384^2 x 8192 +3.5 %, x 12288 +5 %, 8192^2 x 16384 +8.4 %) and is neutral at K <= 6144: used only where it wins; bit-exact on 9 shapes.
-#[allow(dead_code)]   // OUT of the dispatch (a PMC pass hung it at 16384^2 x 8192 on node2; root cause open): exp-only as `exp_<name>`
+#[allow(dead_code)]   // OUT of the dispatch (a PMC pass hung it at 16384^2 x 8192 on MI450 node; root cause open): exp-only as `exp_<name>`
 const PCC_BF16_P_S3H: &str = "gemm_g1250_tdm_stage_f4_256x256_ks4_s2_epit_roles_c4x4_lock_persist_carry_bf16_cw128_pad272_sshuf_row1_static_spread_split_mode2_msbg_sp3_wo2_sega_hreqb";
 const PCC_BF16_HV_S: &str = "gemm_g1250_tdm_stage_f4_256x256_ks4_s2_epit_roles_c4x4_lock_persist_carry_bf16_cw128_diag_hv_sshuf_row1";
 
@@ -68,7 +68,7 @@ pub fn choose_shuffled(m: i64, n: i64, k: i64) -> Option<F4Choice> {
     } else if c.kernel == M4 {
         M4_S
     } else if c.kernel == D && k >= 4096 && m % 1024 == 0 && n % 1024 == 0 && (144..=256).contains(&((m / 256) * (n / 256))) {
-        // 144 .. 256 tiles on a 4 x 4 grid with many K iterations: the one-tile multicast kernel on shuffled scales beats the non-cluster kernel by 3 - 4 % (node4 3072^2: K 4096 13.1 vs 13.7 us, K 8192 21.5 vs 22.1)
+        // 144 .. 256 tiles on a 4 x 4 grid with many K iterations: the one-tile multicast kernel on shuffled scales beats the non-cluster kernel by 3 - 4 % (MI450 node 3072^2: K 4096 13.1 vs 13.7 us, K 8192 21.5 vs 22.1)
         M4_S
     } else {
         return Some(c);
@@ -79,12 +79,12 @@ pub fn choose_shuffled(m: i64, n: i64, k: i64) -> Option<F4Choice> {
 /// bf16 output on the vendor`s scale layout (host `OUT_BF16=1 BPRESHUF=1 SCALE_SHUF=1 CLUSTER=4,4`): the bf16 single-tile kernel with shuffled scales (4096^2 x 2048 9.38 -> 8.83 us, 3072^2 x 2048 8.55 -> 8.11), else `choose_shuffled`.
 pub fn choose_bf16_shuffled(m: i64, n: i64, k: i64) -> Option<F4Choice> {
     // exactly one 256 x 256 tile per CU (256 tiles) on the persistent grid the carry kernel accepts (K a multiple of 1024, >= 2048, 256 workgroups = TX x GYS): the energy-lean persistent kernel beats the
-    // single-tile kernel SUSTAINED (node3 docker, >= 5 s per run, 2.5 kW cap, us M4-S -> P_S3 (vendor): 4096^2 x K 2048 9.55 -> 9.0 (8.8), 3072 12.5 -> 11.5 (11.1), 4096 15.4 -> 14.0 (12.8), 6144 21.6 -> 19.1 (17.7),
+    // single-tile kernel SUSTAINED (MI450 node docker, >= 5 s per run, 2.5 kW cap, us M4-S -> P_S3 (vendor): 4096^2 x K 2048 9.55 -> 9.0 (8.8), 3072 12.5 -> 11.5 (11.1), 4096 15.4 -> 14.0 (12.8), 6144 21.6 -> 19.1 (17.7),
     // 2048 x 8192 x 4096 15.3 -> 13.9, 8192 x 2048 x 4096 15.5 -> 13.9, 2048 x 8192 x 8192 27.5 -> 24.0 (21.9): -6 .. -13 %)
     if m > 0 && n > 0 && m % 256 == 0 && n % 256 == 0 && (m / 256) % 4 == 0 && (n / 256) % 4 == 0 && (m / 256) * (n / 256) == 256 && k % 1024 == 0 && k >= 2048 && k <= 8192 {
         let tx = n / 256;
         if 256 % tx == 0 && (256 / tx) % 4 == 0 && (m / 256) % (256 / tx) == 0 {
-            // (`PCC_BF16_P_S3H` wins 3 - 10 % here sustained but is OUT of the dispatch: a PMC pass hung it at 16384^2 x 8192 on node2, root cause open)
+            // (`PCC_BF16_P_S3H` wins 3 - 10 % here sustained but is OUT of the dispatch: a PMC pass hung it at 16384^2 x 8192 on MI450 node, root cause open)
             return Some(F4Choice { kernel: PCC_BF16_P_S3, block: (256, 256, 128), cluster: Some((4, 4)), persistent: true, out_bf16: true, b_preshuffle: 1, scale_shuffle: true });
         }
     }
@@ -100,7 +100,7 @@ pub fn choose_bf16_shuffled(m: i64, n: i64, k: i64) -> Option<F4Choice> {
 }
 
 /// bf16 output (the vendor`s output type; the host passes `OUT_BF16=1` and B pre-shuffled, `BPRESHUF=1`, `CLUSTER=4,4`): where it wins over every f32 kernel. The drain of a tile`s f32 C is HBM-write bound when all
-/// CUs finish together (one tile per CU), so halving the bytes pays for the longer staging: 256 x 256 tiles in 144 .. 256 on a 4 x 4 grid, K <= 8192 (node3: 4096^2 x 1024 6.35 us = 0.97 x the vendor, f32 8.7 - 9.4; node4: 4096^2 x K4096 13.2 vs f32 PCC-S 14.6 - 15.1, K 8192 22.4 vs 23.6;
+/// CUs finish together (one tile per CU), so halving the bytes pays for the longer staging: 256 x 256 tiles in 144 .. 256 on a 4 x 4 grid, K <= 8192 (MI450 node: 4096^2 x 1024 6.35 us = 0.97 x the vendor, f32 8.7 - 9.4; MI450 node: 4096^2 x K4096 13.2 vs f32 PCC-S 14.6 - 15.1, K 8192 22.4 vs 23.6;
 /// 3072^2 x 2048 8.5 vs 9.2); everything else falls back to the f32 table (`choose`), whose kernels stay faster at more tiles per CU (the drain overlaps the next tile there).
 pub fn choose_bf16(m: i64, n: i64, k: i64) -> Option<F4Choice> {
     if k % 512 != 0 || m <= 0 || n <= 0 {
@@ -114,7 +114,7 @@ pub fn choose_bf16(m: i64, n: i64, k: i64) -> Option<F4Choice> {
     }
     let c = choose(m, n, k)?;
     if c.kernel == PCC {
-        // multi-tile shapes: the persistent bf16 kernel with the conflict-free (diagonal) staging (node3, quiet GPU, 2026-11-23, min of 10: 8192^2 x 4096 55.3 us natural scales / 51.6 on the vendor scale layout vs the
+        // multi-tile shapes: the persistent bf16 kernel with the conflict-free (diagonal) staging (MI450 node, quiet GPU, 2026-11-23, min of 10: 8192^2 x 4096 55.3 us natural scales / 51.6 on the vendor scale layout vs the
         // f32 PCC-S 58.7 and the vendor 51.6; 8192^3 101.8 / 95.2 vs 100.7 f32 and 88.6 vendor): the output bytes are the vendor`s and the staging no longer costs more than the f32 drain
         return Some(F4Choice { kernel: PCC_BF16, out_bf16: true, b_preshuffle: 1, ..c });
     }
@@ -154,7 +154,7 @@ pub fn choose(m: i64, n: i64, k: i64) -> Option<F4Choice> {
 
 /// The skinny-M (decode) kernels: the activation rows M (<= 128) are padded to a multiple of 64 (`skinny_m_pad`: the A and A-scale buffers hold that many rows, rows >= M of C are undefined), the
 /// weights N x K (K a multiple of 512) are streamed once by tiles of 32 / 64 weight rows, bf16 output, natural layouts, no cluster, no persistent grid. `None` = the vendor kernel is as good or better
-/// (node2, 2026-11-22, paired, bit-exact; the table is in docs/mxfp4-gemm-gfx1250-plan.md): M <= 64 wins everywhere measured except N >= 24576 with K > 2048 (36864 x 7168: 1.6 x); 64 < M <= 128 wins
+/// (MI450 node, 2026-11-22, paired, bit-exact; the table is in docs/mxfp4-gemm-gfx1250-plan.md): M <= 64 wins everywhere measured except N >= 24576 with K > 2048 (36864 x 7168: 1.6 x); 64 < M <= 128 wins
 /// only for N <= 8192 (N = 16384 squares: 1.5 x, N >= 24576: 1.0 - 2.7 x).
 /// SAFETY: the vendor `f4gemm` 256 x 256 persistent kernel must NEVER be used at K <= 512 (backend's path-sensitive barrier-count proof: with a single K iteration the vendor kernel leaves a cluster barrier
 /// waiting for workgroups that never signal it: a cluster hang). Every dispatch function therefore keeps our own kernel as the answer at K <= 512 even where the vendor would be faster (a `None` from a
@@ -251,7 +251,7 @@ mod tests {
     assert_eq!(choose_bf16_shuffled(16384, 16384, 6144).unwrap().kernel, PCC_BF16_P_S3);
     assert_eq!(choose_bf16_shuffled(16384, 16384, 4096).unwrap().kernel, PCC_BF16_P_S3);   // sustained -8.3 % (bursts +2.9 %)
     assert_eq!(choose_bf16_shuffled(16384, 8192, 8192).unwrap().kernel, PCC_BF16_P_S3);   // sustained -7.7 %
-        assert_eq!(choose_bf16_shuffled(8192, 8192, 3072).unwrap().kernel, PCC_BF16_P_S3);   // K = 3072: 42.15 -> 40.89 us at 8192^2, 166.97 -> 162.06 at 16384^2 (-3.0 %, node3 quiet, bit-exact)
+        assert_eq!(choose_bf16_shuffled(8192, 8192, 3072).unwrap().kernel, PCC_BF16_P_S3);   // K = 3072: 42.15 -> 40.89 us at 8192^2, 166.97 -> 162.06 at 16384^2 (-3.0 %, MI450 node quiet, bit-exact)
         {
             let c = choose_bf16_shuffled(8192, 8192, 8192).unwrap();
             assert!(c.out_bf16 && c.b_preshuffle == 1 && c.scale_shuffle && c.persistent && c.cluster == Some((4, 4)));

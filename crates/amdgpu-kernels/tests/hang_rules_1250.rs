@@ -1245,7 +1245,7 @@ fn pos_setreg_msb() {
     asm_positive(&inject("tensor_load_to_lds", &["s_setreg_imm32_b32 hwreg(HW_REG_WAVE_MODE, 25, 1), 1", "s_nop 0", "s_set_vgpr_msb 0x1"]));
 }
 
-// GV-1250-BR-SCC (the node2 deadlock of 2026-11-23: the leader-only `ifskip` cluster signal branched on a stale SCC)
+// GV-1250-BR-SCC (the MI450 node deadlock of 2026-11-23: the leader-only `ifskip` cluster signal branched on a stale SCC)
 
 #[test]
 fn mut_br_scc() {

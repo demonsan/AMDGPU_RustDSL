@@ -4,13 +4,13 @@
 set -uo pipefail
 . "$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)/tools/gpu_guard.sh"   # GPU tests only on GPUs 0-3
 REPO="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
-ROC="${ROCM_PATH:-/opt/rocm-7.0.2}"
+ROC="${ROCM_PATH:-/opt/rocm}"
 REF_CO="${REF_CO:?set REF_CO to the vendor fwd_hd128_mxfp8.co}"
 OUR_KERNEL="${OUR_KERNEL:-fmha_fwd_hd128_mxfp8_v3_t128}"
 cd "$REPO"; mkdir -p build
 build_one() { # kernel, out.co
     bash tools/container/cargo.sh run -q --bin amdc -- emit "$1" --backend "${BACKEND:-auto}" ${AMDC_EXTRA_FLAGS:-} --out "/work/build/$1.s" >/dev/null 2>&1
-    "${ASM_ROC:-/opt/rocm-10.1.0}/llvm/bin/clang" -x assembler -target amdgcn-amd-amdhsa -mcpu=gfx950 -mcode-object-version=6 \
+    "${ASM_ROC:-/opt/rocm}/llvm/bin/clang" -x assembler -target amdgcn-amd-amdhsa -mcpu=gfx950 -mcode-object-version=6 \
         -o "$2" "build/$1.s"
 }
 # OUR_KERNEL=fmha_fwd_hd128_mxfp8_auto: _vs128 + _t128, ref_host picks the tiling per shape (see run_ref.sh)
