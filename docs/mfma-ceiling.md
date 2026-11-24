@@ -1,6 +1,6 @@
 # MFMA per-instruction ceiling on a loaded MI355X (gfx950)
 
-Probe: `tools/mfma_ceiling.sh` (`tools/mfma_ceiling.py` generates 24 kernels, `tests/gpu/mfma_ceiling_host.cpp` runs them). Each wave times its own loop with `s_memtime` (core-clock ticks) and `s_memrealtime` (100 MHz), so cycles per MFMA and the **effective clock** come from inside the kernel, not from an assumed 2.4 GHz. 32 independent `v_mfma_scale_f32_16x16x128_f8f6f4` per iteration over 16 accumulators (4 A fragments x 4 B fragments, same A for 4 MFMAs, B varying), 4 waves per workgroup, one workgroup per CU. GPU 4 of mi355-gpu-53, ROCm 7.0.2 runtime, 2026-11-04.
+Probe: `tools/mfma_ceiling.sh` (`tools/mfma_ceiling.py` generates 24 kernels, `tests/gpu/mfma_ceiling_host.cpp` runs them). Each wave times its own loop with `s_memtime` (core-clock ticks) and `s_memrealtime` (100 MHz), so cycles per MFMA and the **effective clock** come from inside the kernel, not from an assumed 2.4 GHz. 32 independent `v_mfma_scale_f32_16x16x128_f8f6f4` per iteration over 16 accumulators (4 A fragments x 4 B fragments, same A for 4 MFMAs, B varying), 4 waves per workgroup, one workgroup per CU. GPU 4 of an MI355 node, ROCm 7.0.2 runtime, 2026-11-04.
 
 ## Results
 

@@ -12,14 +12,14 @@ pre-emit compiler tests? Evidence grades: **Verified** (measured here), **Experi
 
 ## 1. Pin and test infrastructure (Verified)
 
-* Pin: ROCm 10.1.0 (`/opt/rocm-10.1.0`, ROCm/llvm-project `d6f6cb691863e9258034ab48c1dfce21689d5606`,
+* Pin: ROCm 10.1.0 (`<rocm-install>`, ROCm/llvm-project `d6f6cb691863e9258034ab48c1dfce21689d5606`,
   `AMD LLVM version 24.0.0git`). Recorded in `backend.lock` (dialect `llvm24`); the previous pin (ROCm 7.0.2, `llvm20`) in `backend.llvm20.lock`.
   Both dialects live in the tree (`backend/llvm20.*`, `backend/llvm24.*`), selected by the probed `llc --version` (override `AMDC_DIALECT`).
 * ROCm 10.0.0 / 10.1.0 / 10.1.0-20260902 ship **no `llc`** (only `libLLVM.so`, FileCheck, not, count, split-file, opt, llvm-mc, ...) and no llvm-lit.
   `tools/llvm_build_llc.sh <rocm> <llvm-project> <out>` compiles `llvm/tools/llc/{llc,NewPMDriver}.cpp` of the SAME commit against the installed headers and links
-  the installed `libLLVM.so`: 2 TUs, seconds. Result: `/shared/user/llvm-tools/rocm-10.1.0/bin` (llc + symlinks to all ROCm 10.1 tools); this is the default tool dir of `amdc`.
+  the installed `libLLVM.so`: 2 TUs, seconds. Result: `<shared-workdir>/llvm-tools/rocm-10.1.0/bin` (llc + symlinks to all ROCm 10.1 tools); this is the default tool dir of `amdc`.
 * Sources: `git init; git remote add origin https://github.com/ROCm/llvm-project.git; git fetch --depth 1 origin <sha>`, sparse checkout `/llvm/ /cmake/ /third-party/ /libc/`
-  into `/shared/user/llvm-src/rocm-10.1.0`.
+  into `<shared-workdir>/llvm-src/rocm-10.1.0`.
 * lit: `cmake -G Ninja llvm -DLLVM_TARGETS_TO_BUILD="AMDGPU;X86" -DLLVM_INCLUDE_TESTS=ON -DLLVM_ENABLE_ASSERTIONS=OFF` (configure only, nothing built) in
   `.../llvm-src/build-rocm-10.1.0` generates `test/lit.site.cfg.py`; `llvm_tools_dir` is patched to the tool dir above and `llvm_shlib_dir` to `<rocm>/lib/llvm/lib`.
   Run: `python3 llvm/utils/lit/lit.py -j8 -q -o res.json <build>/test/CodeGen/AMDGPU` (no psutil => no `--timeout`).
@@ -27,7 +27,7 @@ pre-emit compiler tests? Evidence grades: **Verified** (measured here), **Experi
 
 ### Baseline of the pinned LLVM itself (test/CodeGen/AMDGPU, 4996 tests, 78 s with 8 workers) - Verified
 PASS 4923, UNSUPPORTED 64 (non-assert build), XFAIL 7, FAIL 2 (`amdgpu-llvm-debuginfo-analyzer.ll`: needs a tool we do not have; `lto-lower-module-lds.ll`), both unrelated to the tail.
-Raw results: `/shared/user/llvm-src/results/baseline-10.1.0.json`.
+Raw results: `<shared-workdir>/llvm-src/results/baseline-10.1.0.json`.
 
 ## 2. Definition of conformance
 
@@ -100,7 +100,7 @@ our rows are the gfx950 forms that the pinned llc accepts, validated by the opco
 
 ## 6. Reproduce
 ```
-bash tools/llvm_build_llc.sh /opt/rocm-10.1.0 <llvm-project checkout> <tools dir>     # llc for ROCm 10
+bash tools/llvm_build_llc.sh <rocm-install> <llvm-project checkout> <tools dir>     # llc for ROCm 10
 # sparse checkout + cmake configure + lit.site.cfg.py patch: section 1
 bash tools/container/cargo.sh build --bin amdc   # with AMD_ROCM_MOUNT / AMD_LLVM_BIN as in section 1
 bash tools/llvm_conformance.sh [lit|census|table|idem|all]     # env: LLVM_SRC LLVM_BUILD LLVM_TOOLS LLVM_ROCM AMDC WORK
@@ -143,4 +143,4 @@ Opcode table vs LLVM MIR: 4405 exact, 453 implicit-operand differences, 154 expl
 
 **What stays unsatisfiable by definition:** pre-RA MIR tests (490 files, 6 with tail-pass RUN lines; CHECK lines encode LLVM's register allocation) and a scheduler level on LLVM-MIR (our scheduler works on our MOps). **Open items:** MMO atomic / LDS-DMA information when the DSL needs it; sub-register-granular kill flags (only whole-operand flags are written); tracking of `exec/m0/agpr/ttmp` liveness for foreign MIR in the `reflag` level.
 
-**Reproduce:** `bash tools/llvm_build_llc.sh /opt/rocm-10.1.0 <llvm-project checkout> <tools dir>` (llc for ROCm 10); sparse checkout + `cmake -G Ninja llvm -DLLVM_TARGETS_TO_BUILD="AMDGPU;X86" -DLLVM_INCLUDE_TESTS=ON` + patch of `test/lit.site.cfg.py` as in section 1; `bash tools/container/cargo.sh build --bin amdc`; `bash tools/llvm_conformance.sh all` (levels `lit|census|table|idem`; env `LLVM_SRC LLVM_BUILD LLVM_TOOLS LLVM_ROCM AMDC WORK`); failures by cause: `python3 tools/conformance_classify.py $WORK/results/lit-diff-<level>.log`; FMHA sanity: `AB_VARIANTS=default bash tools/opt_ab.sh`.
+**Reproduce:** `bash tools/llvm_build_llc.sh <rocm-install> <llvm-project checkout> <tools dir>` (llc for ROCm 10); sparse checkout + `cmake -G Ninja llvm -DLLVM_TARGETS_TO_BUILD="AMDGPU;X86" -DLLVM_INCLUDE_TESTS=ON` + patch of `test/lit.site.cfg.py` as in section 1; `bash tools/container/cargo.sh build --bin amdc`; `bash tools/llvm_conformance.sh all` (levels `lit|census|table|idem`; env `LLVM_SRC LLVM_BUILD LLVM_TOOLS LLVM_ROCM AMDC WORK`); failures by cause: `python3 tools/conformance_classify.py $WORK/results/lit-diff-<level>.log`; FMHA sanity: `AB_VARIANTS=default bash tools/opt_ab.sh`.

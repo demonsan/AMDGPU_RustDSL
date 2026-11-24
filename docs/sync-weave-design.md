@@ -67,7 +67,7 @@ For each block in a `Free` window region:
 | `_xpipe2` (two static sets, sched) | ~1 day (sched) |
 | the `sweave` policy in `bweave` (group interleave + sync placement), unit tests on a synthetic window | ~1 day |
 | wiring (`sched_opts` token, region marking in the template), strict emit / G5 / tile-protocol clean on the 4 x 4 kernels | ~0.5 - 1 day |
-| node4: 1 cluster K 1024 checked, 4096^3 checked, 8192^3 stamped; iterate on `gap` / `per` | ~0.5 day per round |
+| node C: 1 cluster K 1024 checked, 4096^3 checked, 8192^3 stamped; iterate on `gap` / `per` | ~0.5 day per round |
 
 **Expected gain.** The present ks1 window is 1,416 cycles even without the pipeline (the non-pipelined `relax_split` kernel). The ~500-cycle
 target needs:
@@ -85,7 +85,7 @@ The WMMA issue alone is 32 x ~15 cycles = ~480 cycles. So ≤ 600 needs almost e
 * **Back-edge wait:** with the second fragment set, `s_wait_dscnt` must hold across the back edge only for the last group.
 * **Cluster barrier drift:** peers drift by up to one stage. sched's lagged rendezvous already bounds it.
 
-## 5. Result (2026-11-22, node4, `..._ks1_s5_epit_roles_c4x4_lock_relax_xpipe2_sshuf_pre3`, branch `bk-sweave`)
+## 5. Result (2026-11-22, node C, `..._ks1_s5_epit_roles_c4x4_lock_relax_xpipe2_sshuf_pre3`, branch `bk-sweave`)
 
 **What reached the target** (8192^3 stamps, loop / 64, every run bad = 0; 4096^3 with the full check bad = 0, max_rel 0):
 

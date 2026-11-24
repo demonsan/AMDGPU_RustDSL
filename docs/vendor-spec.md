@@ -1,4 +1,4 @@
-# Vendor reference kernel specification (`/shared/user/sessions/ref_mxfp8.co`)
+# Vendor reference kernel specification (`<shared-workdir>/sessions/ref_mxfp8.co`)
 
 Purpose: characterise the vendor (aiter) `fmha_fwd_hd128_mxfp8` gfx950 kernel precisely enough to
 (a) guide the `fmha_fwd_hd128_mxfp8_t` rewrite and (b) serve as the acceptance checklist for it.
@@ -21,7 +21,7 @@ The vendor `.co` is never committed; only derived numbers and the commands that 
 ## 0. Method
 
 ```bash
-export REF_CO=/shared/user/sessions/ref_mxfp8.co
+export REF_CO=<shared-workdir>/sessions/ref_mxfp8.co
 bash tools/vendor_disasm.sh survey                 # summary/labels/loops/barrier+setprio map
 bash tools/vendor_disasm.sh phases label_block_A_loop --seq
 bash tools/vendor_disasm.sh mfma | lds | staging | branches
@@ -93,7 +93,7 @@ so on a SIMD the two resident waves are in complementary setprio states - the "p
 
 Per 128-key step per wave:
 
-| role | opcode | count | wiki MI350 cycles each | cycles |
+| role | opcode | count | MI350 cycles each (CDNA4 ISA) | cycles |
 |---|---|---|---|---|
 | QK | `v_mfma_scale_f32_32x32x64_f8f6f4` (block-scaled, both operand scales) | 8 (4 S^T tiles x 2 chained K=64 halves) | 64 (F8 involved) | 512 |
 | PV | `v_mfma_f32_32x32x64_f8f6f4` (unscaled) | 8 (4 O tiles x 2 key halves) | 64 | 512 |
@@ -137,7 +137,7 @@ the compressed **A** operand initialised to fp8 ones (`0x38383838`, masked by th
 `v232` = SRC2 index VGPR initialised to **`0x44444444`** (2-bit fields = select positions 0 and 1 of
 each group of 4); B = the two dense P halves. So a legal row-sum implementation for us is: A = constant
 2:4-compressed ones matrix, SRC2 = constant index pattern, B = our E4M3 P (dense), D accumulated by
-two smfmac instructions; 16 cycles each per the wiki table. **Caution (Experimental):** each sparse
+two smfmac instructions; 16 cycles each per the CDNA4 ISA MFMA table. **Caution (Experimental):** each sparse
 smfmac contracts only the 2:4-selected half of K; the vendor's P layout must make the two instructions
 cover the full 128-key row sum (their output matches CPU, so it does). Kernel-opt should either verify
 that layout equivalence against aiter's P packing or use two complementary index patterns
@@ -229,7 +229,7 @@ results are written back in stages. A second SMFMAC reading the same D (same-opc
 accumulates correctly on all four dwords, and a zero C makes the missing contribution harmless - which
 is why the row-sum recipe above is safe.
 
-ISA basis (CDNA4 §7.6; reference notes `mi350-isa-waitcnt-hazards` p74/p77, PASS = 4 clocks):
+ISA basis (CDNA4 ISA §7.6, p74 / p77, PASS = 4 clocks):
 `VALU write VGPR -> MFMA/SMFMA read` is a **Required Wait of 2 waits (8 clocks)**, and p77 lists the
 **WAR** direction (`XDL/SMFMA reads SrcC -> VALU overwrite of the source`) as a separate hazard that a
 RAW-only check misses. Matrix results are explicitly documented as written back in multiple stages and
@@ -609,8 +609,7 @@ Reviewed: backend-tail `038ee24` (`docs/last-arriver-memory-model.md`), ops `glo
 device scope), `global_store_*_wt` (`sc1`), `global_load_*_coherent` (`sc1`), `fence_release` =
 `s_waitcnt vmcnt(0)`+`s_waitcnt lgkmcnt(0)`+`buffer_wbl2 sc1`+`s_waitcnt vmcnt(0)`, `fence_acquire` =
 `s_waitcnt vmcnt(0)`+`buffer_inv sc1`, and the `probe_last_arriver*` evidence. Primary sources: CDNA4 ISA
-9.1.10 p92-94 (Tables 49/50/51/52) and 4.4 p27; reference notes `mi350-isa-memory-ordering`,
-`mi350-isa-waitcnt-hazards`, `mi350-arch-memory-coherency-translation`; production precedent: aiter
+9.1.10 p92-94 (Tables 49/50/51/52) and 4.4 p27; production precedent: aiter
 `csrc/kernels/mega_mhc.cu` `finish_last_split` (same last-arriver pattern on MI350) and
 `op_tests/opus/device/test_workgroup_barrier.cu` (agent-scope release/acquire fences).
 
@@ -901,8 +900,8 @@ gap is overlap, not instructions. The kernel line is therefore final at 1.41x / 
   the same 12/3 was already the case at §7.7.)
 * **determinism 3 runs x 5 shapes**: **5/5 DET_OK** in both repeats.
 * **Grid occupancy (verified from `tests/gpu/ref_host.cpp`: `grid=(ceil(S/256), H, B)`,
-  block=512 threads = 8 waves)**: MI350 has **256 active CUs/package** (reference notes
-  `mi350-arch-topology`: 8 XCD x 32 active CUs). One block occupies one CU (252 VGPR => 2 waves/SIMD
+  block=512 threads = 8 waves)**: MI350 has **256 active CUs/package** (public
+  specification: 8 XCD x 32 active CUs). One block occupies one CU (252 VGPR => 2 waves/SIMD
   => 8 waves = 1 block/CU; LDS 102400 B also allows only one block/CU).
 
 | shape (B,H,S,SK,gqa) | blocks = ceil(S/256)*H*B | % of 256 CUs | fills the GPU? |
@@ -1314,7 +1313,7 @@ bit-identity target is `_vs128`'s `REF_DUMP2`:
   - the vendor's output (`REF_DUMP`) is `8074adbfddbd4db7ec5fb0adaa605478` (keep only as a cross-check).
 * Exact reproduce command:
 ```
-env REF_B=1 REF_H=8 REF_S=2048 REF_SK=2048 REF_ROWS=4 REF_ITERS=1     REF_CO2=build/vs.co REF_KNAME2=fmha_fwd_hd128_mxfp8_vs128     REF_DUMP2=/tmp/vs128.bin HIP_VISIBLE_DEVICES=0 ./build/ref_host /shared/.../ref_mxfp8.co
+env REF_B=1 REF_H=8 REF_S=2048 REF_SK=2048 REF_ROWS=4 REF_ITERS=1     REF_CO2=build/vs.co REF_KNAME2=fmha_fwd_hd128_mxfp8_vs128     REF_DUMP2=/tmp/vs128.bin HIP_VISIBLE_DEVICES=0 ./build/ref_host <shared-workdir>
 md5sum /tmp/vs128.bin    # -> faadf00c95f4eaffff94ece7d1429b3d
 ```
 * Why it is stable: the inputs are generated by a fixed LCG (`seed=20260101`, ref_host.cpp:174) and the
@@ -1821,7 +1820,7 @@ occupancy, but only with a from-scratch M-window/phase design.
 ## 9. Reproduce
 
 ```bash
-export REF_CO=/shared/user/sessions/ref_mxfp8.co
+export REF_CO=<shared-workdir>/sessions/ref_mxfp8.co
 bash tools/vendor_disasm.sh survey
 bash tools/vendor_disasm.sh phases label_block_A_loop --seq
 bash tools/vendor_disasm.sh mfma; bash tools/vendor_disasm.sh lds; bash tools/vendor_disasm.sh staging
@@ -1856,6 +1855,6 @@ for key in (".vgpr_count", ".sgpr_count", ".group_segment_fixed_size", ".kernarg
 PY
 ```
 
-Profile environment (node 53): use `/opt/rocm-7.2.4/bin/rocprofv3` (v1.1.0) and
+Profile environment (node 53): use `<rocm-install>` (v1.1.0) and
 `unset GPU_DEVICE_ORDINAL CUDA_VISIBLE_DEVICES ROCR_VISIBLE_DEVICES` before `HIP_VISIBLE_DEVICES=0`;
 the ROCm 10.1.0 profiler (1.4.1) aborts on this node.

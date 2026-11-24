@@ -3,7 +3,7 @@
 本文回答一个问题：**今天的设计（四层 + 前端 / 后端两个 Weaver）在一个具体 kernel 上到底怎么落地**——作者写哪些文件、调用哪些函数、系统替作者决定什么、每一步能看到什么输出、过哪些门禁。
 
 - 依据：Main `0fb4df13`（文中代码行号都对应这个提交）。命令输出在 `ed666ee4` 上取得，两者之间只有文档与 pass 说明文字的变化。
-- 所有命令输出都是在 `mi355-gpu-53` 上用该提交的 release `amdc` 实跑的结果，只做了截断，没有改写。门禁数字来自 GPU 0。
+- 所有命令输出都是在 `an MI355 node` 上用该提交的 release `amdc` 实跑的结果，只做了截断，没有改写。门禁数字来自 GPU 0。
 - 设计背景见 [`two-weavers-plan.md`](two-weavers-plan.md)、[`two-weavers.md`](two-weavers.md)、[`refactor-4layer-plan.md`](refactor-4layer-plan.md)，分层的英文摘要见 [`architecture.md`](architecture.md)。
 
 ---

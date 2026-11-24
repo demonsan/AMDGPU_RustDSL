@@ -212,11 +212,10 @@ threads, best of 200):
 | combine s=4 (38.0 MB read+write) | 38.0 MB | **5.10 us** | **7389** |
 | combine s=2 (21.1 MB) | 21.1 MB | 3.90 us | 5405 |
 | pure partial write, 33.6 MB fp32 | 33.6 MB | 7.00 us | 4816 |
-| *reference:* MI350 HBM peak (reference notes `mi350-arch-topology` table 1.1, physical 13) | - | - | **8192 GB/s** |
+| *reference:* MI350X HBM peak (public product specification) | - | - | **8192 GB/s** |
 
-reference notes checks: `mi350-arch-topology` gives **8192 GB/s peak** (MI350X, 8 XCD); `mi350-arch-l2-paths` gives
-**4 MB L2 per XCD** (8 XCD -> 32 MB aggregate), L2 client-side read 2048 B/cycle and write 1024 B/cycle per
-16-channel group (table 6.1, physical 37) - the L2 fabric is not the wall for this pattern, HBM is.
+Public MI350X figures: **8192 GB/s HBM peak**, 8 XCDs with **4 MB L2 each** (32 MB aggregate). The measured rates
+above stay below the HBM peak; the L2 is not the wall for this pattern, HBM is.
 `mi350-bottleneck-memory-bound` explicitly warns that its HBM/fabric PMCs are GC-side proxies and that a
 bandwidth conclusion needs a timing A/B - hence the measured probes above rather than counter claims.
 
@@ -318,6 +317,5 @@ REF_WARMUP=150 REF_ITERS=100 REF_B=1 REF_H=8 REF_S=2048 REF_SK=2048 REF_HK=8 \
 #   combine s=4 (fp32 Ohat [4][16384][128] + lse [4][16384] -> bf16 out): 38.0 MB in 5.10 us
 #   combine s=2: 21.1 MB in 3.90 us; pure 33.6 MB fp32 partial write: 7.00 us (4816 GB/s)
 ```
-reference notes references: `mi350-arch-topology` (8192 GB/s peak, 256 active CUs/package, 4 MB L2/XCD),
-`mi350-arch-l2-paths` (L2 4 MB/XCD, 16 channels, 2048 B/cycle client read, 1024 B/cycle write),
-`mi350-bottleneck-memory-bound` (PMC caveats; bandwidth conclusions require timing A/B).
+References: public MI350X specifications (8192 GB/s peak, 256 CUs, 4 MB L2 per XCD); bandwidth conclusions rest on
+timing A/B, counters are diagnostic only.

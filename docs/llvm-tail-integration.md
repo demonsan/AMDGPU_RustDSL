@@ -66,7 +66,7 @@ A new LLVM = new `llvmNN.{rs,tbl}` + header, `amdc backend write-lock` after the
 
 * `BACKEND=llvm-tail bash tests/gpu/run.sh` (`attention_fwd`): `ATTENTION_FWD OK`, max_abs_err 6.0e-5, bad=0/16384. **Verified**
 * `BACKEND=llvm-tail OUR_KERNEL=fmha_fwd_hd128_mxfp8_t ... run_ref.sh`: 15/15 shapes `REF_KERNEL_OK`. **Verified**
-* `cargo test`: new tests `table_has_a_row_for_every_mop`, `own_tail_is_the_default_and_unchanged`, `every_kernel_exports_mir`, `opcode_probe_every_row_assembles`, `backend_lock_matches_pinned_llvm`, `llvm_tail_assembles_kernels` (all 41 kernels through llc), `hazard_matrix`. Run them with `AMD_ROCM_MOUNT=/opt/rocm-7.0.2 bash tools/container/cargo.sh test` (without llc the llc-dependent tests print SKIPPED).
+* `cargo test`: new tests `table_has_a_row_for_every_mop`, `own_tail_is_the_default_and_unchanged`, `every_kernel_exports_mir`, `opcode_probe_every_row_assembles`, `backend_lock_matches_pinned_llvm`, `llvm_tail_assembles_kernels` (all 41 kernels through llc), `hazard_matrix`. Run them with `AMD_ROCM_MOUNT=<rocm-install> bash tools/container/cargo.sh test` (without llc the llc-dependent tests print SKIPPED).
 * Other probe kernels: assemble through the LLVM tail (Verified) but only `attention_fwd` and the FMHA kernel were run on hardware (Unknown for the rest).
 
 ## 5. Oracle: what LLVM inserts that our model lacks

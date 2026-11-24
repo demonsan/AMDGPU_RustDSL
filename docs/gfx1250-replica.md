@@ -51,7 +51,7 @@ vendor .co ──objdump──▶ instruction stream ──lift──▶ exact-m
 
 ## 2. Numbers
 
-### MXFP4 GEMM (node1)
+### MXFP4 GEMM (node D)
 
 | M × N × K | output hash (vendor = replica) | vendor µs | replica µs |
 |---|---|---|---|
@@ -61,7 +61,7 @@ vendor .co ──objdump──▶ instruction stream ──lift──▶ exact-m
 
 Launch: cluster 4 × 4, grid (N / 1024 · 4, M / 768 · 4), block 128, 80-byte preloaded kernarg.
 
-### MLA decode (node1)
+### MLA decode (node D)
 
 | B × ctx | output hash (vendor = replica = headline) | paired ratio byte-identical / vendor | paired ratio headline / vendor |
 |---|---|---|---|
@@ -139,7 +139,7 @@ amdc emit --from-ir <file.ir> --target gfx1250 --backend own --out <file.s>
 Hosts: `tests/gpu/g1250_f4gemm_host.cpp`, `tests/gpu/g1250_mla_host.cpp` (both print `output hash`; `CO2` / `KERNEL2` = paired timing),
 `tests/gpu/g1250_probe_host.cpp barriers` (cluster launch). Every HW run goes through the node's GPU lock with a hard timeout.
 
-## 7b. Third replica: MXFP4 GEMM 256 x 256, persistent (`_ps`), 2026-11-23 (node3)
+## 7b. Third replica: MXFP4 GEMM 256 x 256, persistent (`_ps`), 2026-11-23 (node B)
 
 The vendor's fastest gfx1250 MXFP4 GEMM (`f4gemm_bf16_mxfp4_BpreShuffle_256x256_4x4_ps`: 256 x 256 tile, B pre-shuffled, 4 x 4 cluster,
 persistent tile loop with an overlapped epilogue), through the same pipeline (§1, §7 flags; `inst_pref_size` 255, all other kernel-descriptor
@@ -149,7 +149,7 @@ words as the 192 x 256 one).
 |---|---|
 | parsed instructions | 6229 records (incl. 256 scaled WMMAs objdump splits: below) |
 | `.text` vs vendor | **0 differing dwords** (the replica is 116 bytes longer: `code_end_pad`) |
-| HW (node3, same host / inputs / seed) | output hash identical at 1024³ (1 cluster), 4096³, 8192³, 8192² x 4096 (all F4GEMM_OK) |
+| HW (node B, same host / inputs / seed) | output hash identical at 1024³ (1 cluster), 4096³, 8192³, 8192² x 4096 (all F4GEMM_OK) |
 | paired time replica / vendor | 4096³ 0.998, 8192³ 1.002, 8192² x 4096 1.001 |
 | trusted (listed, experiment only) | `cluster_dims 16`, `g5:lds_above_64k`, `g5:exact_unstructured_cfg` (the persistent tile loop and 4 re-entries into the K-loop copies are author gotos), `g5:exact_replay_trust` (GV-1250-TDM-STORE-PAD on descriptor words in registers; GV-1250-MODE2-WAIT and 284 exact mode-2 `va_vdst` findings: the open SCHED_MODE-2 item, reported with `AMDC_EXACT_WAITS_REPORT`), ~740 hardware-initialised entry live-ins (the accumulators / fragments the persistent loop carries; undefined on the first tile, as in the vendor's code) |
 | proved | GV-1250-BAR-COUNT (path-sensitive over the author's loops) for **K > 512** (host contract `--ka-range 68:513:...`); at K = 512 the proof finds a path where wave 0 waits at the epilogue cluster barrier without a signal: the vendor kernel would hang a cluster at K = 512, so hosts must refuse it |
@@ -160,7 +160,7 @@ the front end's `decode_vop3px2` decodes them under the MSB state. (2) `fix_msb`
 not track and prints bank-0 numbers there (844 operands); unannotated operands are rebuilt everywhere, with the annotated-only evidence when
 the full evidence contradicts itself and the ISA's VGPR_MSB layout when there is none (the 192 x 256 and MLA parses are unchanged).
 
-### 7c. The replica ladder on the 256 x 256 ps (2026-11-23, node3)
+### 7c. The replica ladder on the 256 x 256 ps (2026-11-23, node B)
 
 From the byte-identical exact build, one property at a time is released to our compiler (`AMDC_EXACT_RELEASE=<list>`, the author's CFG and
 layout keys kept; the persistent tile loop exists only as author gotos, so a full release is not possible). Every form: output hash at 1024³
@@ -251,7 +251,7 @@ pairs them. Stage body `amdgpu_stage::attention::mla::MlaBody` on the `OneWindow
   entries < NPG), which the host validates.
 
 Correct on MI450 against the fp32 reference on every shape tried (B x ctx up to 512 x 8192), with the same error as the vendor. Paired
-against the vendor (node2):
+against the vendor (node A):
 
 | B x ctx | ours (µs) | ours / vendor |
 |---|---|---|
@@ -290,7 +290,7 @@ wave-split variant removes the synchronisation instead (flash-decoding inside th
 - the token mask only on a page reaching past ctx (a uniform, VALU-only branch);
 - one barrier and an LDS merge of the four (max, sum, O) partials over the dead rings at the end.
 
-Paired on MI450 (node2), all MLA_OK with the same error as the vendor:
+Paired on MI450 (node A), all MLA_OK with the same error as the vendor:
 
 | B x ctx | ws (µs) | ws / first kernel | ws / vendor |
 |---|---|---|---|
@@ -303,7 +303,7 @@ Paired on MI450 (node2), all MLA_OK with the same error as the vendor:
 Short sequences stay slower: a wave's pages run back to back with one wave per SIMD, so the per-page latency is exposed. The loop now
 spends 3 `s_set_vgpr_msb` per WMMA (the accumulators are spread over the 1024-VGPR banks: an allocator item) and about 12 VALU per WMMA.
 
-Later rounds (all paired on node2): a timestamp profile (`FnBuilder::shader_cycles`, the debug variant `mla_g1250_qh16_wsstd` writing
+Later rounds (all paired on node A): a timestamp profile (`FnBuilder::shader_cycles`, the debug variant `mla_g1250_qh16_wsstd` writing
 wave 0's stamps over the LSE) showed the cross-wave merge at 41 % of a one-page kernel: its 256 LDS stores per lane recomputed their
 addresses with `v_mul_lo_u32`. With the lane base hoisted and the constants in the DS offset field (1551 -> 290 instructions), plus scalar
 loads for the sequence bounds / page ids and an odd tail page instead of a masked pad page, the default `_ws` is at 2.67 / 1.34 / 1.35 /

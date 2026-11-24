@@ -2,10 +2,10 @@
 
 **状态**：设计稿（kernel-opt 主笔；§5 访存模板由 sched 写，§6 tile-op 覆盖矩阵由 backend-llvm-tail 写）。分支 `opcov-design`，基于 Main `f25294dc`。
 
-**目标**：对照 <workspace> 的 aiter kernel zoo，把通信以外的基础算子用 rust_dsl 实现。先做类 TIRx 的基础算子覆盖，重点放在 tile / pipeline / 访存这些决定性能的设计上。
+**目标**：对照公开 aiter 仓库的算子清单，把通信以外的基础算子用 rust_dsl 实现。先做类 TIRx 的基础算子覆盖，重点放在 tile / pipeline / 访存这些决定性能的设计上。
 
 **输入**：
-- `<workspace>/knowledge/aiter-kernel-zoo`（README、operators.md、groups.md、categories/*.md；清单固定在 aiter `475cf0f6`）；
+- `the aiter repository (its operator inventory)`（README、operators.md、groups.md、categories/*.md；清单固定在 aiter `475cf0f6`）；
 - aiter 源码 `../aiter`（本地检出 HEAD `6b5ef5db`，比清单新，含清单未列的 gfx950 Opus 文件）；
 - 本仓库的 stage 库（[`fusion-stage-library-design.md`](fusion-stage-library-design.md)）、算子图（[`opgraph.md`](opgraph.md)）、weave2（[`weave-capture.md`](weave-capture.md)）。
 

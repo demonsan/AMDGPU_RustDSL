@@ -206,7 +206,7 @@ OUT-OF-SCOPE 的原因分布（每个测试按第一条原因计）：
 
 ```bash
 python3 tools/llvm_feature_audit.py \
-  --tests /shared/user/llvm-src/rocm-10.1.0/llvm/test/CodeGen/AMDGPU \
+  --tests <shared-workdir>/llvm-src/rocm-10.1.0/llvm/test/CodeGen/AMDGPU \
   --repo . --out tools/llvm_feature_audit.json          # 同目录写出 *_summary.json，约 1 分钟，仅需 python3（无第三方依赖）
 ```
 

@@ -1,8 +1,7 @@
 # Paged decode (pa_decode16 vs the aiter vendor kernel): counter attribution
 
 Measured on node 58 (MI355X, gfx950, GPU 4), rocprofv3 1.0.0 (ROCm 7.0.2), `tests/gpu/pa_host.cpp`; ours = `pa_decode16_bf16_hd128_p16` (split-K, S = 2, plus `attn_combine_bf16_hd128`) and `_p16_f` (fused, S = 1) from `opcov-moe` @4ea7a5dd, the vendor =
-`aiter::pa_bf16_noquant_gqa8_1tg_4w` (the shipped .co). B16 / B64, H = 64, HK = 8, ctx 2048, page 16. Counters are per-dispatch medians over 61 dispatches (`tools/rocprof_counter_table.py`); 10 counter passes (the reference notes
-triage + stall + LDS + TA/TCP passes), one replay per pass, so cross-pass numbers are diagnostic ratios, not exact identities. Unprofiled timings (same run): vendor B16 18.3 µs, ours S2 28.7 µs (decode kernel alone 21.6 µs, combine 7.2 µs), vendor B64 76.9 µs, ours fused 85.6 µs.
+`aiter::pa_bf16_noquant_gqa8_1tg_4w` (the shipped .co). B16 / B64, H = 64, HK = 8, ctx 2048, page 16. Counters are per-dispatch medians over 61 dispatches (`tools/rocprof_counter_table.py`); 10 counter passes (triage + stall + LDS + TA/TCP passes), one replay per pass, so cross-pass numbers are diagnostic ratios, not exact identities. Unprofiled timings (same run): vendor B16 18.3 µs, ours S2 28.7 µs (decode kernel alone 21.6 µs, combine 7.2 µs), vendor B64 76.9 µs, ours fused 85.6 µs.
 
 ## Resources and geometry (kernel trace)
 

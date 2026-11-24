@@ -1,6 +1,6 @@
 # 性能矩阵：出厂 FMHA / GEMM 对厂商内核（同一次运行、交替测量）
 
-FMHA：Main `bf08b7b0`（XCD 感知的 block 顺序 + `wsink` / `ldsink` / bias 修复 / 真实数据分派），MI355X（mi355-gpu-53，**GPU 5**），2026-11-08，**真实数据**（`REF_DATA=normal`）。
+FMHA：Main `bf08b7b0`（XCD 感知的 block 顺序 + `wsink` / `ldsink` / bias 修复 / 真实数据分派），MI355X（an MI355 node，**GPU 5**），2026-11-08，**真实数据**（`REF_DATA=normal`）。
 GEMM：Main `f2759cd`，GPU 4，2026-11-05（本轮未重测）。脚本：`tools/perf_matrix.sh`（原始输出）+ `tools/perf_matrix_md.py`（表格）；原始逐次数据见 `docs/perf-matrix-raw.txt`。
 
 ## 方法

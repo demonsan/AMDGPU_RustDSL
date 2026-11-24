@@ -4,7 +4,7 @@
 
 
 本文件是仓库的**唯一权威当前状态快照**（v11，Main `a65de21a`：在 v10 四层重构之上，本轮按 [`two-weavers-plan.md`](two-weavers-plan.md) 建成“四层 + 两个 Weaver”结构，
-并做了 W4 性能基线、W5 厂商 FMHA 复刻与 W6 落后族优化，见 §1.0；v9.2 的记录保留在 §1.1）。数字来自 MI355X / gfx950（`mi355-gpu-53`）上的同轮硬件测量，复现命令见 §8。
+并做了 W4 性能基线、W5 厂商 FMHA 复刻与 W6 落后族优化，见 §1.0；v9.2 的记录保留在 §1.1）。数字来自 MI355X / gfx950（`an MI355 node`）上的同轮硬件测量，复现命令见 §8。
 厂商事实在 [`vendor-spec.md`](vendor-spec.md)，设计规格在 [`design.md`](design.md)；历史逐轮记录与各代设计研究在
 [`archive/`](archive/README.md)（其中的数字、kernel 名与开关只代表当时的状态）。
 

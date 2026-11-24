@@ -3,10 +3,9 @@
 > Status: closed - the vendor-order M window (persistent bias C, V pre-read, pinned or unpinned) failed the 460 TF/CU bar (-5..-8% on the current base) and the bounded gen10 cycle failed its wave-cycles + XDL hard gate; see docs/current-status.md §5 and rounds 68, 70, 73, 75 of docs/archive/status.md.
 
 Status: design spec, no kernel code yet. Derived from the vendor code object
-`/shared/user/sessions/ref_mxfp8.co` (disassembly: `tools/vendor_disasm.sh`,
-`llvm-objdump -d --mcpu=gfx950 --no-show-raw-insn`) and the MI350/gfx950 reference notes
-(`mi350-isa-low-precision-sparse`, `mi350-isa-mfma-layouts`, `mi350-arch-compute-mfma`,
-`mi350-pmc-compute-mfma`). Addresses below are virtual addresses in the vendor `.co`; the vendor
+`<shared-workdir>/sessions/ref_mxfp8.co` (disassembly: `tools/vendor_disasm.sh`,
+`llvm-objdump -d --mcpu=gfx950 --no-show-raw-insn`) and the public CDNA4 ISA reference (MFMA / SMFMAC
+layouts and low-precision formats). Addresses below are virtual addresses in the vendor `.co`; the vendor
 kernel has named labels (`label_block_A_loop` = 0x2b68, `label_block_B_loop` = 0x6aa0,
 `label_rollback_overflow_block_s_0` = 0x9d4c, ...). Our current control is Main `ee7c361`
 (`_vs128` 453.4-453.5 TFLOP/s = 7.07-7.09 TF/CU, vendor same run 538-539 = 8.41 TF/CU, gap 1.19x).

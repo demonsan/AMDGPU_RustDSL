@@ -160,10 +160,9 @@ diagnostic store (same IR semantics). That points at a register-aliasing hazard
 for MFMA D/C versus A/B that the allocator does not model; the condition needs
 to be found and enforced in MIR verification.
 
-## Hardware facts confirmed from the CDNA4 ISA (kernel wiki)
+## Hardware facts confirmed from the CDNA4 ISA
 
-Source: `<reference>`
-(chapter 7, MFMA).
+Source: the public AMD Instinct CDNA4 ISA reference guide (chapter 7, MFMA).
 
 * The matrix core has its own register file, the **AccVGPRs**. The `ACC` field of
   an MFMA instruction selects VGPRs (0) or AccVGPRs (1) for A (low bit) and B

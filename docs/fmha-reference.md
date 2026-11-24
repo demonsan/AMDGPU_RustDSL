@@ -13,7 +13,7 @@
 
 本地副本、远端 blob、SHA256 三者一致（Verified）。
 
-反汇编在用户授权的 AAC16 Job 8705 / `mi355-gpu-53` 上以 CPU-only 只读方式完成：二进制经 stdin 传入，未写远端文件、未运行 GPU kernel、未编译候选代码。`.text` 的 58,836 字节全部连续解码，无 unknown 指令。
+反汇编在用户授权的 AAC16 Job 8705 / `an MI355 node` 上以 CPU-only 只读方式完成：二进制经 stdin 传入，未写远端文件、未运行 GPU kernel、未编译候选代码。`.text` 的 58,836 字节全部连续解码，无 unknown 指令。
 
 ## 2. 二进制事实（Verified）
 

@@ -7,7 +7,7 @@
 - [`fmha-dsl-tour.md`](fmha-dsl-tour.md)：FMHA 的组件分层；
 - [`layout-tour.md`](layout-tour.md)。
 
-算子清单的输入：内部知识库 `<workspace>/knowledge/aiter-kernel-zoo`（锁定 aiter `475cf0f6`）。
+算子清单的输入：公开的 aiter 仓库（其算子清单）（锁定 aiter `475cf0f6`）。
 - 共 1 072 个源文件候选，分 12 类：attention / gemm / moe / normalization / quantization / communication / sampling-topk / rope-position /
   convolution / fusion-activation / cache-layout / other-kernel。
 - 本文只按"语义上做了什么"分解，不对任何候选做正确性或性能断言。分类本身来自该清单的目录与文件名；未逐个读源码，只抽读了少量文件。
