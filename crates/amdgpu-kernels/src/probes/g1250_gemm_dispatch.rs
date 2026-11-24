@@ -48,7 +48,7 @@ const PCC_BF16_S_V2: &str = "gemm_g1250_tdm_stage_f4_256x256_ks4_s2_epit_roles_c
 /// bit-exact: 8192^2 x 2048 32.27 -> 31.74 us, x 4096 51.27 -> 49.68, 8192^3 93.87 -> 92.25, 16384^2 x 2048 126.10 -> 122.46, x 4096 200.28 -> 197.09, x 8192 392.42 -> 387.41 (-1.3 .. -3.1 % against the shipped hv / window kernels).
 const PCC_BF16_P_S: &str = "gemm_g1250_tdm_stage_f4_256x256_ks4_s2_epit_roles_c4x4_lock_persist_carry_bf16_cw128_pad272_sshuf_row1_static_spread_split_mode2_msbg";
 /// the same with three live fragment sets in the spread window (`sp3`: no `s_wait_alu` WAR waits), the wave order transposed (`wo2`) and the A ring starting at 30,720 (`sega`: its two row halves in different 64 KiB LDS segments): LDS 325,632 B.
-/// At the power cap (2.5 kW, sustained) the kernel is energy bound: 16384^2 x K 4096 .. 16384 sustained (>= 6 s) 232.4 / 325.5 / 392.7 / 613.7 / 814.2 -> 213.2 / 302.2 / 394.9 / 572.9 / 757.8 us (-6.5 .. -8.3 %; the vendor 195.4 / 274.6 / 346.4 / 528.9 / 678.6), short bursts (12 iterations) K 6144 .. 16384 -1.9 / -1.5 / -4.3 / -3.3 %, bit-exact; the 8192^2 class does not win (+4 % at 8192^2 x 4096).
+/// At the power cap (2.5 kW, sustained >= 6 s: tools/mi450/energy_ab.sh) the kernel is energy bound and wins 7 - 9 % over `PCC_BF16_P_S` everywhere in the persistent bf16 domain (us, shipped -> this (vendor B)): 8192^2 x K 2048 35.4 -> 33.0 (34.1), 3072 46.8 -> 43.5 (44.0), 4096 58.0 -> 53.4 (52.1), 6144 80.9 -> 74.4 (73.2), 8192 104.2 -> 94.4 (90.4); 16384 x 8192 x 8192 210.2 -> 194.0 (174.4); 16384^2 x 2048 141.1 -> 130.1 (131.5), 3072 186.3 -> 171.8 (163.0), 4096 232.4 -> 213.2 (195.4), 6144 325.5 -> 302.2 (274.6), 8192 422 -> 394.9 (346.4), 12288 613.7 -> 572.9 (528.9), 16384 814.2 -> 757.8 (678.6); bit-exact on 17 shapes. 12-launch bursts hide it (and show +3 % at 8192^2 x 4096 / 16384^2 x 4096): the shipped kernel loses 8 - 17 % to throttling sustained, the vendor 1 - 2 %.
 const PCC_BF16_P_S3: &str = "gemm_g1250_tdm_stage_f4_256x256_ks4_s2_epit_roles_c4x4_lock_persist_carry_bf16_cw128_pad272_sshuf_row1_static_spread_split_mode2_msbg_sp3_wo2_sega";
 const PCC_BF16_HV_S: &str = "gemm_g1250_tdm_stage_f4_256x256_ks4_s2_epit_roles_c4x4_lock_persist_carry_bf16_cw128_diag_hv_sshuf_row1";
 
@@ -77,9 +77,8 @@ pub fn choose_bf16_shuffled(m: i64, n: i64, k: i64) -> Option<F4Choice> {
     if c.kernel == M4_BF16 {
         Some(F4Choice { kernel: M4_BF16_S, scale_shuffle: true, ..c })
     } else if c.kernel == PCC_BF16 {
-        // 16-tiles-per-CU shapes (M x N >= 16384^2) with K >= 6144: the energy-lean window kernel (see `PCC_BF16_P_S3`)
-        let kernel = if m * n >= 16384 * 16384 && k >= 6144 { PCC_BF16_P_S3 } else { PCC_BF16_P_S };
-        Some(F4Choice { kernel, scale_shuffle: true, ..c })
+        // every persistent bf16 shape: the energy-lean window kernel (see `PCC_BF16_P_S3`; sustained -7 .. -9 % at K 2048 .. 16384, 8192^2 and 16384^2 classes)
+        Some(F4Choice { kernel: PCC_BF16_P_S3, scale_shuffle: true, ..c })
     } else {
         choose_shuffled(m, n, k)
     }
@@ -220,14 +219,14 @@ mod tests {
         assert_eq!(choose_shuffled(4096, 4096, 1536).unwrap().kernel, M4_S);
         let bs = choose_bf16_shuffled(4096, 4096, 1024).unwrap();
         assert_eq!((bs.kernel, bs.out_bf16, bs.scale_shuffle), (M4_BF16_S, true, true));
-        assert_eq!(choose_bf16_shuffled(8192, 8192, 8192).unwrap().kernel, PCC_BF16_P_S);
-        assert_eq!(choose_bf16_shuffled(8192, 8192, 2048).unwrap().kernel, PCC_BF16_P_S);   // K = 2048: the two-half epilogue
-        assert_eq!(choose_bf16_shuffled(16384, 8192, 4096).unwrap().kernel, PCC_BF16_P_S);
+        assert_eq!(choose_bf16_shuffled(8192, 8192, 8192).unwrap().kernel, PCC_BF16_P_S3);
+        assert_eq!(choose_bf16_shuffled(8192, 8192, 2048).unwrap().kernel, PCC_BF16_P_S3);   // K = 2048: the two-half epilogue
+        assert_eq!(choose_bf16_shuffled(16384, 8192, 4096).unwrap().kernel, PCC_BF16_P_S3);
     assert_eq!(choose_bf16_shuffled(16384, 16384, 8192).unwrap().kernel, PCC_BF16_P_S3);   // sustained -6.9 % (757.8 vs 814.2 us at K = 16384; 394.9 vs 422 at K = 8192)
     assert_eq!(choose_bf16_shuffled(16384, 16384, 6144).unwrap().kernel, PCC_BF16_P_S3);
-    assert_eq!(choose_bf16_shuffled(16384, 16384, 4096).unwrap().kernel, PCC_BF16_P_S);   // short bursts +2.9 %: the kernel below K = 6144 stays
-    assert_eq!(choose_bf16_shuffled(16384, 8192, 8192).unwrap().kernel, PCC_BF16_P_S);   // 8 tiles per CU: no gain
-        assert_eq!(choose_bf16_shuffled(8192, 8192, 3072).unwrap().kernel, PCC_BF16_P_S);   // K = 3072: 42.15 -> 40.89 us at 8192^2, 166.97 -> 162.06 at 16384^2 (-3.0 %, node3 quiet, bit-exact)
+    assert_eq!(choose_bf16_shuffled(16384, 16384, 4096).unwrap().kernel, PCC_BF16_P_S3);   // sustained -8.3 % (bursts +2.9 %)
+    assert_eq!(choose_bf16_shuffled(16384, 8192, 8192).unwrap().kernel, PCC_BF16_P_S3);   // sustained -7.7 %
+        assert_eq!(choose_bf16_shuffled(8192, 8192, 3072).unwrap().kernel, PCC_BF16_P_S3);   // K = 3072: 42.15 -> 40.89 us at 8192^2, 166.97 -> 162.06 at 16384^2 (-3.0 %, node3 quiet, bit-exact)
         {
             let c = choose_bf16_shuffled(8192, 8192, 8192).unwrap();
             assert!(c.out_bf16 && c.b_preshuffle == 1 && c.scale_shuffle && c.persistent && c.cluster == Some((4, 4)));

@@ -275,3 +275,20 @@ conflict even though secondary port was available") / `TX_PERF_SEL_VMW_VMW_BUSY`
 `RAM_STALL_FOR_GL1_READ_LDS` (TDM / async returns into LDS pre-empt `ds_*`), 172 `RAM_STALL_SECONDARY_PORT_LDS`, 133 / 134
 `LDS_BANK_CONFLICT_ROW0/1`. So a conflict is pipe-0 `ds_*` vs pipe-1 `ds_*` in the same 64 KiB window in the same cycle; the fix is layout /
 read order (the two pipes' hot data in different windows), not fewer waves.
+
+## 8. Sustained power / energy A/B (`tools/mi450/energy_ab.sh`)
+
+At 16384^2 (and from 8192^2 up) every GEMM kernel, ours and the vendor's, sits at the node's 2.5 kW socket cap once it loops for more than a few
+milliseconds: time = energy per WMMA / power, so a kernel that spends fewer joules per WMMA wins even with more cycles per tile, and the usual 12-launch
+timing loop hides the throttling (our bf16 kernel is 8 - 17 % slower sustained than in bursts, the vendor 1 - 2 %). `energy_ab.sh` is a `mi450-exec`
+payload (Docker flow; the GPU run goes through `gpurun`) that loops each kernel for `SECONDS_RUN` seconds while `amd-smi metric --power --clock` is
+sampled every ~0.3 s, and prints per run the loaded samples, the mean socket power, the mean GFX clock, the time per launch, nJ per WMMA and the time
+against the first kernel of the list. The kernels and shapes come from a config (`tools/mi450/energy_ab.conf`, or another file named by
+`ENERGY_AB_CONF`; wrapper payloads such as `energy_ab_8192.sh` set it):
+
+```
+SHAPES="16384x16384x8192 8192x8192x4096"      # MxNxK
+SECONDS_RUN=6  ROUNDS=2
+KERNELS=( "label|own|<kernel name for amdc emit>|<BPRESHUF mode>"  "vendorB|vendorB"  "vendorAB|vendorAB" )
+pwsh tools/mi450/mi450-exec.ps1 -Node node3 -Sync -Tag <tag> -Repo . -TimeoutSec 3000 -GpuTimeoutSec 2600 -PayloadFile tools/mi450/energy_ab.sh
+```
