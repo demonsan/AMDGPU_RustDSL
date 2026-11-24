@@ -80,7 +80,7 @@ measure() { l=$1; tag=$2; f=$W/pw_${l}_${tag}.txt; : > $f
   if [ "${KIND[$l]}" = own ]; then out=$(own_run $l $it); else out=$(vend_run $l); fi
   t1=$(date +%s.%N); kill $SP 2>/dev/null; wait $SP 2>/dev/null
   us=$(echo "$out" | us_of)
-  awk -v a=$t0 -v b=$t1 -v us=${us:-0} -v l=$l -v M=$M -v N=$N -v K=$K -v base=${BASE_US:-0} 'BEGIN{s=0;c=0;n=0} {if ($1 > a + ss && $1 < b - 0.5 && $2 >= 2000) {s += $2; c += $3; n++}}
+  awk -v a=$t0 -v b=$t1 -v us=${us:-0} -v l=$l -v M=$M -v N=$N -v K=$K -v base=${BASE_US:-0} -v ss=$SKIP_START 'BEGIN{s=0;c=0;n=0} {if ($1 > a + ss && $1 < b - 0.5 && $2 >= 2000) {s += $2; c += $3; n++}}
     END {if (n && us > 0) {p = s / n; w = (M / 256) * (N / 256) * 8 * 16 * (K / 128); jl = p * us * 1e-6; d = base > 0 ? sprintf("%+.1f %%", (us / base - 1) * 100) : "base"; printf "%-14s %2d samples  %7.1f W  %5.0f MHz  %9.2f us  %7.3f nJ/WMMA  %s\n", l, n, p, c / n, us, jl / w * 1e9, d} else printf "%-14s no usable samples (%d, us %s)\n", l, n, us}' $f
   LAST_US=$us
 }
