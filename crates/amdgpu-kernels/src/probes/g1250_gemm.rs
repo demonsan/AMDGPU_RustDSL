@@ -761,7 +761,7 @@ pub fn gemm_tdm_stage_f4_opts(name: &str, sh: F4Shape, coop: bool, grouped: bool
 /// run at the same time cover a square patch of tiles (16 A panels + 16 B panels for TX >= 16) instead of the whole tile row-group (TX B panels + 256 / TX A panels). `gx` = the workgroup's tile column of the plain walk
 /// (cluster id x * cx + position), `v` = its plain row index (gy + k GYS, GYS = 256 / TX), `k` = the tile counter (0, 1, ..: a separate loop variable: the multicast request of the column must not depend on the cluster position y): returns the (tile column, tile row) of the swizzled walk. The workgroup -> tile map stays a bijection per step and a 4 x 4 cluster stays a
 /// 4 x 4 block of tiles (the multicast partners).
-fn rast_map(b: &mut FnBuilder, gx: ValueId, gx0: ValueId, v: ValueId, k: ValueId) -> (ValueId, ValueId) {
+fn rast_map(b: &mut FnBuilder, gx: ValueId, gx0: ValueId, v: ValueId, k: ValueId, txm1: ValueId, tym1: ValueId) -> (ValueId, ValueId) {
     use amdgpu_dsl::{ev, I32 as X};
     let lgx = b.let_(Op::KernargI32 { offset: 52 });
     let lgbw = b.bind_i32(ev(lgx).min(4));
@@ -779,8 +779,10 @@ fn rast_map(b: &mut FnBuilder, gx: ValueId, gx0: ValueId, v: ValueId, k: ValueId
     let col = b.bind_i32((ev(bc) << ev(lgbw)) + ev(colin));
     let lgbh = b.bind_i32(X::c(8) - ev(lgbw));
     let row = b.bind_i32((ev(br) << ev(lgbh)) + ev(rowin));
-    b.assume_trusted(col, Ext::c(0), Ext::sym("TX") - Ext::c(1), "rast: the block column bc < TX / BW and the column inside the block < BW: col < TX (256-workgroup launch)");
-    b.assume_trusted(row, Ext::c(0), Ext::sym("GYS") * Ext::sym("NR") - Ext::c(1), "rast: the block row br < TY / BH and the row inside the block < BH = 256 / BW: row < TY (256-workgroup launch)");    (col, row)
+    // no trusted claims: the coordinates are CLAMPED into the tile grid (a launch whose block shape does not tile the grid is refused by the host; the clamp only keeps the proof local)
+    let col = b.bind_i32(ev(col).min(ev(txm1)).max(0));
+    let row = b.bind_i32(ev(row).min(ev(tym1)).max(0));
+    (col, row)
 }
 
 fn b_lgx(b: &mut FnBuilder) -> ValueId {
@@ -1091,7 +1093,12 @@ pub fn gemm_tdm_stage_f4_ring(name: &str, sh: F4Shape, coop: bool, grouped: bool
                 rast_gx = Some(gx);
                 rast_gx0 = Some(gx0);
                 let kc = b.let_(Op::AddI32(Opnd::Var(rast_kv.expect("rast counter")), Opnd::I32(0)));
-                let (c, r) = rast_map(&mut b, gx, gx0, gyc, kc);
+                let (c, r) = {
+                    let tyk0 = b.let_(Op::KernargI32 { offset: 48 });
+                    let tym1 = b.bind_i32(ev(tyk0) - 1);
+                    let txm1 = b.bind_i32((ev(nn) >> 8) - 1);
+                    rast_map(&mut b, gx, gx0, gyc, kc, txm1, tym1)
+                };
                 (c, r, wx, wy)
             } else {
                 (gx, gyc, wx, wy)
@@ -1412,7 +1419,11 @@ pub fn gemm_tdm_stage_f4_ring(name: &str, sh: F4Shape, coop: bool, grouped: bool
             let lgg_n = b.bind_i32(amdgpu_dsl::I32::c(8) - ev(lgx_n));
             let nrm1 = b.bind_i32((ev(tyk_c) >> ev(lgg_n)) - 1);
             let kn = b.bind_i32((amdgpu_dsl::varx(kvv) + 1).min(ev(nrm1)));
-            let (cn, rn) = rast_map(&mut b, rast_gx.expect("rast"), rast_gx0.expect("rast"), gyn, kn);
+            let (cn, rn) = {
+                let tym1_n = b.bind_i32(ev(tyk_c) - 1);
+                let txm1_n = b.bind_i32((ev(nn) >> 8) - 1);
+                rast_map(&mut b, rast_gx.expect("rast"), rast_gx0.expect("rast"), gyn, kn, txm1_n, tym1_n)
+            };
             (rn, Some(cn))
         } else {
             (gyn, None)
