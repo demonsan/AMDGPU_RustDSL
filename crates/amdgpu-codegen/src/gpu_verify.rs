@@ -3225,6 +3225,73 @@ impl<'a> An<'a> {
         }
     }
 
+    /// Why `o` is not a launch-input value (None: it is): constants, TTMP / workgroup / work-item ids, kernargs, through + and - , * / << by a
+    /// constant, >> by a constant and & with a constant mask (bit fields), moves and readfirstlane.
+    fn computed_cone(&self, o: &Opnd, depth: u32) -> Option<String> {
+        self.computed_cone_v(o, depth, &mut Vec::new())
+    }
+
+    fn computed_cone_v(&self, o: &Opnd, depth: u32, visiting: &mut Vec<VarId>) -> Option<String> {
+        if depth > 32 {
+            return Some("too deep".into());
+        }
+        let k = |x: &Opnd| matches!(x, Opnd::I32(_)) || matches!(x, Opnd::Val(v) if matches!(self.defs.get(v), Some(Op::ConstI32(_))));
+        match o {
+            Opnd::I32(_) => None,
+            Opnd::F32(_) => Some("a float".into()),
+            // a loop variable that only ever carries input-derived values (a prefetched page index): an input too; loop-carried
+            // arithmetic (a counter, var = var + 1) is not
+            Opnd::Var(w) => {
+                if visiting.contains(w) {
+                    return Some(format!("loop variable var{} (loop-carried arithmetic)", w.0));
+                }
+                let srcs: Vec<Opnd> = self.var_sources(*w);
+                if srcs.is_empty() {
+                    return Some(format!("loop variable var{}", w.0));
+                }
+                visiting.push(*w);
+                let r = srcs.iter().find_map(|x| self.computed_cone_v(x, depth + 1, visiting)).map(|why| format!("loop variable var{}: {why}", w.0));
+                visiting.pop();
+                r
+            }
+            Opnd::Val(v) => match self.defs.get(v) {
+                None => Some(format!("v{v} has no definition")),
+                Some(op) => match op {
+                    Op::ConstI32(_) | Op::ReadTtmp { .. } | Op::WorkgroupIdX | Op::WorkgroupIdY | Op::WorkgroupIdZ | Op::WorkitemId | Op::KernargI32 { .. } => None,
+                    // data loaded from memory (a page table, sequence lengths - directly or staged through LDS): a host data contract, listed as trusted;
+                    // the rule targets claims about the kernel's own arithmetic
+                    op if { let d = format!("{op:?}"); d.starts_with("LoadScalar") || d.starts_with("LoadGlobal") || d.starts_with("BufferLoad") || d.starts_with("LoadLds") } => None,
+                    Op::MovS { a, .. } | Op::MovV { a, .. } | Op::ReadFirstLane(a) | Op::AddK { a, .. } => self.computed_cone_v(a, depth + 1, visiting),
+                    Op::AddI32(a, b) => self.computed_cone_v(a, depth + 1, visiting).or_else(|| self.computed_cone_v(b, depth + 1, visiting)),
+                    Op::MulI32(a, b) | Op::ShlI32(a, b) if k(b) => self.computed_cone_v(a, depth + 1, visiting),
+                    Op::MulI32(a, b) if k(a) => self.computed_cone_v(b, depth + 1, visiting),
+                    Op::LshrI32(a, b) | Op::AndI32(a, b) if k(b) => self.computed_cone_v(a, depth + 1, visiting),
+                    Op::AndI32(b, a) if k(b) => self.computed_cone_v(a, depth + 1, visiting),
+                    other => Some(format!("v{v} = {}", format!("{other:?}").chars().take(60).collect::<String>())),
+                },
+            },
+        }
+    }
+
+    /// Every operand a loop variable is initialised or set from (declaration / loop init, set_var).
+    fn var_sources(&self, w: VarId) -> Vec<Opnd> {
+        let mut out = Vec::new();
+        for st in self.f.stmts() {
+            match st {
+                Stmt::SetVar { var, value } if *var == w => out.push(*value),
+                Stmt::BeginLoop { vars, init } | Stmt::DeclareVars { vars, init } => {
+                    for (v, i0) in vars.iter().zip(init.iter()) {
+                        if *v == w {
+                            out.push(*i0);
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        out
+    }
+
     fn assume(&mut self, target: &Opnd, lo: &Ext, hi: &Ext, trusted: &Option<String>) {
         let a = Itv { lo: ext_itv(&self.cx, lo).lo, hi: ext_itv(&self.cx, hi).hi };
         match target {
@@ -3259,6 +3326,17 @@ impl<'a> An<'a> {
             Opnd::Val(v) => {
                 let cur = self.int_of(target);
                 let proved = cur.within(&a, &self.cx);
+                // an UNPROVED range claim is a trusted launch fact: allowed only on a value computed from launch / hardware inputs (TTMP,
+                // workgroup / work-item ids, kernargs, constants) through simple affine steps. A claim about the kernel's own arithmetic
+                // (variable shifts or masks, min / max, loop variables, loaded data) must be ENFORCED instead (a clamp, a guarded exit) so
+                // the analysis proves it: such a claim hid a mis-mapped tile walk that faulted on the device (GV-ASSUME-COMPUTED)
+                // (gfx1250; the gfx950 kernels' certificates keep their established form - their computed claims are listed as a follow-up)
+                if !proved && crate::target::cur().name == "gfx1250" {
+                    if let Some(why) = self.computed_cone(target, 0) {
+                        let m = format!("stmt {}: assume v{v} in {}{}: a range claim about a COMPUTED value ({why}) is not a launch fact: enforce it (min / max clamp or a guarded exit) so it is proved", self.idx, a.show(), trusted.as_ref().map(|r| format!(" ({r})")).unwrap_or_default());
+                        self.rep.add("GV-ASSUME-COMPUTED", Severity::Error, m);
+                    }
+                }
                 let refined = cur.meet(&a);
                 self.env.insert(*v, AV::Int(refined));
                 self.assumed_vals.insert(*v);

@@ -30,6 +30,13 @@ enum Case {
     WideTileDynamicBounded,
     /// the tensor row width from an unbounded kernarg: no clipping can be proven
     WideTileDynamicUnbounded,
+    /// the offset is the kernel's own arithmetic (a kernarg shifted by a kernarg-derived amount, as the faulting `_rast` tile walk) with a
+    /// TRUSTED range claim: refused (GV-ASSUME-COMPUTED), the claim must be enforced
+    TrustedComputed,
+    /// a trusted range on a launch input through affine steps (kernarg x 4): still accepted
+    TrustedAffine,
+    /// the computed offset CLAMPED (min with the last legal offset): proved, no claim needed
+    ClampedComputed,
 }
 
 fn kernel(c: Case) -> Function {
@@ -56,6 +63,24 @@ fn kernel(c: Case) -> Function {
     let pq = b.let_(Op::KernargPtr { offset: 8 });
     let off = match c {
         Case::UnboundedOffset | Case::BoundedOffset => Opnd::Val(b.let_(Op::KernargI32 { offset: 16 })),
+        Case::TrustedComputed | Case::ClampedComputed => {
+            let x = b.let_(Op::KernargI32 { offset: 16 });
+            let s = b.let_(Op::KernargI32 { offset: 20 });
+            let s4 = b.let_(Op::AndI32(Opnd::Val(s), Opnd::I32(7)));
+            let o = b.let_(Op::ShlI32(Opnd::Val(x), Opnd::Val(s4)));
+            if c == Case::TrustedComputed {
+                b.assume_trusted(o, Ext::c(0), Ext::c(512), "the tile walk stays inside (a claim about the kernel's own arithmetic)");
+                Opnd::Val(o)
+            } else {
+                Opnd::Val(b.bind_i32(amdgpu_dsl::ev(o).max(0).min(512)))
+            }
+        }
+        Case::TrustedAffine => {
+            let x = b.let_(Op::KernargI32 { offset: 16 });
+            let o = b.let_(Op::MulI32(Opnd::Val(x), Opnd::I32(4)));
+            b.assume_trusted(o, Ext::c(0), Ext::c(512), "host contract: off x 4 <= 512");
+            Opnd::Val(o)
+        }
         _ => Opnd::I32(0),
     };
     let tile = match c {
@@ -109,6 +134,17 @@ fn a_tile_wider_than_its_tensor_is_clipped_to_the_tensor_extent() {
 fn a_tensor_extent_past_the_allocation_is_still_rejected() {
     rejected(Case::WideTensorPastExtent, "GV-GLB-OOB");
     rejected(Case::WideTileDynamicUnbounded, "GV-GLB-OOB");
+}
+
+#[test]
+fn a_trusted_range_on_the_kernels_own_arithmetic_is_refused() {
+    rejected(Case::TrustedComputed, "GV-ASSUME-COMPUTED");
+}
+
+#[test]
+fn a_trusted_launch_fact_or_a_clamp_is_accepted() {
+    amdgpu_codegen::compile_target(&kernel(Case::TrustedAffine), "gfx1250").unwrap_or_else(|e| panic!("{e}"));
+    amdgpu_codegen::compile_target(&kernel(Case::ClampedComputed), "gfx1250").unwrap_or_else(|e| panic!("{e}"));
 }
 
 #[test]
