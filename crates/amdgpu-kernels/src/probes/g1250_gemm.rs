@@ -925,12 +925,12 @@ pub fn gemm_tdm_stage_f4_ring(name: &str, sh: F4Shape, coop: bool, grouped: bool
     b.arg_tensor("sb", n_cols.clone() * k128e.clone() * Ext::c(4));
     b.arg_tensor("c", m_rows * n_cols * Ext::c(if sh.bf16 { 2 } else { 4 }));
     let mut lds = LdsPlan::new();
-    // LDS segment experiments (the vendor keeps its A slots in the lower 160 KiB and its B slots in the upper 160 KiB): `_segb` = the A ring in [0, 160 KiB), the B ring from 160 KiB (A and B reads hit different halves);
-    // `_segs` = slot 0 in the lower half, slot 1 from 160 KiB (the stage being read and the stage landing live in different halves)
+    // LDS placement experiments (measured; the stall counter and the time decide, no geometry is assumed): `_segb` = the A ring in [0, 160 KiB), the B ring from 160 KiB;
+    // `_segs` = slot 0 in the lower half, slot 1 from 160 KiB
     let segb = name.contains("_segb");
-    let sega = name.contains("_sega");   // the A ring starts at 30,720: its two row halves (A_0 | A_1 of slot 0) straddle the 64 KiB segment boundary exactly (A_0 in segment 0, A_1 in segment 1)
+    let sega = name.contains("_sega");   // the A ring starts at 30,720: measured to lower the LDS stall (the two row halves of slot 0 at these offsets)
     let segs = name.contains("_segs");
-    let segv = name.contains("_segv");   // the 4-slot ks 2 ring: the A ring starts at 10,240 so that the two row halves of slot 1 straddle the 64 KiB boundary (16 KiB of slack in the 320 KiB)
+    let segv = name.contains("_segv");   // the 4-slot ks 2 ring: the A ring starts at 10,240 (the same experiment for slot 1; 16 KiB of slack in the 320 KiB)
     let (ra, rb, rsa, rsb) = if segs {
         let slot_bytes = (bm * row_l + bn * row_l_b + (bm + bn) * 4 * sh.ks) as i64;
         assert!(slot_bytes <= 163840, "_segs: a slot must fit in 160 KiB");
