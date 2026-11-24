@@ -202,6 +202,8 @@ pub struct TdmF4Body {
     pub sp3: bool,
     /// `vfour`: the persistent vloop with ALL FOUR ring stages carried across tiles (the staging is outside the ring: `_vchunk`): the last edge issues the next tile's stages 0 .. 3 (its steps 0 .. 3), no special edge
     pub vfour: bool,
+    /// `vburst`: no loop-carried fragment set: every back edge loads its first set at its top (the last step skips the next-stage loads): no register copies at the back edge
+    pub vburst: bool,
     /// `skew`: the B-role waves load the B fragments (and SB) BEFORE the A fragments in every sub-step (the A-role waves A first): the two LDS pipes (waves 0 / 2 and 1 / 3) do not read the same segment in the same phase
     pub skew: bool,
     /// `ablL` (ENERGY ACCOUNTING ONLY, wrong results): no in-window fragment loads: every sub-step re-reads the first set
@@ -295,7 +297,15 @@ impl TdmF4Body {
         let kb_b = if self.pre3 && self.pre3b { kb_a } else { kb };
         // only the descriptors this role issues (the other role's four scalar descriptor builds were dead code that the scalar pipeline kept)
         let (ra, rb, rsa, rsb) = (self.a.at(slot), self.b.at(slot), self.sa.at(slot), self.sb.at(slot));
-        let lds = |b: &mut FnBuilder, r: &amdgpu_tile::shared::SlotRef<'_>| Opnd::Val(b.bind_i32(r.base()));
+        // a static slot (the vloop): the slot's byte address is a constant (the generic `base()` binds `slot * stride` at run time: a `s_mov` + `s_mul` + `s_add` per descriptor)
+        let vl_static = self.vloop;
+        let lds = |b: &mut FnBuilder, r: &amdgpu_tile::shared::SlotRef<'_>| {
+            if let (true, Opnd::I32(c), true) = (vl_static, r.idx.slot, r.sh.slots > 1) {
+                Opnd::Val(b.bind_i32(amdgpu_dsl::I32::c(c * r.sh.slot_stride as i32 + r.sh.base as i32)))
+            } else {
+                Opnd::Val(b.bind_i32(r.base()))
+            }
+        };
         let wl = self.wl;
         let g0a = if do_a {
             let oa = b.add_i32(self.a_org, kb_a);
@@ -560,6 +570,14 @@ impl TdmF4Body {
                 let slot_j = SlotIdx::new(Opnd::I32(j), e_op);
                 let cur = match carried.take() {
                     Some(f) => f,
+                    None if this.vburst => {
+                        let mut pd = new_pend();
+                        let s0 = SlotIdx::new(Opnd::I32(0), e_op);
+                        for it in items.iter() {
+                            emit_item(b, &s0, 0, *it, &mut pd);
+                        }
+                        finish(b, pd)
+                    }
                     None => Frag {
                         fa: (0..nfa).map(|k| Opnd::Var(xvars[k])).collect(),
                         sa: (nfa..nfa + nsa_).map(|k| Opnd::Var(xvars[k])).collect(),
@@ -613,7 +631,7 @@ impl TdmF4Body {
                 }
                 b.wait_lds(0);
                 b.barrier_signal(-1);
-                let skip_next = (kind == 2 || kind == 4 || kind == 5 || kind == 6) && j == 3;   // the last step of a persistent tile: the next tile's first fragments are read by the next tile (its prologue), nothing of this tile reads a carried stage
+                let skip_next = (kind == 2 || kind == 4 || kind == 5 || kind == 6 || this.vburst) && j == 3;   // the last step of a persistent tile: the next tile's first fragments are read by the next tile (its prologue), nothing of this tile reads a carried stage
                 let mut nextp = new_pend();
                 let mut n_next = 0usize;
                 let nxt_gen: Opnd = match (kind, j) {
