@@ -1,6 +1,6 @@
 # gfx1250 WMMA probes on hardware (own-compiled): probe_g1250_wmma_{fp8,fp8_k128,f4}; emit, assemble with the node's clang, run kernel-opt's wmma host via gpurun. Stops at the first failure or hang.
 set -u
-type mxbuild >/dev/null 2>&1 || mxbuild() { "$@"; }   # (mi450-exec defines it: HIP hosts are built inside the docker image on node3)
+type mxbuild >/dev/null 2>&1 || mxbuild() { "$@"; }   # (mi450-exec defines it: HIP hosts are built inside the node's docker image)
 cd "$SRC"
 O="$W/g1wmma"; rm -rf "$O"; mkdir -p "$O"
 cargo build --release --bin amdc -j 64 2>&1 | tail -1

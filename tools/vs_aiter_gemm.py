@@ -9,7 +9,7 @@ aiter = every code object of the family's directory the host supports, the faste
 import argparse, json, os, re, statistics, subprocess, sys
 
 ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), '..'))
-HSA = os.environ.get('AITER_HSA', '/shared/user/sessions/aiter_src/hsa/gfx950')
+HSA = os.environ.get('AITER_HSA', '')
 ROCM = os.environ.get('ROCM_PATH', '/opt/rocm-7.0.2')
 CLANG = os.environ.get('CLANG', '/opt/rocm-10.1.0/llvm/bin/clang')
 

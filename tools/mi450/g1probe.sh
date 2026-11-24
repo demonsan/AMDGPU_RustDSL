@@ -1,7 +1,7 @@
 # gfx1250 G1 probes on hardware: build amdc, emit probe_g1250_{add,math,tdm} for gfx1250, assemble with the node's clang, run the hosts via gpurun (smallest configuration first, hard timeouts).
 # Stops at the first failure or hang (exit != 0): report, do not retry.
 set -u
-type mxbuild >/dev/null 2>&1 || mxbuild() { "$@"; }   # (mi450-exec defines it: HIP hosts are built inside the docker image on node3)
+type mxbuild >/dev/null 2>&1 || mxbuild() { "$@"; }   # (mi450-exec defines it: HIP hosts are built inside the node's docker image)
 cd "$SRC"
 O="$W/g1probe"; rm -rf "$O"; mkdir -p "$O"
 cargo build --release --bin amdc -j 64 2>&1 | tail -2

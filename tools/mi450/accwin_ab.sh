@@ -1,7 +1,7 @@
 # back-end option A/B on an MXFP4 kernel (KERNEL, BM, BN; A built with A_ENV, B with B_ENV; default B = AMDC_ACCWIN=1); smallest shape first,
 # every run checked, stop at the first failure; then 3 alternating pairs at 4096 / 8192.
 set -u
-type mxbuild >/dev/null 2>&1 || mxbuild() { "$@"; }   # (mi450-exec defines it: HIP hosts are built inside the docker image on node3)
+type mxbuild >/dev/null 2>&1 || mxbuild() { "$@"; }   # (mi450-exec defines it: HIP hosts are built inside the node's docker image)
 cd $SRC; A=$CARGO_TARGET_DIR/release/amdc; CL=/opt/rocm/llvm/bin/clang; O=$W/f4acc; rm -rf $O; mkdir -p $O
 [ -z "${IDLE_GPU:-}" ] && { echo NO-IDLE-GPU; exit 251; }
 cargo build -q --release -j 64 --bin amdc 2>&1 | grep -E "^error" | head -3

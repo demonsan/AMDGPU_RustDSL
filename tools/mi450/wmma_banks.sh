@@ -5,7 +5,7 @@
 # src2 [5:4], dst [7:6]. Every variant declares 1024 VGPRs (same occupancy). `sw*`: the setting re-written before every WMMA.
 # AMDC_WB_CHECK=1: one workgroup per variant with the result checksum only (variants with dst window == src2 window must agree).
 set -u
-type mxbuild >/dev/null 2>&1 || mxbuild() { "$@"; }   # (mi450-exec defines it: HIP hosts are built inside the docker image on node3)
+type mxbuild >/dev/null 2>&1 || mxbuild() { "$@"; }   # (mi450-exec defines it: HIP hosts are built inside the node's docker image)
 cd "$SRC"; O=$W/wbanks; rm -rf $O; mkdir -p $O
 [ -z "${IDLE_GPU:-}" ] && { echo NO-IDLE-GPU; exit 251; }
 cargo build -q --release --bin amdc 2>&1 | grep -E "^error" | head -3

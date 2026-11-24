@@ -1,8 +1,8 @@
 # persistent vs non-persistent MXFP4 kernel (KA = non-persistent, KB = its persistent twin, tile BM x BN), gated: the persistent kernel at
 # the smallest shape first (its smoke launch is one workgroup per tile column), every run checked (bad = 0), stop at the first failure;
-# then 3 alternating pairs at 4096^3 / 8192^3 with PERSIST=${G:-256} workgroups. Never GPU 3 on node1.
+# then 3 alternating pairs at 4096^3 / 8192^3 with PERSIST=${G:-256} workgroups.
 set -u
-type mxbuild >/dev/null 2>&1 || mxbuild() { "$@"; }   # (mi450-exec defines it: HIP hosts are built inside the docker image on node3)
+type mxbuild >/dev/null 2>&1 || mxbuild() { "$@"; }   # (mi450-exec defines it: HIP hosts are built inside the node's docker image)
 cd $SRC; A=$CARGO_TARGET_DIR/release/amdc; CL=/opt/rocm/llvm/bin/clang; O=$W/f4persist; rm -rf $O; mkdir -p $O
 [ -z "${IDLE_GPU:-}" ] && { echo NO-IDLE-GPU; exit 251; }
 cargo build -q --release -j 64 --bin amdc 2>&1 | grep -E "^error" | head -3

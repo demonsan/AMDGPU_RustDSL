@@ -1,7 +1,7 @@
 # Loop-head alignment A/B (AMDC_LOOP_ALIGN = 0 / 6 / 7): encoder byte check vs clang, one cluster first, the 4096^3 full check, then paired
 # 8192^3 timing; the MLA through mla_pair.sh. Stop at the first anomaly.
 set -u
-type mxbuild >/dev/null 2>&1 || mxbuild() { "$@"; }   # (mi450-exec defines it: HIP hosts are built inside the docker image on node3)
+type mxbuild >/dev/null 2>&1 || mxbuild() { "$@"; }   # (mi450-exec defines it: HIP hosts are built inside the node's docker image)
 cd "$SRC"; O=$W/lalign; rm -rf $O; mkdir -p $O
 [ -z "${IDLE_GPU:-}" ] && { echo NO-IDLE-GPU; exit 251; }
 cargo build -q --release --bin amdc 2>&1 | grep -E "^error" | head -3

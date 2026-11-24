@@ -1,5 +1,5 @@
-# Docker mode smoke test (mi450-exec.ps1 on node3): the host builds amdc and the code object; the HIP host program is built IN the container (mxbuild), the GPU run goes through gpurun -> gpu-lock on the
-# host -> docker run of the pinned image. One workgroup of probe_g1250_add first; stops at the first anomaly.
+# Docker mode smoke test (mi450-exec.ps1 on a docker node): the host builds amdc and the code object; the HIP host program is built IN the container (mxbuild), the GPU run goes through gpurun -> the node's GPU lock on the
+# host -> docker run of the node's image. One workgroup of probe_g1250_add first; stops at the first anomaly.
 set -u
 cd "$SRC"; O=$W/dsmoke; rm -rf $O; mkdir -p $O
 echo "docker: $(docker version --format '{{.Server.Version}}' 2>&1 | head -1)"

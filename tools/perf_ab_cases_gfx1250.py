@@ -1,7 +1,7 @@
 """The case library of tools/perf_ab.py for the MI450 (gfx1250) nodes: `perf_ab.py --arch gfx1250` (docs/mi450-nodes.md, docs/perf-ab.md).
 
 Same contract as tools/perf_ab_cases.py (a case = what one commit executes + how the result is read + an optional vendor side), with the gfx1250 conventions:
-- every GPU run goes through the PERF_AB_GPU_WRAP prefix (`timeout -s KILL` and, on the lock node, gpu-lock), the GPU is the idle one the runner picked (HIP_VISIBLE_DEVICES);
+- every GPU run goes through the PERF_AB_GPU_WRAP prefix (`timeout -s KILL` and the node's GPU lock), the GPU is the idle one the runner picked (HIP_VISIBLE_DEVICES);
 - the hosts print ONE JSON line per run after their human line: {"host":..,"kernel":..,"shape":{..},"us":..,"tflops"|"gbs":..,"bad":N,"ok":bool}; the metrics are `json_us` / `json_tflops` / `json_gbs`;
 - hang safety: every host polls its waits against a deadline and leaves with exit 124 WITHOUT touching the device again; a case never retries (a non-zero exit is a FAIL of the case, reported, not repeated);
 - the vendor side is runtime-only content: the code objects live in $AITER_HSA (default $BASE/vendor/gfx1250 on the node), never in the repo; a case whose vendor code object is missing simply has no vendor side.

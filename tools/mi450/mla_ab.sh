@@ -1,7 +1,7 @@
 # MLA (kernel-opt's mla_g1250_qh16) A/B: $W/mla/a.s and $W/mla/b.s prepared by `amdc emit` from the two source versions; smallest shape first,
 # each run must print MLA_OK, stop at the first failure; then alternating pairs on the larger shapes, the vendor kernel for reference. Never GPU 3.
 set -u
-type mxbuild >/dev/null 2>&1 || mxbuild() { "$@"; }   # (mi450-exec defines it: HIP hosts are built inside the docker image on node3)
+type mxbuild >/dev/null 2>&1 || mxbuild() { "$@"; }   # (mi450-exec defines it: HIP hosts are built inside the node's docker image)
 cd "$SRC"
 O="$W/mla"
 [ -z "${IDLE_GPU:-}" ] && { echo "NO-IDLE-GPU"; exit 251; }

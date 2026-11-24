@@ -1,7 +1,7 @@
 # probe_g1250_permpk16 on the GPU, gated (a mistake here can hang the device): the emitted text is checked first (entry prologue, a safe
 # follower or v_nop after every v_perm_pk16_*, no EXEC write, G5 clean), then WGS=1 with a 5 s watchdog; WGS=64 only if that was clean.
 set -u
-type mxbuild >/dev/null 2>&1 || mxbuild() { "$@"; }   # (mi450-exec defines it: HIP hosts are built inside the docker image on node3)
+type mxbuild >/dev/null 2>&1 || mxbuild() { "$@"; }   # (mi450-exec defines it: HIP hosts are built inside the node's docker image)
 cd $SRC; A=$CARGO_TARGET_DIR/release/amdc; CL=/opt/rocm/llvm/bin/clang; O=$W/permpk16; rm -rf $O; mkdir -p $O
 [ -z "${IDLE_GPU:-}" ] && { echo NO-IDLE-GPU; exit 251; }
 cargo build -q --release -j 64 --bin amdc 2>&1 | grep -E "^error" | head -3
@@ -33,7 +33,7 @@ mxbuild /opt/rocm/bin/amdclang++ -x hip -O2 --offload-arch=gfx1250 --rocm-path=/
 echo "--- GPU: $IDLE_GPU"
 export PROBE_WATCHDOG_S=5
 out=$(WGS=1 gpurun $O/host permpk16 $O/$k.co $k 2>&1); rc=$?
-echo "$out" | grep -vE "gpu-lock" | tail -8; echo "rc=$rc"
+echo "$out" | grep -vE "holding GPU" | tail -8; echo "rc=$rc"
 echo "$out" | grep -q "PROBE_OK" && [ $rc = 0 ] || { echo "STOP-ANOMALY (GPU $IDLE_GPU)"; exit 3; }
 out=$(WGS=64 gpurun $O/host permpk16 $O/$k.co $k 2>&1); rc=$?
 echo "$out" | grep -E "permpk16:|HANG|error" | tail -3; echo "rc=$rc"

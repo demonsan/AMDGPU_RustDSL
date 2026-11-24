@@ -4,7 +4,7 @@
 # WMMA wins even with more cycles per tile, and 12-launch bursts (the usual timing loop) hide the throttling (the shipped bf16 kernel is 8 - 17 % slower
 # sustained than in bursts, the vendor 1 - 2 %). Sustained numbers are the production truth for big GEMMs.
 #
-# Usage:   mi450-exec.ps1 -Node node3 -Sync -Tag <tag> -Repo <checkout> -TimeoutSec 3000 -GpuTimeoutSec 2600 -PayloadFile tools/mi450/energy_ab.sh
+# Usage:   mi450-exec.ps1 -Node <node> -Sync -Tag <tag> -Repo <checkout> -TimeoutSec 3000 -GpuTimeoutSec 2600 -PayloadFile tools/mi450/energy_ab.sh
 # Config:  a shell file (default tools/mi450/energy_ab.conf in the synced checkout; override with ENERGY_AB_CONF=<path relative to the checkout>) that sets
 #            SHAPES="16384x16384x8192 8192x8192x4096"        # MxNxK, M and N multiples of 256, K a multiple of 1024
 #            SECONDS_RUN=2                                   # sustained duration of every run (STANDING LIMIT: at most 2 s)
@@ -14,7 +14,7 @@
 #                      "vendorB|vendorB"  "vendorAB|vendorAB" )                       # the vendor's BpreShuffle / ABpreShuffle 256x256 ps kernel
 # Output:  per run: loaded samples (power >= 2000 W), mean socket power (W), mean GFX clock (mean over the GFX domains of amd-smi), us per launch,
 #          nJ per WMMA (power x us / WMMAs per launch), and the time against the first kernel of the list; raw samples in $W/pw_<label>_<shape>_<round>.txt.
-# No-smi nodes (node2 / node4: MX_NOSMI=1 from mi450-exec, or ENERGY_AB_NOSMI=1): TIMING-ONLY mode - the same sustained, alternating runs
+# No-smi nodes (MX_NOSMI=1 from mi450-exec, or ENERGY_AB_NOSMI=1): TIMING-ONLY mode - the same sustained, alternating runs
 #          (>= SECONDS_RUN per launch loop), us per launch and the time against the first kernel; no power / clock sampling, no nJ.
 # Method:  amd-smi metric --power --clock every ~0.3 s while the kernel loops (own_host: iters = SECONDS_RUN / the calibrated us; vendor_host:
 #          MIN_SAMPLE_MS); samples from t0 + 1 s to t1 - 0.5 s with power >= 2000 W; WMMAs per launch = (M / 256) (N / 256) x 8 x 16 x (K / 128).

@@ -3,7 +3,7 @@
 # Images live under /tmp so the shared home stays clean.
 set -euo pipefail
 REPO="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
-ROOT="${AMD_PODMAN_ROOT:-/tmp/user-podman}"
+ROOT="${AMD_PODMAN_ROOT:-/tmp/${USER}-podman}"
 export XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-/tmp/xdg-$USER}"
 mkdir -p "$XDG_RUNTIME_DIR"
 chmod 700 "$XDG_RUNTIME_DIR"

@@ -2,7 +2,7 @@
 # kernel start sequence. AMDC_MODE2_SITES lists the dependencies mode 2 leaves to software in that code (LLVM's expert-mode model:
 # va_vdst / vm_vsrc); every kernel's own host checks the results; 5 rounds under contention. Never on GPU 3.
 set -u
-type mxbuild >/dev/null 2>&1 || mxbuild() { "$@"; }   # (mi450-exec defines it: HIP hosts are built inside the docker image on node3)
+type mxbuild >/dev/null 2>&1 || mxbuild() { "$@"; }   # (mi450-exec defines it: HIP hosts are built inside the node's docker image)
 cd "$SRC"
 O="$W/mode2"; export MODE=${MODE:-2}; rm -rf "$O"; mkdir -p "$O"
 echo RUNNING > "$O/STATUS"

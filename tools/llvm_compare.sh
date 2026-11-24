@@ -5,7 +5,7 @@
 set -uo pipefail
 REPO="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"; cd "$REPO"
 SW="${1:-build/llvm_sweep}"; OUT=build/llvm_compare; mkdir -p "$OUT"
-LLC="${LLC:-/shared/user/llvm-tools/rocm-10.1.0/bin/llc}"
+LLC="${LLC:?set LLC to an llc binary of the ROCm LLVM}"
 norm() { sed -E 's/;.*$//; s/[[:space:]]+/ /g; s/^ //; s/ $//; s/v\[[0-9]+:[0-9]+\]/v[N:N]/g; s/s\[[0-9]+:[0-9]+\]/s[N:N]/g; s/\bv[0-9]+\b/vN/g; s/\bs[0-9]+\b/sN/g; s/\bvcc_lo\b/vcc/g'; }
 n=0; ident=0; same=0; diff=0; miss=0
 printf "%-26s %-9s | %s\n" CASE VERDICT "llc  ||  ours"

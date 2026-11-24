@@ -7,7 +7,7 @@ OUT=${1:-build/vs_aiter_moe}
 AMDC=${AMDC:-/tmp/target-kfmha/release/amdc}
 CLANG=${CLANG:-/opt/rocm-10.1.0/llvm/bin/clang}
 ROCM=${ROCM_PATH:-/opt/rocm-7.0.2}
-HSA=${AITER_HSA:-/shared/user/sessions/aiter_src/hsa/gfx950}
+HSA=${AITER_HSA:-}
 mkdir -p "$OUT"
 emit() { [ -s "$OUT/$1.co" ] || { "$AMDC" emit "$1" --backend own --out "$OUT/$1.s" >"$OUT/$1.log" 2>&1 && "$CLANG" -x assembler -target amdgcn-amd-amdhsa -mcpu=gfx950 -mcode-object-version=6 -o "$OUT/$1.co" "$OUT/$1.s"; } || echo "EMIT FAIL $1"; }
 vname() { strings "$1" | grep -m1 '^_ZN'; }

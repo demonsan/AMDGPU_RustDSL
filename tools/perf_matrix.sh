@@ -11,7 +11,7 @@ REPS="${REPS:-5}"; export HIP_VISIBLE_DEVICES="${HIP_VISIBLE_DEVICES:-0}"; WHAT=
 asm() { "$CL" -x assembler -target amdgcn-amd-amdhsa -mcpu=gfx950 -mcode-object-version=6 -o "$2" "$1" || exit 1; }
 
 if [ "$WHAT" = fmha ] || [ "$WHAT" = all ]; then
-  REF_CO="${REF_CO:-/shared/user/sessions/ref_mxfp8.co}"; P=fmha_fwd_hd128_mxfp8_v3
+  REF_CO="${REF_CO:-}"; P=fmha_fwd_hd128_mxfp8_v3
   for k in vs128 t128 kvsplit kvsplit_combine8h; do "$AMDC" emit ${P}_$k --backend auto --out build/pm/$k.s >/dev/null || exit 1; asm build/pm/$k.s build/pm/$k.co; done
   g++ -O2 -std=c++17 -D__HIP_PLATFORM_AMD__ tests/gpu/ref_host.cpp -o build/pm/ref_host -I"$R/include" -Itests/gpu -I. -L"$R/lib" -lamdhip64 -Wl,-rpath,"$R/lib" || exit 1
   rh() { # B H S SK gqa [extra env...]
@@ -39,7 +39,7 @@ if [ "$WHAT" = fmha ] || [ "$WHAT" = all ]; then
 fi
 
 if [ "$WHAT" = gemm ] || [ "$WHAT" = all ]; then
-  CO_DIR="${GEMM_CO_DIR:-/shared/user/sessions/aiter_pr6696_co}"; VAR="${REF_VARIANT:-pm0_sp64_u2_gm16_wide1_vf1}"
+  CO_DIR="${GEMM_CO_DIR:-}"; VAR="${REF_VARIANT:-pm0_sp64_u2_gm16_wide1_vf1}"
   IMG="$CO_DIR/opus_gemm_gfx950_4wave_pin_agpr_co_256x256x256x128_2x2_16x16x128_1x128x128_${VAR}.co"; SYM=$(strings -a "$IMG" | grep -m1 -E '^opus_gemm_gfx950_4wave_pin_agpr_co_.*_vf[01]$')
   "$AMDC" emit gemm_mxfp8_bs_v4 --backend=own --out build/pm/gemm_v4.s >/dev/null || exit 1; asm build/pm/gemm_v4.s build/pm/gemm_v4.co
   g++ -O3 -march=native -std=c++17 -D__HIP_PLATFORM_AMD__ tests/gpu/gemm_ref_host.cpp -o build/pm/gemm_ref_host -I"$R/include" -Itests/gpu -I. -L"$R/lib" -lamdhip64 -Wl,-rpath,"$R/lib" || exit 1

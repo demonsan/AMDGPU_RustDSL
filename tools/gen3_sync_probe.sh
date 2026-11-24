@@ -34,10 +34,10 @@ done
 echo "[gen3] assembled; building host"
 g++ -O2 -std=c++17 -D__HIP_PLATFORM_AMD__ tools/gen3_sync_host.cpp -o "$OUT/gen3_host" -I"$HIPROOT/include" -L"$HIPROOT/lib" -lamdhip64 -Wl,-rpath,"$HIPROOT/lib" || exit 1
 run_one() { "$OUT/gen3_host" "$OUT/$1.co" "$1"; }
-if command -v gpu-lock >/dev/null 2>&1; then
-  echo "[gen3] using gpu-lock"
-  gpu-lock bash -c "$(declare -f run_one); cd '$PWD'; for k in block_bal soft_bal block_asym soft_asym none_bal soft_badcnt; do run_one \$k; done"
+if [ -n "${GPU_LOCK:-}" ]; then
+  echo "[gen3] using the GPU lock (GPU_LOCK)"
+  $GPU_LOCK bash -c "$(declare -f run_one); cd '$PWD'; for k in block_bal soft_bal block_asym soft_asym none_bal soft_badcnt; do run_one \$k; done"
 else
-  echo "[gen3] gpu-lock not installed; running directly"
+  echo "[gen3] no GPU lock (GPU_LOCK unset); running directly"
   for k in block_bal soft_bal block_asym soft_asym none_bal soft_badcnt; do run_one $k; done
 fi

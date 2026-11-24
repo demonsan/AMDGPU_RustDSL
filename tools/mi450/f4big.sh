@@ -1,7 +1,7 @@
 # the vendor-shaped MXFP4 variant (256 x 256 per workgroup, ks = 2) vs 128 x 128 ks2 and the vendor f4gemm, gated: one workgroup first,
-# then small -> large; every run checked (bad = 0), stop at the first failure. Never GPU 3 on node1.
+# then small -> large; every run checked (bad = 0), stop at the first failure.
 set -u
-type mxbuild >/dev/null 2>&1 || mxbuild() { "$@"; }   # (mi450-exec defines it: HIP hosts are built inside the docker image on node3)
+type mxbuild >/dev/null 2>&1 || mxbuild() { "$@"; }   # (mi450-exec defines it: HIP hosts are built inside the node's docker image)
 cd $SRC; A=$CARGO_TARGET_DIR/release/amdc; CL=/opt/rocm/llvm/bin/clang; O=$W/f4big; rm -rf $O; mkdir -p $O
 [ -z "${IDLE_GPU:-}" ] && { echo NO-IDLE-GPU; exit 251; }
 cargo build -q --release -j 64 --bin amdc 2>&1 | grep -E "^error" | head -3

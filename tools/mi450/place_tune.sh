@@ -3,7 +3,7 @@
 # ROUNDS times interleaved. Prints the kd line that pins the best placement (`loop_pad:<head>` = P) when it beats the base by > 2 %.
 #   K=<kernel> HEAD=<i> [RANGE=4096] [STEP=128] [TOP=3] [ROUNDS=3] [ARGS="M N K iters bm bn bk" | MLA: ARGS="B CTX"] [extra host env]
 set -u
-type mxbuild >/dev/null 2>&1 || mxbuild() { "$@"; }   # (mi450-exec defines it: HIP hosts are built inside the docker image on node3)
+type mxbuild >/dev/null 2>&1 || mxbuild() { "$@"; }   # (mi450-exec defines it: HIP hosts are built inside the node's docker image)
 cd "$SRC"; O=$W/ptune; rm -rf $O; mkdir -p $O
 [ -z "${IDLE_GPU:-}" ] && { echo NO-IDLE-GPU; exit 251; }
 cargo build -q --release --bin amdc 2>&1 | grep -E "^error" | head -3

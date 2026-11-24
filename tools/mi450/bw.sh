@@ -1,6 +1,6 @@
 # HBM read-bandwidth probes (probe_g1250_bw_load / _tdm, tests/gpu/g1250_bw_host.cpp): smallest first, stop at the first failure.
 set -u
-type mxbuild >/dev/null 2>&1 || mxbuild() { "$@"; }   # (mi450-exec defines it: HIP hosts are built inside the docker image on node3)
+type mxbuild >/dev/null 2>&1 || mxbuild() { "$@"; }   # (mi450-exec defines it: HIP hosts are built inside the node's docker image)
 cd "$SRC"
 O=$W/bw; rm -rf $O; mkdir -p $O
 [ -z "${IDLE_GPU:-}" ] && { echo NO-IDLE-GPU; exit 251; }

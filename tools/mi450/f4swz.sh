@@ -1,6 +1,6 @@
 # tile-order swizzle: epit_roles / epit_roles_relax with and without SWIZZLE=G over shapes; hard timeouts
 set -u
-type mxbuild >/dev/null 2>&1 || mxbuild() { "$@"; }   # (mi450-exec defines it: HIP hosts are built inside the docker image on node3)
+type mxbuild >/dev/null 2>&1 || mxbuild() { "$@"; }   # (mi450-exec defines it: HIP hosts are built inside the node's docker image)
 cd "$SRC"
 O="$W/f4swz"; rm -rf "$O"; mkdir -p "$O"
 cargo build --release --bin amdc -j 64 2>&1 | grep -E "^error|Finished" | head -3

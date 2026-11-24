@@ -1,7 +1,7 @@
-# L2 / memory traffic per dispatch (pmc_run.sh, the counters that count on node3): the MXFP4 GEMM kernels D / M / PCC and the vendor f4gemm
+# L2 / memory traffic per dispatch (pmc_run.sh, the counters that count on the node): the MXFP4 GEMM kernels D / M / PCC and the vendor f4gemm
 # at 8192^3 and 4096^3, the MLA _ws and the vendor MLA at 128 x 8192. Three short passes (GL2C takes at most four counters per pass) per run (the whole-node lock is held per pass only).
 set -u
-type mxbuild >/dev/null 2>&1 || mxbuild() { "$@"; }   # (mi450-exec defines it: HIP hosts are built inside the docker image on node3)
+type mxbuild >/dev/null 2>&1 || mxbuild() { "$@"; }   # (mi450-exec defines it: HIP hosts are built inside the node's docker image)
 cd "$SRC"
 A="$CARGO_TARGET_DIR/release/amdc"; CL=/opt/rocm/llvm/bin/clang; O=$W/pmctraffic; rm -rf $O; mkdir -p $O
 cargo build -q --release -j 64 --bin amdc 2>&1 | grep -E "^error" | head -3
@@ -21,7 +21,7 @@ pass() { tag=$1; filt=$2; shift 2
   for set in "$P1" "$P2" "$P3"; do
     PASS_TIMEOUT=90 bash tools/mi450/pmc_run.sh $tag $GPU "$set" "$@" > $O/last.txt 2>&1
     grep -qE '"bad":0|MLA_OK' $O/last.txt || { echo "[$tag] RUN-FAIL: $(grep -E 'bad|FAIL|HANG|rror' $O/last.txt | head -2 | cut -c1-200)"; return; }
-    L=$(ls -d /data/user/amdrustdsl/pmc/$tag/pass_* | tail -1)
+    L=$(ls -d $BASE/pmc/$tag/pass_* | tail -1)
     python3 tools/mi450/pmc_sum.py $L "$filt" | sed "s/^/[$tag] /" | cut -c1-600
   done; }
 for sh in "8192 8192 8192" "4096 4096 4096"; do

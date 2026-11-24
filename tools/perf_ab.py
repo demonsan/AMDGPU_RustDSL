@@ -125,10 +125,10 @@ if '--arch' in sys.argv:
 _MI450 = ARCH != 'gfx950'
 ROCM = env_default('ROCM_PATH', '/opt/rocm' if _MI450 else '/opt/rocm-7.0.2')
 CLANG = env_default('CLANG', '/opt/rocm/llvm/bin/clang' if _MI450 else '/opt/rocm-10.1.0/llvm/bin/clang')
-HSA = env_default('AITER_HSA', os.path.join(os.environ.get('BASE', '/data/user/amdrustdsl'), 'vendor', ARCH) if _MI450 else '/shared/user/sessions/aiter_src/hsa/gfx950')
-# every GPU run goes through this command prefix (mi450-exec.ps1 sets it: `timeout -s KILL N` and, on the lock node, `/usr/local/bin/gpu-lock`); empty = none
+HSA = env_default('AITER_HSA', os.path.join(os.environ.get('BASE', os.environ['BASE'] + ''), 'vendor', ARCH) if _MI450 else '')
+# every GPU run goes through this command prefix (mi450-exec.ps1 sets it: `timeout -s KILL N` and the node's GPU lock); empty = none
 GPU_WRAP = shlex.split(os.environ.get('PERF_AB_GPU_WRAP', ''))
-REF_CO = env_default('REF_CO', '/shared/user/sessions/ref_mxfp8.co')
+REF_CO = env_default('REF_CO', '')
 
 
 def sh(cmd, cwd=None, env=None, timeout=None, check=False):

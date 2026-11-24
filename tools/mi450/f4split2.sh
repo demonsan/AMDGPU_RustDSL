@@ -1,7 +1,7 @@
 # regression + A/B of the promoted persistent-cluster kernel (PCC = ..._c4x4_lock_persist_carry) against the default (D) and the multicast kernel (M), with the clock of the stamped runs:
 # paired alternating, 2 reps; PERSIST defaults to 256 (the host). Shapes: outputs divisible by 4 x 4 tiles, K a multiple of 1024 and >= 2048.
 set -u
-type mxbuild >/dev/null 2>&1 || mxbuild() { "$@"; }   # (mi450-exec defines it: HIP hosts are built inside the docker image on node3)
+type mxbuild >/dev/null 2>&1 || mxbuild() { "$@"; }   # (mi450-exec defines it: HIP hosts are built inside the node's docker image)
 cd "$SRC"
 O="$W/f4pcc"; rm -rf "$O"; mkdir -p "$O"
 cargo build --release --bin amdc -j 64 2>&1 | grep -E "^error" | head -3

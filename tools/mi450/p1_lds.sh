@@ -1,7 +1,7 @@
 # P1: plain LDS round trip over the whole allocation (below / above 64 KiB, unaligned 86784 and aligned 163840), single workgroup first,
 # then many concurrent workgroups. Stops at the first failure or hang. Never on GPU 3 (the hung one).
 set -u
-type mxbuild >/dev/null 2>&1 || mxbuild() { "$@"; }   # (mi450-exec defines it: HIP hosts are built inside the docker image on node3)
+type mxbuild >/dev/null 2>&1 || mxbuild() { "$@"; }   # (mi450-exec defines it: HIP hosts are built inside the node's docker image)
 cd "$SRC"
 O="$W/p1"; rm -rf "$O"; mkdir -p "$O"
 echo RUNNING > "$O/STATUS"

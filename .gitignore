@@ -33,3 +33,7 @@ Thumbs.db
 _tools/
 __pycache__/
 *.pyc
+
+# node configuration of tools/mi450/mi450-exec.ps1 (hosts, users, paths, images): local only
+tools/mi450/nodes.local.json
+

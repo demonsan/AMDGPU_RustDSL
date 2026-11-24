@@ -31,7 +31,7 @@ P="${1:?usage: tools/port_gate.sh <kernel_prefix> [tag]}"
 TAG="${2:-$(echo "$P" | tr -c 'A-Za-z0-9_\n' '_')}"
 ROC="${ROCM_PATH:-/opt/rocm-7.0.2}"
 CL="${ASM_ROC:-/opt/rocm-10.1.0}/llvm/bin/clang"
-REF_CO="${REF_CO:-/shared/user/sessions/ref_mxfp8.co}"
+REF_CO="${REF_CO:-}"
 GPU="${HIP_VISIBLE_DEVICES:-0}"; export HIP_VISIBLE_DEVICES="$GPU"
 . "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/gpu_guard.sh"   # GPU tests only on GPUs 0-3
 PERF_REPS="${PERF_REPS:-5}"; PERF_TOL="${PERF_TOL:-0.97}"; STRESS_RUNS="${STRESS_RUNS:-300}"; STRESS_MAXDIFF="${STRESS_MAXDIFF:-0.15}"   # shipped baseline: 0.066 (B1H2S200 split4) / 0.098 (B1H8S2048); recalibrate if a corruption could hide below it

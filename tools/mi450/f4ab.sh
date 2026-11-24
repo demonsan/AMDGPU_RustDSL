@@ -1,7 +1,7 @@
 # paired A/B of the MXFP4 kernel: B = this build, A = the same build with one back-end option off (AMDC_AB_OFF=<env var to set for A>);
 # smallest shape first, every run checked (bad = 0), stop at the first failure; then 3 alternating pairs per large shape. Never on GPU 3.
 set -u
-type mxbuild >/dev/null 2>&1 || mxbuild() { "$@"; }   # (mi450-exec defines it: HIP hosts are built inside the docker image on node3)
+type mxbuild >/dev/null 2>&1 || mxbuild() { "$@"; }   # (mi450-exec defines it: HIP hosts are built inside the node's docker image)
 cd "$SRC"
 O="$W/f4ab"; rm -rf "$O"; mkdir -p "$O"
 [ -z "${IDLE_GPU:-}" ] && { echo "NO-IDLE-GPU"; exit 251; }

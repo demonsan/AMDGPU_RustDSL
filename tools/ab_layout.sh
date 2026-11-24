@@ -12,7 +12,7 @@ irsrc() { case "$1" in *.ir) echo "--from-ir $1";; *) echo "$1";; esac; }
 cd "$(cd "$(dirname "$0")/.." && pwd)"; mkdir -p build/abl
 MODE=$1; shift
 R=/opt/rocm-7.0.2; CL=/opt/rocm-10.1.0/llvm/bin/clang
-A=${AMDC:-${AMD_CARGO_TARGET:-/tmp/amd-rust-dsl-target}/debug/amdc}; V=${REF_CO:-/shared/user/sessions/ref_mxfp8.co}
+A=${AMDC:-${AMD_CARGO_TARGET:-/tmp/amd-rust-dsl-target}/debug/amdc}; V=${REF_CO:-}
 PADS=${LAYOUT_PADS-0 1 2 3 4 5 6 7}
 [ -x build/ff/ref_host ] || { mkdir -p build/ff; g++ -O2 -std=c++17 -D__HIP_PLATFORM_AMD__ tests/gpu/ref_host.cpp -o build/ff/ref_host -I$R/include -L$R/lib -lamdhip64 -Wl,-rpath,$R/lib; }
 [ -x build/gemm_ref_host ] || g++ -O2 -std=c++17 -D__HIP_PLATFORM_AMD__ tests/gpu/gemm_ref_host.cpp -o build/gemm_ref_host -I"$R/include" -Itests/gpu -I. -L"$R/lib" -lamdhip64 -Wl,-rpath,"$R/lib" || exit 1

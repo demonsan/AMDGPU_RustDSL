@@ -7,7 +7,7 @@ export HIP_VISIBLE_DEVICES="${HIP_VISIBLE_DEVICES:-0}"
 . "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/gpu_guard.sh"   # GPU tests only on GPUs 0-3
 REPO="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"; cd "$REPO"; mkdir -p build
 ROC="${ROCM_PATH:-/opt/rocm-7.0.2}"
-CO_DIR="${GEMM_CO_DIR:-/shared/user/sessions/aiter_pr6696_co}"
+CO_DIR="${GEMM_CO_DIR:-}"
 VAR="${REF_VARIANT:-pm0_sp64_u2_gm16_wide1_vf1}"
 IMG="$CO_DIR/opus_gemm_gfx950_4wave_pin_agpr_co_256x256x256x128_2x2_16x16x128_1x128x128_${VAR}.co"
 [ -f "$IMG" ] || { echo "missing $IMG (copy csrc/opus_gemm/gen_co/gfx950/*.co of the PR there)"; exit 1; }

@@ -11,7 +11,7 @@ DEC=${ATT_DECODER_DIR:-/opt/rocm-10.1.0/lib}
 AMDC=${AMDC:-/tmp/target-kfmha/release/amdc}
 SFX=""; [ "$C" = 1 ] && SFX=_causal
 K=fmha_fwd_hd128_fp8pt_v3$SFX
-V=${AITER_HSA:-/shared/user/sessions/aiter_src/hsa/gfx950}/fmha_v3_fwd/fwd_hd128_fp8$SFX.co
+V=${AITER_HSA:-}/fmha_v3_fwd/fwd_hd128_fp8$SFX.co
 VK=$(strings "$V" | grep -m1 '^_ZN')
 O=build/att/$TAG; rm -rf "$O"; mkdir -p "$O"
 $AMDC emit "$K" --backend own --out "$O/k.s" >/dev/null 2>&1 && $CL -x assembler -target amdgcn-amd-amdhsa -mcpu=gfx950 -mcode-object-version=6 -o "$O/k.co" "$O/k.s" || exit 1

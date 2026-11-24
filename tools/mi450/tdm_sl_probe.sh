@@ -1,7 +1,7 @@
 # Evidence probe for g5:tdm_store_before_later_load (tests/gpu/g1250_tdm_sl_host.cpp): one workgroup first, then a full grid many times;
 # stops at the first anomaly (a mismatch, a hang, an error).
 set -u
-type mxbuild >/dev/null 2>&1 || mxbuild() { "$@"; }   # (mi450-exec defines it: HIP hosts are built inside the docker image on node3)
+type mxbuild >/dev/null 2>&1 || mxbuild() { "$@"; }   # (mi450-exec defines it: HIP hosts are built inside the node's docker image)
 cd "$SRC"; O=$W/tdmsl; rm -rf $O; mkdir -p $O
 [ -z "${IDLE_GPU:-}" ] && { echo NO-IDLE-GPU; exit 251; }
 cargo build -q --release --bin amdc 2>&1 | grep -E "^error" | head -3

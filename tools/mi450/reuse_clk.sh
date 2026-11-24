@@ -1,7 +1,7 @@
 # WMMA operand reuse (matrix_a/b_reuse, AMDC_WMMA_REUSE) A/B with the clock and power: PCC (8192^3) and the default D kernel's stamped
 # form (its own shader-cycle clock estimate), paired alternating, 3 reps. Clock / power: amd-smi sampled during a long run (REPS launches).
 set -u
-type mxbuild >/dev/null 2>&1 || mxbuild() { "$@"; }   # (mi450-exec defines it: HIP hosts are built inside the docker image on node3)
+type mxbuild >/dev/null 2>&1 || mxbuild() { "$@"; }   # (mi450-exec defines it: HIP hosts are built inside the node's docker image)
 cd "$SRC"
 O="$W/reuseclk"; rm -rf "$O"; mkdir -p "$O"
 [ -z "${IDLE_GPU:-}" ] && { echo NO-IDLE-GPU; exit 251; }

@@ -11,9 +11,9 @@
 # Usage: bash tools/llvm_conformance.sh [lit|table|idem|all]   (default all)
 set -uo pipefail
 REPO="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-LLVM_SRC="${LLVM_SRC:-/shared/user/llvm-src/rocm-10.1.0}"
-LLVM_BUILD="${LLVM_BUILD:-/shared/user/llvm-src/build-rocm-10.1.0}"
-LLVM_TOOLS="${LLVM_TOOLS:-/shared/user/llvm-tools/rocm-10.1.0/bin}"
+LLVM_SRC="${LLVM_SRC:?set LLVM_SRC to an llvm-project checkout}"
+LLVM_BUILD="${LLVM_BUILD:?set LLVM_BUILD to its build dir}"
+LLVM_TOOLS="${LLVM_TOOLS:?set LLVM_TOOLS to the llvm tools bin dir}"
 LLVM_ROCM="${LLVM_ROCM:-/opt/rocm-10.1.0}"
 AMDC="${AMDC:-${AMD_CARGO_TARGET:-/tmp/amd-target-backend}/debug/amdc}"
 WORK="${WORK:-/tmp/llvm-conf}"

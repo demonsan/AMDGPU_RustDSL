@@ -1,6 +1,6 @@
 # P2 (only after P1 passed): a 4 KiB tensor load to LDS 4096 (control), 70000 and 130000 (LDS 163840), read back. Never on GPU 3.
 set -u
-type mxbuild >/dev/null 2>&1 || mxbuild() { "$@"; }   # (mi450-exec defines it: HIP hosts are built inside the docker image on node3)
+type mxbuild >/dev/null 2>&1 || mxbuild() { "$@"; }   # (mi450-exec defines it: HIP hosts are built inside the node's docker image)
 cd "$SRC"
 O="$W/p2"; rm -rf "$O"; mkdir -p "$O"
 echo RUNNING > "$O/STATUS"

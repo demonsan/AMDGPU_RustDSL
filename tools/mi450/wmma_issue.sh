@@ -1,12 +1,12 @@
 # Which encoding detail makes SQ_INST_CYCLES_VALU_WMMA 4 per scaled WMMA for us and ~0.56 for the vendor? probe_g1250_wmma_loop (64
-# register-only scaled f4 WMMAs per iteration) in variants of the same text, each timed and counted (PMC, PME-armed GPU 0):
+# register-only scaled f4 WMMAs per iteration) in variants of the same text, each timed and counted (PMC, GPU 0):
 #   base    as emitted (operand reuse default: 56 / 64 matrix_a_reuse)
 #   noreuse AMDC_NO_WMMA_REUSE
 #   row1    matrix_b_scale:MATRIX_SCALE_ROW1 on every WMMA (the scales are uniform, so the result is the same)
 #   s2v0    the scale prefix's src2 = v0 instead of the inline 0 (the vendor's encoding; raw words)
 #   b78     the matrix half's op_sel_hi bit Inst{78} cleared (256 of the vendor's 1024 WMMAs; raw words)
 set -u
-type mxbuild >/dev/null 2>&1 || mxbuild() { "$@"; }   # (mi450-exec defines it: HIP hosts are built inside the docker image on node3)
+type mxbuild >/dev/null 2>&1 || mxbuild() { "$@"; }   # (mi450-exec defines it: HIP hosts are built inside the node's docker image)
 cd "$SRC"; O=$W/wmmaissue; rm -rf $O; mkdir -p $O
 [ -z "${IDLE_GPU:-}" ] && { echo NO-IDLE-GPU; exit 251; }
 cargo build -q --release -j 64 --bin amdc 2>&1 | grep -E "^error" | head -3

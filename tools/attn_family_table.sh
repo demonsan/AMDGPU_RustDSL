@@ -12,8 +12,8 @@ OUT=${1:-/tmp/attn_table}
 AMDC=${AMDC:-/tmp/target-kfmha/release/amdc}
 CLANG=${CLANG:-/opt/rocm-10.1.0/llvm/bin/clang}
 HIPCC=${HIPCC:-/opt/rocm-7.0.2/bin/hipcc}
-HSA=${AITER_HSA:-/shared/user/sessions/aiter_src/hsa/gfx950}
-REF_CO=${REF_CO:-/shared/user/sessions/ref_mxfp8.co}
+HSA=${AITER_HSA:-}
+REF_CO=${REF_CO:-}
 mkdir -p "$OUT"
 # ONLY=<list of fp8pt,mxfp8,bf16,hd192,bwd>: run only those sections
 sec() { [ -z "${ONLY:-}" ] || [[ ",$ONLY," == *",$1,"* ]]; }

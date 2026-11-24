@@ -1,0 +1,26 @@
+{
+    "known_hosts":  "%USERPROFILE%\\.ssh\\known_hosts",
+    "nodes":  {
+                  "mynode":  {
+                                 "host":  "\u003chost name or address\u003e",
+                                 "user":  "\u003clogin user\u003e",
+                                 "work":  "\u003cwork dir on the node, e.g. $HOME/amdrustdsl\u003e",
+                                 "ssh_opts":  [
+                                                  "-i",
+                                                  "%USERPROFILE%\\.ssh\\\u003ckey\u003e",
+                                                  "-o",
+                                                  "BatchMode=yes"
+                                              ],
+                                 "env":  {
+
+                                         },
+                                 "lock":  "\u003cGPU lock command, {gpu} = the GPU index; empty for none\u003e",
+                                 "nosmi":  false,
+                                 "docker":  false,
+                                 "image":  "\u003cdocker image with ROCm + amdclang++\u003e",
+                                 "mount":  "\u003chost directory mounted at the same path in the container\u003e",
+                                 "rocm":  "\u003cROCm root inside the image when it is not /opt/rocm; optional\u003e",
+                                 "extra":  "\u003cextra bash lines of the bootstrap; optional\u003e"
+                             }
+              }
+}

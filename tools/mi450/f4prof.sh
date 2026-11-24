@@ -1,7 +1,7 @@
 # Where does the time go? Profiling by deletion: the emitted assembly of one kernel with a class of instructions removed (results are wrong by construction; timing only, SKIPCHECK).
 # CPU assembly + GPU timing; every variant is a plain loop-free-of-hazard transformation (no new waits, no new branches); hard timeouts.
 set -u
-type mxbuild >/dev/null 2>&1 || mxbuild() { "$@"; }   # (mi450-exec defines it: HIP hosts are built inside the docker image on node3)
+type mxbuild >/dev/null 2>&1 || mxbuild() { "$@"; }   # (mi450-exec defines it: HIP hosts are built inside the node's docker image)
 cd "$SRC"
 O="$W/f4prof"; rm -rf "$O"; mkdir -p "$O"
 cargo build --release --bin amdc -j 64 2>&1 | grep -E "^error|Finished" | head -3

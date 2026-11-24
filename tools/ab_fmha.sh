@@ -11,7 +11,7 @@ irname() { case "$1" in *.ir) sed -n 's/^dsl "\(.*\)"$/\1/p' "$1" | head -1;; *)
 irsrc() { case "$1" in *.ir) echo "--from-ir $1";; *) echo "$1";; esac; }
 REPO="$(cd "$(dirname "$0")/.." && pwd)"; cd "$REPO"
 R=/opt/rocm-7.0.2; CL=/opt/rocm-10.1.0/llvm/bin/clang
-A=${AMDC:-/tmp/target-kfmha/debug/amdc}; V=${REF_CO:-/shared/user/sessions/ref_mxfp8.co}
+A=${AMDC:-/tmp/target-kfmha/debug/amdc}; V=${REF_CO:-}
 KS=(); SH=()
 while [ $# -gt 0 ]; do [ "$1" = -- ] && { shift; SH=("$@"); break; }; KS+=("$1"); shift; done
 [ ${#SH[@]} = 0 ] && SH=("4 2048" "1 8192")

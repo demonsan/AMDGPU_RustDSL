@@ -1,18 +1,23 @@
-# Run a bash payload on an MI450 (gfx1250) node: optional repo sync, idle-GPU selection, gpu-lock on node2, hard timeouts, hang watchdog.
+# Run a bash payload on a GPU node: optional repo sync, GPU selection, the node's GPU lock, hard timeouts, hang watchdog, optional docker.
 # ASCII only (Windows PowerShell 5.1 and pwsh).
 #
-#   mi450-exec.ps1 -Node node1|node2|node3|node4 -Payload '<bash>' [-PayloadFile file.sh] [-Sync] [-TimeoutSec 600] [-GpuIdx N] [-NoGpu]
+#   mi450-exec.ps1 -Node <alias> -Payload '<bash>' [-PayloadFile file.sh] [-Sync] [-TimeoutSec 600] [-GpuIdx N] [-NoGpu]
+#
+# The nodes (host, user, ssh options, work dir, lock command, docker image, ...) come from an UNTRACKED local file,
+# tools/mi450/nodes.local.json (git-ignored; tools/mi450/nodes.example.json documents the fields). Nothing about a node is in the repository.
 #
 # What the payload sees (exported by the bootstrap):
-#   $W          work dir on the node   (node1: /data/user/amdrustdsl, node2: ~/amdrustdsl);  $SRC = $W/src (the synced repo), $CARGO_TARGET_DIR = $W/target
-#   $IDLE_GPU   index of an idle GPU picked by the bootstrap (amd-smi: no process, GFX activity low, VRAM nearly empty), or empty when none is idle / -NoGpu
-#   gpurun CMD  runs CMD on that GPU with HIP_VISIBLE_DEVICES=$IDLE_GPU and a hard `timeout -s KILL $GPU_TIMEOUT`; on node2 it goes through /usr/local/bin/gpu-lock
-#               (the lock is taken exactly once, at this leaf: never nest gpurun, never lock builds). On a hang (exit 137 / 124) it prints a HANG line and exits: do NOT retry blindly.
-# Docker (node3 default, -NoDocker to opt out): gpurun runs its command inside the pinned ROCm container (lock + GPU selection on the host).
+#   $BASE       the node's work dir (config `work`); $W = $BASE/ws/<Tag>; $SRC = $W/src (the synced repo), $CARGO_TARGET_DIR = $W/target
+#   $IDLE_GPU   the GPU of the run (-GpuIdx, or an idle one picked with amd-smi when the node allows it), empty with -NoGpu
+#   gpurun CMD  runs CMD on that GPU with HIP_VISIBLE_DEVICES=$IDLE_GPU and a hard `timeout -s KILL $GPU_TIMEOUT`, through the node's GPU lock
+#               (config `lock`; the lock is taken exactly once, at this leaf: never nest gpurun, never lock builds). On a hang (exit 137 / 124) it
+#               prints a HANG line and exits: do NOT retry blindly.
+#   MX_LOCK_CMD the node's lock command with `{gpu}` for the GPU (for scripts that take the lock themselves)
+# Docker (config `docker`, -NoDocker to opt out): gpurun runs its command inside the node's image (lock + GPU selection on the host).
 # Hard limits: the whole payload runs under `timeout -s KILL <TimeoutSec>` (its own process group, so children die too); gpurun has its own limit (-GpuTimeoutSec, default 120).
-# Output: only what the payload prints (the node's login banner is filtered); the exit code of the payload is the exit code of this script (250 = ssh / sync failure, 251 = no idle GPU).
+# Output: only what the payload prints; the exit code of the payload is the exit code of this script (250 = ssh / sync failure, 251 = no idle GPU).
 param(
-    [Parameter(Mandatory = $true)][ValidateSet('node1', 'node2', 'node3', 'node4')][string]$Node,
+    [Parameter(Mandatory = $true)][string]$Node,
     [string]$Payload = '',
     [string]$PayloadFile = '',
     [switch]$Sync,
@@ -26,41 +31,32 @@ param(
     [string]$Repo = '',
     [int]$MemGiB = 64,     # address-space limit of -NoGpu payloads / memory cgroup of GPU payloads (GiB)
     [int]$CargoJobs = 32,  # CARGO_BUILD_JOBS of the payload (the payload may override it)
-    [switch]$NoDocker,   # node3: run gpurun's command on the host instead of inside the pinned container (the default there is docker: user rule 2026-11-24)
-    [string]$DockerImage = '',   # default: the node's pinned image (cfg.image)
+    [switch]$NoDocker,   # run gpurun's command on the host instead of inside the node's container
+    [string]$DockerImage = '',   # default: the node's image (config `image`)
     [string]$Tag = 'sched'   # session name: the work dir (src, target, logs) is $BASE/ws/<Tag>; the toolchain (cargo, rustup) is shared at $BASE. Two sessions must use two tags (one account on the node).
 )
 $ErrorActionPreference = 'Stop'
 $here = Split-Path -Parent $MyInvocation.MyCommand.Path
 if (-not $Repo) { $Repo = (Get-Location).Path }
-$cfg = @{
-    node1 = @{ host = '192.0.2.1'; work = '/data/user/amdrustdsl'; lock = $false }
-    # node2: docker (user rule 2026-11-24); the only image present with ROCm 10.2 + amdclang++ + rocprofv3 (none pulled); the work dir is under $HOME
-    node2 = @{ host = 'gpu-node.example.invalid'; work = '$HOME/amdrustdsl'; lock = $true; pergpu = $true; nosmi = $true; docker = $true; image = '<node-image>'; mount = '$HOME/amdrustdsl' }   # the per-GPU gpu-lock (-g) since 2026-11-22
-    # node4 (gpu-node.example.invalid): key login as user; shared node (other users): the node's gpu-lock is the old whole-node one (no -g)
-    # node4: docker (2026-11-24); the only present image with ROCm >= 10.2 + amdclang++ is the Triton CI one (ROCm 10.3.0 as python wheels,
-    # no /opt/rocm: the container links /opt/rocm to the wheel's devel tree before running, `rocm`); whole-node gpu-lock
-    node4 = @{ host = 'gpu-node.example.invalid'; work = '/data/user/amdrustdsl'; lock = $true; nosmi = $true; docker = $true; image = '<node-image>'; mount = '/data/user'; rocm = '/usr/local/lib/python3.12/dist-packages/_rocm_sdk_devel' }
-    node3 = @{ host = '192.0.2.3'; user = 'amd'; work = '/data/user/amdrustdsl'; lock = $true; pergpu = $true; password = $true; docker = $true; image = '<node-image>'; mount = '/data/user'; extra = 'export HIPCC_COMPILE_FLAGS_APPEND=--gcc-install-dir=/usr/lib/gcc/x86_64-linux-gnu/15 CCC_OVERRIDE_OPTIONS=+--gcc-install-dir=/usr/lib/gcc/x86_64-linux-gnu/15' }   # Ubuntu 26.04: gcc 16 has no libstdc++ headers; clang must use gcc 15
-}[$Node]
-$user = if ($cfg.user) { $cfg.user } else { 'user' }
-$key = Join-Path $env:USERPROFILE '.ssh\id_ed25519'
-$kh = Join-Path $env:USERPROFILE '.ssh\mi450_known_hosts'
+# the node configuration (local, untracked): {"known_hosts": "<file>", "nodes": {"<alias>": {"host", "user", "work", "ssh_opts": [..],
+# "env": {..}, "lock": "<command with {gpu}>", "nosmi", "docker", "image", "mount", "rocm", "extra"}}}
+$cfgFile = if ($env:MX_NODES) { $env:MX_NODES } else { Join-Path $here 'nodes.local.json' }
+if (-not (Test-Path $cfgFile)) { Write-Error "no node configuration $cfgFile (copy tools/mi450/nodes.example.json and fill it in; it is git-ignored)"; exit 250 }
+$all = Get-Content -Raw $cfgFile | ConvertFrom-Json
+$nc = $all.nodes.$Node
+if (-not $nc) { Write-Error "unknown node '$Node' (nodes in $cfgFile`: $(($all.nodes.PSObject.Properties | ForEach-Object Name) -join ', '))"; exit 2 }
+$cfg = @{}
+foreach ($pr in $nc.PSObject.Properties) { $cfg[$pr.Name] = $pr.Value }
+$user = $cfg.user
+$kh = if ($all.known_hosts) { [Environment]::ExpandEnvironmentVariables([string]$all.known_hosts) } else { Join-Path $env:USERPROFILE '.ssh\known_hosts' }
 $wsdir = "$($cfg.work)/ws/$Tag"
-$sshBase = @('-i', $key, '-o', 'BatchMode=yes', '-o', 'ConnectTimeout=20', '-o', 'ServerAliveInterval=15', '-o', 'ServerAliveCountMax=3', '-o', 'StrictHostKeyChecking=accept-new', '-o', "UserKnownHostsFile=$kh", "$user@$($cfg.host)")
-$scpAuth = @('-i', $key, '-o', 'BatchMode=yes')
-# a dead node fails fast: no answer to the connect in 20 s, or 3 missed keep-alives (45 s) on an open connection
-
-# node3: key login is NOT allowed (policy): password login only, through a local credential-helper helper (%USERPROFILE%\.ssh\<node>-credential-helper.cmd,
-# outside the repo: the password never enters the repository). No key is ever installed on the node.
-if ($cfg.password) {
-    $credential-helper = Join-Path $env:USERPROFILE ".ssh\$Node-credential-helper.cmd"
-    if (-not (Test-Path $credential-helper)) { Write-Error "missing $credential-helper (echoes the node password)"; exit 250 }
-    $env:SSH_credential-helper = $credential-helper; $env:SSH_credential-helper_REQUIRE = 'force'; if (-not $env:DISPLAY) { $env:DISPLAY = 'x' }
-    $pw = @('-o', 'PubkeyAuthentication=no', '-o', 'PreferredAuthentications=password,keyboard-interactive', '-o', 'NumberOfPasswordPrompts=1')
-    $sshBase = $pw + @('-o', 'ConnectTimeout=20', '-o', 'ServerAliveInterval=15', '-o', 'ServerAliveCountMax=3', '-o', 'StrictHostKeyChecking=accept-new', '-o', "UserKnownHostsFile=$kh", "$user@$($cfg.host)")
-    $scpAuth = $pw
-}
+# ssh: the node's options from the configuration (authentication included); a dead node fails fast: no answer to the connect in 20 s, or
+# 3 missed keep-alives (45 s) on an open connection
+$common = @('-o', 'ConnectTimeout=20', '-o', 'ServerAliveInterval=15', '-o', 'ServerAliveCountMax=3', '-o', 'StrictHostKeyChecking=accept-new', '-o', "UserKnownHostsFile=$kh")
+$opts = @(); if ($cfg.ssh_opts) { $opts = @($cfg.ssh_opts | ForEach-Object { [Environment]::ExpandEnvironmentVariables($_) }) }
+$sshBase = $opts + $common + @("$user@$($cfg.host)")
+$scpAuth = $opts
+if ($cfg.env) { foreach ($pr in $cfg.env.PSObject.Properties) { Set-Item -Path ("env:" + $pr.Name) -Value ([Environment]::ExpandEnvironmentVariables([string]$pr.Value)) } }
 
 function Invoke-Remote([string]$bash, [switch]$Wrap) {
     if ($Wrap) { $bash = "echo @@MI450-BEGIN@@`n" + $bash + "`n" + 'echo "@@MI450-END rc=$?@@"' }
@@ -117,7 +113,7 @@ if ($Sync) {
 }
 
 if ($PayloadFile) { $Payload = Get-Content -Raw -LiteralPath $PayloadFile }
-# node2 / node4 (2026-11-24: both nodes were lost within minutes of an amd-smi / rocm-smi query after GPU work): no smi METRIC queries in a
+# nodes with `nosmi` (nodes were lost within minutes of an amd-smi / rocm-smi query after GPU work): no smi METRIC queries in a
 # payload - only `timeout <s> amd-smi list` - and a GPU payload names its GPU (-GpuIdx: no amd-smi idle-GPU probe). The bootstrap also
 # shadows amd-smi / rocm-smi with refusing functions, so scripts the payload calls are covered too.
 $smiShadow = ''
@@ -128,7 +124,7 @@ if ($cfg.nosmi) {
     if (-not $NoGpu -and $GpuIdx -lt 0) { Write-Error "$Node`: a GPU payload must name its GPU (-GpuIdx N): the amd-smi idle-GPU probe is not used on this node"; exit 3 }
     $smiShadow = @"
 
-# (node2 / node4) smi queries are forbidden after GPU work: amd-smi only as 'amd-smi list' under a 20 s timeout, rocm-smi never
+# (nosmi node) smi queries are forbidden after GPU work: amd-smi only as 'amd-smi list' under a 20 s timeout, rocm-smi never
 amd-smi() { if [ "`${1:-}" = list ]; then timeout -s KILL 20 /usr/bin/env amd-smi list; else echo "REFUSED: amd-smi `$* (smi metric queries are forbidden on this node)" >&2; return 3; fi; }
 rocm-smi() { echo "REFUSED: rocm-smi `$* (forbidden on this node)" >&2; return 3; }
 export -f amd-smi rocm-smi
@@ -137,16 +133,18 @@ export MX_NOSMI=1
 }
 if (-not $Payload.Trim()) { if ($Sync) { exit 0 } else { Write-Error 'no payload'; exit 2 } }
 
-$lockCmd = if ($cfg.pergpu) { '/usr/local/bin/gpu-lock -g $IDLE_GPU ' } elseif ($cfg.lock) { '/usr/local/bin/gpu-lock ' } else { '' }
-# docker mode (node3 by default): builds stay on the host; every gpurun leaf runs its command INSIDE the pinned container. The GPU lock and
+# the node's GPU lock (config `lock`, `{gpu}` = the GPU index), taken on the host around every gpurun leaf
+$lockTpl = if ($cfg.lock) { [string]$cfg.lock } else { '' }
+$lockCmd = if ($lockTpl) { $lockTpl.Replace('{gpu}', '$IDLE_GPU') + ' ' } else { '' }
+# docker mode (config `docker`): builds stay on the host; every gpurun leaf runs its command INSIDE the pinned container. The GPU lock and
 # HIP_VISIBLE_DEVICES are taken on the HOST, then `docker run` (one named container per leaf, listed in $W/.mx_containers so the deadline's
-# tree kill also kills it; a leaf timeout `docker kill`s its own). The container sees /data/user at the same path (host-built binaries and
+# tree kill also kills it; a leaf timeout `docker kill`s its own). The container sees the node's mount (config `mount`) at the same path (host-built binaries and
 # their inputs), runs as the host user (files stay writable on the host) with the video / render groups, and gets the leaf's environment
 # except the host's PATH / HOME / library paths. The image's ROCm lives under /root (root-only), so the container runs as root with the image's
 # entrypoint; every file it leaves under the session's work dir is handed back to the host user afterwards.
 $useDocker = if ($cfg.docker -and -not $NoDocker) { 1 } else { 0 }
 if (-not $DockerImage) { $DockerImage = $cfg.image }
-$dockerMount = if ($cfg.mount) { $cfg.mount } else { '/data/user' }
+$dockerMount = if ($cfg.mount) { $cfg.mount } else { $cfg.work }
 $noGpuFlag = if ($NoGpu) { 1 } else { 0 }
 $envLines = ($Env | ForEach-Object { $kv = $_ -split '=', 2; "export $($kv[0])='$($kv[1])'" }) -join "`n"
 $boot = @"
@@ -158,6 +156,7 @@ export SRC=`$W/src CARGO_TARGET_DIR=`$W/target
 export CARGO_HOME=`$BASE/cargo RUSTUP_HOME=`$BASE/rustup
 export PATH=`$CARGO_HOME/bin:/opt/rocm/bin:`$PATH
 export GPU_TIMEOUT=$GpuTimeoutSec
+export MX_LOCK_CMD='$lockTpl'
 $($cfg.extra)
 IDLE_GPU=''
 if [ $noGpuFlag = 0 ]; then
@@ -189,8 +188,8 @@ export PERF_AB_GPU_WRAP="${lockCmd}timeout -s KILL `$GPU_TIMEOUT"
 $envLines
 export MX_DOCKER=$useDocker MX_IMAGE='$DockerImage' MX_MOUNT=$dockerMount MX_ROCM='$($cfg.rocm)'
 $smiShadow
-# the container leaf: a SCRIPT (not a shell function: a gpu-lock that runs its command with a clean environment - node4's - drops exported
-# functions and variables), called inside gpu-lock + timeout on the host as `bash $W/.mx_docker.sh NAME ENVFILE GPU CMD..`; the
+# the container leaf: a SCRIPT (not a shell function: a lock command that runs its command with a clean environment drops exported
+# functions and variables), called inside the lock + timeout on the host as `bash $W/.mx_docker.sh NAME ENVFILE GPU CMD..`; the
 # environment file is written by gpurun BEFORE the lock (the payload's variables, minus the host's PATH / HOME / library paths)
 cat > `$W/.mx_docker.sh <<'MX_DOCKER_EOF'
 name=`$1; envf=`$2; gpu=`$3; shift 3
@@ -245,8 +244,8 @@ elif systemd-run --user --scope -q -p MemoryMax=1G true >/dev/null 2>&1; then RU
 else RUNNER="nice -n 10 bash `$PF"; fi
 setsid bash -c "`$RUNNER" &
 pg=`$!
-# the kill covers the payload's whole process TREE, not only its group: `timeout` (inside gpurun / gpu-lock) makes itself a process group
-# leader, so a group kill alone missed the GPU host processes of an aborted payload (node3, 2026-11-23)
+# the kill covers the payload's whole process TREE, not only its group: `timeout` (inside gpurun / the lock) makes itself a process group
+# leader, so a group kill alone missed the GPU host processes of an aborted payload
 cat > `$W/.mx_tree.sh <<'MX_TREE_EOF'
 # kill_tree ROOT: every descendant of ROOT (collected before any kill, so none is reparented first), then ROOT's group
 r=`$1

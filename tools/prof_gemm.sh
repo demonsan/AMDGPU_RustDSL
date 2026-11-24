@@ -5,7 +5,7 @@ set -uo pipefail
 . "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/gpu_guard.sh"   # GPU tests only on GPUs 0-3
 cd "$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 K="${OURS_KERNEL:-gemm_mxfp8_bs_v4}"; R=/opt/rocm-7.0.2
-CO_DIR="${GEMM_CO_DIR:-/shared/user/sessions/aiter_pr6696_co}"
+CO_DIR="${GEMM_CO_DIR:-}"
 IMG="$CO_DIR/opus_gemm_gfx950_4wave_pin_agpr_co_256x256x256x128_2x2_16x16x128_1x128x128_pm0_sp64_u2_gm16_wide1_vf1.co"
 SYM="$(strings -a "$IMG" | grep -m1 -E '^opus_gemm_gfx950_4wave_pin_agpr_co_.*_vf[01]$')"
 # build ours + host (a light run)

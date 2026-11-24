@@ -1,6 +1,6 @@
 # PCC-S: the window's end-of-window sync hoisted under the tail WMMAs (sweave HOIST). 1 cluster (1024 x 1024 x 2048: the carry needs >= 4 slots) checked first, then 4096^3 full check, then 8192^3 timing.
 set -u
-type mxbuild >/dev/null 2>&1 || mxbuild() { "$@"; }   # (mi450-exec defines it: HIP hosts are built inside the docker image on node3)
+type mxbuild >/dev/null 2>&1 || mxbuild() { "$@"; }   # (mi450-exec defines it: HIP hosts are built inside the node's docker image)
 cd "$SRC"; O=$W/hoist; mkdir -p $O
 [ -z "${IDLE_GPU:-}" ] && { echo NO-IDLE-GPU; exit 251; }
 cargo build -q --release --bin amdc 2>&1 | grep -E "^error" | head -3

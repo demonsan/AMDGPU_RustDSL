@@ -1,7 +1,7 @@
-# SQ / LDS / WMMA counters per dispatch (pmc_run.sh; needs PME armed: pmc_run.sh only CHECKS it and refuses otherwise) of the production bf16 PCC-S window kernel vs the vendor f4gemm at 8192^3:
+# SQ / LDS / WMMA counters per dispatch (pmc_run.sh) of the production bf16 PCC-S window kernel vs the vendor f4gemm at 8192^3:
 # GL2C hit / miss / sectors, EA read requests by size, requests, waves and busy cycles; three short passes per run (GL2C takes at most four counters per pass).
 set -u
-type mxbuild >/dev/null 2>&1 || mxbuild() { "$@"; }   # (mi450-exec defines it: HIP hosts are built inside the docker image on node3)
+type mxbuild >/dev/null 2>&1 || mxbuild() { "$@"; }   # (mi450-exec defines it: HIP hosts are built inside the node's docker image)
 cd "$SRC"
 A="$CARGO_TARGET_DIR/release/amdc"; CL=/opt/rocm/llvm/bin/clang; O=$W/pmcsq; rm -rf $O; mkdir -p $O
 cargo build -q --release -j 64 --bin amdc 2>&1 | grep -E "^error" | head -3
@@ -20,8 +20,8 @@ GPU=${PMC_GPU:-0}
 pass() { tag=$1; filt=$2; shift 2
   for set in "$P1" "$P2" "$P3"; do
     PASS_TIMEOUT=120 bash tools/mi450/pmc_run.sh $tag $GPU "$set" "$@" > $O/last.txt 2>&1
-    grep -qE '"bad":0' $O/last.txt || { echo "[$tag] RUN-FAIL: $(grep -E 'bad|FAIL|HANG|rror|PME|pme' $O/last.txt | head -3 | cut -c1-240)"; return; }
-    L=$(ls -d /data/user/amdrustdsl/pmc/$tag/pass_* | tail -1)
+    grep -qE '"bad":0' $O/last.txt || { echo "[$tag] RUN-FAIL: $(grep -E 'bad|FAIL|HANG|rror' $O/last.txt | head -3 | cut -c1-240)"; return; }
+    L=$(ls -d $BASE/pmc/$tag/pass_* | tail -1)
     python3 tools/mi450/pmc_sum.py $L "$filt" | sed "s/^/[$tag] /" | cut -c1-700
   done; }
 export CLUSTER=4,4 SCALE_SHUF=1

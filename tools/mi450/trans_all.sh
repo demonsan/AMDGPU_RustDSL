@@ -2,7 +2,7 @@
 # reader moved right behind the v_nop (trans_shape.py, register-checked), then per reader class a variant with only that class's v_nops
 # removed; 5 runs x 1024 workgroups x 512 work-items each, compared bit for bit with the reference. Never on GPU 3.
 set -u
-type mxbuild >/dev/null 2>&1 || mxbuild() { "$@"; }   # (mi450-exec defines it: HIP hosts are built inside the docker image on node3)
+type mxbuild >/dev/null 2>&1 || mxbuild() { "$@"; }   # (mi450-exec defines it: HIP hosts are built inside the node's docker image)
 cd "$SRC"
 O="$W/transall"; rm -rf "$O"; mkdir -p "$O"
 echo RUNNING > "$O/STATUS"

@@ -1,7 +1,7 @@
 # TRANS co-execution evidence (after P1): the probe with the emitter's v_nops (reference) and a copy with every v_nop removed (TRANS
 # result read by the very next VALU); 5 runs x 1024 workgroups of 512 each; the two dumps must be bit-identical. Never on GPU 3.
 set -u
-type mxbuild >/dev/null 2>&1 || mxbuild() { "$@"; }   # (mi450-exec defines it: HIP hosts are built inside the docker image on node3)
+type mxbuild >/dev/null 2>&1 || mxbuild() { "$@"; }   # (mi450-exec defines it: HIP hosts are built inside the node's docker image)
 cd "$SRC"
 O="$W/trans"; rm -rf "$O"; mkdir -p "$O"
 echo RUNNING > "$O/STATUS"

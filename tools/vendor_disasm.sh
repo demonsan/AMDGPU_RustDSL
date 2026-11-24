@@ -18,7 +18,7 @@ REPO="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 ROC="${ROCM_PATH:-/opt/rocm-7.2.4}"
 OD="$ROC/llvm/bin/llvm-objdump"
 OUT="${VENDOR_WORK:-$REPO/build/vendor}"
-REF_CO="${REF_CO:-/shared/user/sessions/ref_mxfp8.co}"
+REF_CO="${REF_CO:-}"
 mkdir -p "$OUT"
 cd "$REPO"
 

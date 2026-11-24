@@ -9,7 +9,7 @@ set -u
 TAG=${1:-att}; B=${2:-1}; H=${3:-8}; S=${4:-2048}; K=${5:-fmha_fwd_hd128_mxfp8_v3_vs128}
 R=/opt/rocm-7.0.2; CL=/opt/rocm-10.1.0/llvm/bin/clang
 DEC=${ATT_DECODER_DIR:-/opt/rocm-10.1.0/lib}
-AMDC=${AMDC:-/tmp/target-kfmha/debug/amdc}; V=${REF_CO:-/shared/user/sessions/ref_mxfp8.co}
+AMDC=${AMDC:-/tmp/target-kfmha/debug/amdc}; V=${REF_CO:-}
 O=build/att/$TAG; rm -rf "$O"; mkdir -p "$O"
 $AMDC emit "$K" --backend own --out "$O/k.s" >/dev/null 2>&1 && $CL -x assembler -target amdgcn-amd-amdhsa -mcpu=gfx950 -mcode-object-version=6 -o "$O/k.co" "$O/k.s" || exit 1
 { [ -x build/ff/ref_host ] && [ build/ff/ref_host -nt tests/gpu/ref_host.cpp ]; } || { mkdir -p build/ff; g++ -O2 -std=c++17 -D__HIP_PLATFORM_AMD__ tests/gpu/ref_host.cpp -o build/ff/ref_host -I$R/include -Itests/gpu -I. -L$R/lib -lamdhip64 -Wl,-rpath,$R/lib 2>/dev/null; }

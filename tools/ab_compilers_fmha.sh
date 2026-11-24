@@ -6,7 +6,7 @@ set -u
 export HIP_VISIBLE_DEVICES="${HIP_VISIBLE_DEVICES:-2}"; case ",$HIP_VISIBLE_DEVICES," in *,[4-7],*) echo "GPUs 4-7 are not to be used (user rule): HIP_VISIBLE_DEVICES=$HIP_VISIBLE_DEVICES"; exit 2;; esac
 REPO="$(cd "$(dirname "$0")/.." && pwd)"; cd "$REPO"
 R=/opt/rocm-7.0.2; CL=/opt/rocm-10.1.0/llvm/bin/clang
-V=${REF_CO:-/shared/user/sessions/ref_mxfp8.co}
+V=${REF_CO:-}
 KS=(); SH=()
 while [ $# -gt 0 ]; do [ "$1" = -- ] && { shift; SH=("$@"); break; }; KS+=("$1"); shift; done
 [ ${#SH[@]} = 0 ] && SH=("4 2048" "1 8192")

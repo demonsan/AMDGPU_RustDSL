@@ -2,14 +2,14 @@
 # Run cargo inside the Rust container. Usage: tools/container/cargo.sh build
 set -euo pipefail
 REPO="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
-ROOT="${AMD_PODMAN_ROOT:-/tmp/user-podman}"
+ROOT="${AMD_PODMAN_ROOT:-/tmp/${USER}-podman}"
 TARGET="${AMD_CARGO_TARGET:-/tmp/amd-rust-dsl-target}"
 export XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-/tmp/xdg-$USER}"
 mkdir -p "$XDG_RUNTIME_DIR" "$TARGET"
 chmod 700 "$XDG_RUNTIME_DIR"
 
 # Default: mount the pinned LLVM (ROCm 10.1.0 + the llc tool dir) so the LLVM tail (the default backend) runs in the container.
-DEF_ROCM=/opt/rocm-10.1.0; DEF_TOOLS=/shared/user/llvm-tools/rocm-10.1.0
+DEF_ROCM=${ROCM_DIR:-/opt/rocm}; DEF_TOOLS=${LLVM_TOOLS_DIR:-}
 if [ -z "${AMD_ROCM_MOUNT:-}" ] && [ -d "$DEF_ROCM" ] && [ -d "$DEF_TOOLS" ]; then
     AMD_ROCM_MOUNT="$DEF_ROCM $DEF_TOOLS"; AMD_LLVM_BIN="${AMD_LLVM_BIN:-$DEF_TOOLS/bin}"
 fi
