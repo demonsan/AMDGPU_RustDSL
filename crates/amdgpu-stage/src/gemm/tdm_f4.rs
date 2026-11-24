@@ -206,6 +206,8 @@ pub struct TdmF4Body {
     pub vburst: bool,
     /// `skew`: the B-role waves load the B fragments (and SB) BEFORE the A fragments in every sub-step (the A-role waves A first): the two LDS pipes (waves 0 / 2 and 1 / 3) do not read the same segment in the same phase
     pub skew: bool,
+    /// `scf`: the scale loads (SA, SB: 4 + 4 dwords) come FIRST in a sub-step's item order (they were last: issued right behind the last WMMA that reads the previous scale registers, 1 - 6 WMMAs: four of the six remaining WAR waits)
+    pub scf: bool,
     /// `ablL` (ENERGY ACCOUNTING ONLY, wrong results): no in-window fragment loads: every sub-step re-reads the first set
     pub abl_l: bool,
     /// the role of the arm being generated (set by the stage calls; read by the window's item order)
@@ -1281,6 +1283,7 @@ impl PipeBody for TdmF4Body {
         }
         let spread_ord = self.spread_ord;
         let skew_b = self.skew && self.role_b;
+        let scf_c = self.scf;
         let wmma_order0 = self.wmma_order == 0;
         let items_for = |_s: i32| -> Vec<It> {
             let mut v = Vec::new();
@@ -1301,6 +1304,9 @@ impl PipeBody for TdmF4Body {
             }
             for p in 0..(if row1_c { sh.tn / 2 } else { sh.tn }) {
                 v.push(It::Sb(p));
+            }
+            if scf_c {
+                v.sort_by_key(|it| match it { It::Sa(_) | It::Sb(_) => 0, _ => 1 });
             }
             if skew_b {
                 // B first: the A fragments (tm x 4) and SA (tm) go last
