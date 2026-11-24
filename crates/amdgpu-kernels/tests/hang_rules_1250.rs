@@ -1121,6 +1121,14 @@ fn pos_prefetch_soffset_across_blocks() {
     // the same constant set on both paths
     asm_positive("k:\n    s_cbranch_scc1 BB1\n    s_mov_b32 s38, 0\n    s_branch BB2\nBB1:\n    s_mov_b32 s38, 0\nBB2:\n    s_get_pc_i64 s[36:37]\n    s_prefetch_inst s[36:37], 0x0, s38, 0\n    s_endpgm\n");
 }
+/// A mode-register write by NUMERIC id (the DSL's `set_reg_imm` text) gets the same checks as the named one; other numeric ids are refused.
+#[test]
+fn mut_setreg_numeric_ids() {
+    asm_mutation(&inject("tensor_load_to_lds", &["s_setreg_imm32_b32 hwreg(26, 0, 2), 1"]), "GV-1250-SCHED-MODE");
+    asm_mutation(&inject("tensor_load_to_lds", &["s_setreg_imm32_b32 hwreg(4, 0, 1), 1"]), "GV-1250-PRIV");
+    asm_positive(&inject("tensor_load_to_lds", &["s_setreg_imm32_b32 hwreg(26, 2, 1), 1"]));
+    asm_positive(&inject("tensor_load_to_lds", &["s_setreg_imm32_b32 hwreg(26, 0, 2), 2"]));
+}
 #[test]
 fn pos_prefetch_bounds() {
     // one line (128 bytes) right after the s_get_pc_i64: inside any kernel of the base stream's size
