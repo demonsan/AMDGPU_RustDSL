@@ -105,6 +105,9 @@ pub struct TdmF4Body {
     pub sb_org: ValueId,
     /// group 1 of the four tensors
     pub g1a: ValueId,
+    /// `hreq`: group 1 of the HALF-ROW load (tile width half the row, the LDS pad widened so the row pitch is unchanged): the A / B tile is loaded by two TDMs of 128 B x rows (the vendor's 128-byte requests) instead of one of 256 B x rows
+    pub g1a_h: Option<ValueId>,
+    pub g1b_h: Option<ValueId>,
     pub g1b: ValueId,
     pub g1sa: ValueId,
     pub g1sb: ValueId,
@@ -348,11 +351,47 @@ impl TdmF4Body {
         let mut cps = amdgpu_dsl::TdmCpol::default();
         cps.th = self.th_scale;
         let (g1a, g1b, g1sa, g1sb) = (self.g1a, self.g1b, self.g1sa, self.g1sb);
+        // half-row requests: the second TDM reads the second half of every row (global origin + half a row, LDS address + half a row)
+        let half_bytes = (64 * self.sh.ks) as i32 / 2;
+        let g0a_h = if do_a && self.g1a_h.is_some() {
+            let oa = b.add_i32(self.a_org, kb_a);
+            let oa2 = b.add_i32(oa, Opnd::I32(half_bytes));
+            let la = lds(b, &ra);
+            let la = Opnd::Val(b.add_i32(la, wl[0]));
+            let la2 = Opnd::Val(b.add_i32(la, Opnd::I32(half_bytes)));
+            Some(tdm_group0(b, self.pa, oa2, la2))
+        } else {
+            None
+        };
+        let g0b_h = if do_b && self.g1b_h.is_some() {
+            let ob = b.add_i32(self.b_org, kb_b);
+            let ob2 = b.add_i32(ob, Opnd::I32(half_bytes));
+            let lb = lds(b, &rb);
+            let lb = Opnd::Val(b.add_i32(lb, wl[1]));
+            let lb2 = Opnd::Val(b.add_i32(lb, Opnd::I32(half_bytes)));
+            Some(tdm_group0(b, self.pb, ob2, lb2))
+        } else {
+            None
+        };
         if do_a {
-            ra.write(b, |b| b.tensor_load_to_lds(Opnd::Val(g0a.expect("descriptor")), Opnd::Val(g1a), None, cp));
+            ra.write(b, |b| {
+                if let Some(h) = self.g1a_h {
+                    b.tensor_load_to_lds(Opnd::Val(g0a.expect("descriptor")), Opnd::Val(h), None, cp);
+                    b.tensor_load_to_lds(Opnd::Val(g0a_h.expect("half descriptor")), Opnd::Val(h), None, cp);
+                } else {
+                    b.tensor_load_to_lds(Opnd::Val(g0a.expect("descriptor")), Opnd::Val(g1a), None, cp);
+                }
+            });
         }
         if do_b {
-            rb.write(b, |b| b.tensor_load_to_lds(Opnd::Val(g0b.expect("descriptor")), Opnd::Val(g1b), None, cp));
+            rb.write(b, |b| {
+                if let Some(h) = self.g1b_h {
+                    b.tensor_load_to_lds(Opnd::Val(g0b.expect("descriptor")), Opnd::Val(h), None, cp);
+                    b.tensor_load_to_lds(Opnd::Val(g0b_h.expect("half descriptor")), Opnd::Val(h), None, cp);
+                } else {
+                    b.tensor_load_to_lds(Opnd::Val(g0b.expect("descriptor")), Opnd::Val(g1b), None, cp);
+                }
+            });
         }
         if do_a && !self.noscale {
             rsa.write(b, |b| b.tensor_load_to_lds(Opnd::Val(g0sa.expect("descriptor")), Opnd::Val(g1sa), None, cps));
