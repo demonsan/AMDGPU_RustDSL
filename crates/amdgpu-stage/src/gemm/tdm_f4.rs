@@ -206,6 +206,8 @@ pub struct TdmF4Body {
     pub vburst: bool,
     /// `skew`: the B-role waves load the B fragments (and SB) BEFORE the A fragments in every sub-step (the A-role waves A first): the two LDS pipes (waves 0 / 2 and 1 / 3) do not read the same segment in the same phase
     pub skew: bool,
+    /// `scw` (with `sp3`): the scale dwords of ALL sub-steps of the window are loaded at the window start (the burst), each sub-step into its own registers (4 sets of 8 VGPRs): no scale reload ever lands behind the last reader of the same register (the four scale WARs of the six per window)
+    pub scw: bool,
     /// `scf`: the scale loads (SA, SB: 4 + 4 dwords) come FIRST in a sub-step's item order (they were last: issued right behind the last WMMA that reads the previous scale registers, 1 - 6 WMMAs: four of the six remaining WAR waits)
     pub scf: bool,
     /// `ablL` (ENERGY ACCOUNTING ONLY, wrong results): no in-window fragment loads: every sub-step re-reads the first set
@@ -1284,6 +1286,7 @@ impl PipeBody for TdmF4Body {
         let spread_ord = self.spread_ord;
         let skew_b = self.skew && self.role_b;
         let scf_c = self.scf;
+        let scw_c = self.scw && self.sp3;
         let wmma_order0 = self.wmma_order == 0;
         let items_for = |_s: i32| -> Vec<It> {
             let mut v = Vec::new();
@@ -1304,6 +1307,9 @@ impl PipeBody for TdmF4Body {
             }
             for p in 0..(if row1_c { sh.tn / 2 } else { sh.tn }) {
                 v.push(It::Sb(p));
+            }
+            if scw_c && _s > 0 {
+                v.retain(|it| !matches!(it, It::Sa(_) | It::Sb(_)));
             }
             if scf_c {
                 v.sort_by_key(|it| match it { It::Sa(_) | It::Sb(_) => 0, _ => 1 });
@@ -1468,6 +1474,16 @@ impl PipeBody for TdmF4Body {
         } else {
             load(b, 0)
         };
+        let mut scw_pre: Vec<(Vec<Opnd>, Vec<Opnd>)> = vec![(Vec::new(), Vec::new()); sh.ks as usize];
+        if scw_c {
+            for js in 1..sh.ks {
+                let mut pd = Pend { pa: vec![Vec::new(); sh.tm as usize], psa: Vec::new(), pb: vec![Vec::new(); sh.tn as usize], psb: Vec::new() };
+                for it in [(0..sh.tm).map(|i| It::Sa(i)).collect::<Vec<_>>(), (0..(if row1_c { sh.tn / 2 } else { sh.tn })).map(|p| It::Sb(p)).collect::<Vec<_>>()].concat() {
+                    emit_item(b, js, it, &mut pd);
+                }
+                scw_pre[js as usize] = (pd.psa, pd.psb);
+            }
+        }
         let mut pre: Option<Frags> = if self.ahead2 && sh.ks > 1 { Some(load(b, 1)) } else { None };
         let mut sp3_ready: Vec<(i32, Frags)> = Vec::new();
         for s in 0..sh.ks {
@@ -1605,7 +1621,11 @@ impl PipeBody for TdmF4Body {
                 sp3_next += 1;
             }
             for (js, pd) in sp3_pds.drain(..) {
-                let f = finish(b, pd);
+                let mut f = finish(b, pd);
+                if scw_c {
+                    f.sa = scw_pre[js as usize].0.clone();
+                    f.sb = scw_pre[js as usize].1.clone();
+                }
                 sp3_ready.push((js, f));
             }
             if self.abl_l && self.sp3 && s + 1 < sh.ks && use_spread {
