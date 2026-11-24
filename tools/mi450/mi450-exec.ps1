@@ -27,7 +27,7 @@ param(
     [int]$MemGiB = 64,     # address-space limit of -NoGpu payloads / memory cgroup of GPU payloads (GiB)
     [int]$CargoJobs = 32,  # CARGO_BUILD_JOBS of the payload (the payload may override it)
     [switch]$NoDocker,   # node3: run gpurun's command on the host instead of inside the pinned container (the default there is docker: user rule 2026-11-24)
-    [string]$DockerImage = '<node-image>',
+    [string]$DockerImage = '',   # default: the node's pinned image (cfg.image)
     [string]$Tag = 'sched'   # session name: the work dir (src, target, logs) is $BASE/ws/<Tag>; the toolchain (cargo, rustup) is shared at $BASE. Two sessions must use two tags (one account on the node).
 )
 $ErrorActionPreference = 'Stop'
@@ -35,10 +35,11 @@ $here = Split-Path -Parent $MyInvocation.MyCommand.Path
 if (-not $Repo) { $Repo = (Get-Location).Path }
 $cfg = @{
     node1 = @{ host = '192.0.2.1'; work = '/data/user/amdrustdsl'; lock = $false }
-    node2 = @{ host = 'gpu-node.example.invalid'; work = '$HOME/amdrustdsl'; lock = $true; pergpu = $true }   # the per-GPU gpu-lock (-g) since 2026-11-22
+    # node2: docker (user rule 2026-11-24); the only image present with ROCm 10.2 + amdclang++ + rocprofv3 (none pulled); the work dir is under $HOME
+    node2 = @{ host = 'gpu-node.example.invalid'; work = '$HOME/amdrustdsl'; lock = $true; pergpu = $true; docker = $true; image = '<node-image>'; mount = '$HOME/amdrustdsl' }   # the per-GPU gpu-lock (-g) since 2026-11-22
     # node4 (gpu-node.example.invalid): key login as user; shared node (other users): the node's gpu-lock is the old whole-node one (no -g)
     node4 = @{ host = 'gpu-node.example.invalid'; work = '/data/user/amdrustdsl'; lock = $true }
-    node3 = @{ host = '192.0.2.3'; user = 'amd'; work = '/data/user/amdrustdsl'; lock = $true; pergpu = $true; password = $true; docker = $true; extra = 'export HIPCC_COMPILE_FLAGS_APPEND=--gcc-install-dir=/usr/lib/gcc/x86_64-linux-gnu/15 CCC_OVERRIDE_OPTIONS=+--gcc-install-dir=/usr/lib/gcc/x86_64-linux-gnu/15' }   # Ubuntu 26.04: gcc 16 has no libstdc++ headers; clang must use gcc 15
+    node3 = @{ host = '192.0.2.3'; user = 'amd'; work = '/data/user/amdrustdsl'; lock = $true; pergpu = $true; password = $true; docker = $true; image = '<node-image>'; mount = '/data/user'; extra = 'export HIPCC_COMPILE_FLAGS_APPEND=--gcc-install-dir=/usr/lib/gcc/x86_64-linux-gnu/15 CCC_OVERRIDE_OPTIONS=+--gcc-install-dir=/usr/lib/gcc/x86_64-linux-gnu/15' }   # Ubuntu 26.04: gcc 16 has no libstdc++ headers; clang must use gcc 15
 }[$Node]
 $user = if ($cfg.user) { $cfg.user } else { 'user' }
 $key = Join-Path $env:USERPROFILE '.ssh\id_ed25519'
@@ -124,6 +125,8 @@ $lockCmd = if ($cfg.pergpu) { '/usr/local/bin/gpu-lock -g $IDLE_GPU ' } elseif (
 # except the host's PATH / HOME / library paths. The image's ROCm lives under /root (root-only), so the container runs as root with the image's
 # entrypoint; every file it leaves under the session's work dir is handed back to the host user afterwards.
 $useDocker = if ($cfg.docker -and -not $NoDocker) { 1 } else { 0 }
+if (-not $DockerImage) { $DockerImage = $cfg.image }
+$dockerMount = if ($cfg.mount) { $cfg.mount } else { '/data/user' }
 $noGpuFlag = if ($NoGpu) { 1 } else { 0 }
 $envLines = ($Env | ForEach-Object { $kv = $_ -split '=', 2; "export $($kv[0])='$($kv[1])'" }) -join "`n"
 $boot = @"
@@ -164,7 +167,7 @@ export IDLE_GPU
 if [ -n "`$IDLE_GPU" ]; then export HIP_VISIBLE_DEVICES=`$IDLE_GPU; fi
 export PERF_AB_GPU_WRAP="${lockCmd}timeout -s KILL `$GPU_TIMEOUT"
 $envLines
-export MX_DOCKER=$useDocker MX_IMAGE='$DockerImage'
+export MX_DOCKER=$useDocker MX_IMAGE='$DockerImage' MX_MOUNT=$dockerMount
 # the container leaf: `mx_docker CMD..` (inside gpu-lock + timeout on the host)
 mx_docker() {
   local name=mx-$Tag-`$`$-`$RANDOM
@@ -172,7 +175,7 @@ mx_docker() {
   env | grep -vE '^(PATH|HOME|HOSTNAME|PWD|OLDPWD|SHLVL|_|LD_LIBRARY_PATH|TERM|USER|LOGNAME|SHELL|MAIL|SSH_[A-Z_]*|XDG_[A-Z_]*|DBUS_[A-Z_]*|BASH_FUNC_[^=]*|LS_COLORS|LANG|LC_[A-Z_]*|CARGO_HOME|RUSTUP_HOME|MOTD_SHOWN|CCC_OVERRIDE_OPTIONS|HIPCC_COMPILE_FLAGS_APPEND)=' | grep -E '^[A-Za-z_][A-Za-z0-9_]*=' > `$envf
   echo `$name >> `$W/.mx_containers
   local gv=`$(getent group video | cut -d: -f3) gr=`$(getent group render | cut -d: -f3)
-  docker run --rm --name `$name --device=/dev/kfd --device=/dev/dri --group-add `${gv:-video} `${gr:+--group-add `$gr} --ipc=host --security-opt seccomp=unconfined     -v /data/user:/data/user -w "`$PWD" --env-file `$envf -e HIP_VISIBLE_DEVICES=`$HIP_VISIBLE_DEVICES -e MX_UG=`$(id -u):`$(id -g) -e MX_W=`$W "`$MX_IMAGE" \
+  docker run --rm --name `$name --device=/dev/kfd --device=/dev/dri --group-add `${gv:-video} `${gr:+--group-add `$gr} --ipc=host --security-opt seccomp=unconfined     -v `$MX_MOUNT:`$MX_MOUNT -w "`$PWD" --env-file `$envf -e HIP_VISIBLE_DEVICES=`$HIP_VISIBLE_DEVICES -e MX_UG=`$(id -u):`$(id -g) -e MX_W=`$W "`$MX_IMAGE" \
     bash -c '"`$@"; rc=`$?; find "`$MX_W" -xdev -user 0 -exec chown -h "`$MX_UG" {} + 2>/dev/null; exit `$rc' mx "`$@" &
   local dp=`$!
   # the leaf's timeout kills this shell with KILL: the trap cannot run then, so the container is killed by name from the caller (gpurun)
@@ -187,7 +190,7 @@ export -f mx_docker
 # container's ROCm (the host's libamdhip64 is another version); e.g. `mxbuild /opt/rocm/bin/amdclang++ -x hip ... -o `$O/host`
 mxbuild() {
   if [ "`$MX_DOCKER" != 1 ]; then "`$@"; return; fi
-  timeout -s KILL 600 docker run --rm -v /data/user:/data/user -w "`$PWD" -e MX_UG=`$(id -u):`$(id -g) -e MX_W=`$W "`$MX_IMAGE" \
+  timeout -s KILL 600 docker run --rm -v `$MX_MOUNT:`$MX_MOUNT -w "`$PWD" -e MX_UG=`$(id -u):`$(id -g) -e MX_W=`$W "`$MX_IMAGE" \
     bash -c '"`$@"; rc=`$?; find "`$MX_W" -xdev -user 0 -exec chown -h "`$MX_UG" {} + 2>/dev/null; exit `$rc' mx "`$@"
 }
 export -f mxbuild

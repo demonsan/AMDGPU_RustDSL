@@ -1102,19 +1102,18 @@ pub fn gemm_tdm_stage_f4_ring(name: &str, sh: F4Shape, coop: bool, grouped: bool
                 first_var = Some(lv[fi]);
             }
             persist_var = Some(vy);
-            let gyc = b.let_(Op::AddI32(Opnd::Var(vy), Opnd::I32(0)));
-            b.assume(gyc, Ext::c(0), Ext::sym("GYS") * Ext::sym("NR") - Ext::c(1));
+            // the tile row, CLAMPED to the last row (tiles_y - 1, kernarg @48): the loop's exit test keeps it there anyway, the clamp makes the
+            // bound PROVED instead of claimed (GV-ASSUME-COMPUTED: a range claim about a computed value hid a faulting tile walk)
+            let tyk0 = b.let_(Op::KernargI32 { offset: 48 });
+            let tym1 = b.add_i32(tyk0, Opnd::I32(-1));
+            let gyc = b.bind_i32(amdgpu_dsl::varx(vy).min(ev(tym1)).max(0));
             if rast {
                 assert!(ring.persistent && clustered, "rast: a persistent cluster launch");
                 rast_gx = Some(gx);
                 rast_gx0 = Some(gx0);
                 let kc = b.let_(Op::AddI32(Opnd::Var(rast_kv.expect("rast counter")), Opnd::I32(0)));
-                let (c, r) = {
-                    let tyk0 = b.let_(Op::KernargI32 { offset: 48 });
-                    let tym1 = b.bind_i32(ev(tyk0) - 1);
-                    let txm1 = b.bind_i32((ev(nn) >> 8) - 1);
-                    rast_map(&mut b, gx, gx0, gyc, kc, txm1, tym1)
-                };
+                let txm1 = b.bind_i32((ev(nn) >> 8) - 1);
+                let (c, r) = rast_map(&mut b, gx, gx0, gyc, kc, txm1, tym1);
                 (c, r, wx, wy)
             } else {
                 (gx, gyc, wx, wy)
@@ -1129,9 +1128,13 @@ pub fn gemm_tdm_stage_f4_ring(name: &str, sh: F4Shape, coop: bool, grouped: bool
         let one = b.c_i32(1);
         let txn = b.let_(Op::ShlI32(Opnd::Val(one), Opnd::Val(lgx)));
         let txm = b.add_i32(txn, Opnd::I32(-1));
-        let gx = b.let_(Op::AndI32(Opnd::Val(wid), Opnd::Val(txm)));
+        let gxw = b.let_(Op::AndI32(Opnd::Val(wid), Opnd::Val(txm)));
         let gy0 = b.let_(Op::LshrI32(Opnd::Val(wid), Opnd::Val(lgx)));
-        b.assume_trusted(gx, Ext::c(0), Ext::sym("TX") - Ext::c(1), "persistent launch: the tile column w mod 2^lg_tiles_x < TX (N / BN = 2^lg_tiles_x)");
+        // the tile column CLAMPED to TX - 1 (TX = N / BN from kernarg @44): proved, not claimed (GV-ASSUME-COMPUTED)
+        let nk = b.let_(Op::KernargI32 { offset: 44 });
+        let txk = b.let_(Op::LshrI32(Opnd::Val(nk), Opnd::I32(tile_n.trailing_zeros() as i32)));
+        let txk1 = b.add_i32(txk, Opnd::I32(-1));
+        let gx = b.bind_i32(ev(gxw).min(ev(txk1)).max(0));
         let mut inits: Vec<(DType, Opnd)> = vec![(DType::I32, Opnd::Val(gy0))];
         if ring.ovl > 0 {
             let z = b.c_i32(0);
@@ -1167,8 +1170,10 @@ pub fn gemm_tdm_stage_f4_ring(name: &str, sh: F4Shape, coop: bool, grouped: bool
             ovl_vars = Some((lv[1], lv[2..2 + sh.tn as usize].to_vec(), lv[2 + sh.tn as usize..].to_vec()));
         }
         persist_var = Some(vy);
-        let gy = b.let_(Op::AddI32(Opnd::Var(vy), Opnd::I32(0)));
-        b.assume_trusted(gy, Ext::c(0), Ext::sym("TY") - Ext::c(1), "persistent launch: the loop runs while the tile row < TY (the first row w >> lg_tiles_x < TY: at most TX * TY workgroups)");
+        // the tile row CLAMPED to TY - 1 (kernarg @48): the loop's exit test keeps it there, the clamp makes it proved
+        let tyk0 = b.let_(Op::KernargI32 { offset: 48 });
+        let tym1 = b.add_i32(tyk0, Opnd::I32(-1));
+        let gy = b.bind_i32(amdgpu_dsl::varx(vy).min(ev(tym1)).max(0));
         (gx, gy, gx, gy)
     } else if ring.swizzle > 0 {
         assert!(ring.swizzle.is_power_of_two(), "the swizzle group (tile rows) a power of two");
@@ -1188,11 +1193,19 @@ pub fn gemm_tdm_stage_f4_ring(name: &str, sh: F4Shape, coop: bool, grouped: bool
         let r = b.let_(Op::AndI32(Opnd::Val(lin), Opnd::Val(spm)));
         let rg = b.let_(Op::AndI32(Opnd::Val(r), Opnd::I32(ring.swizzle as i32 - 1)));
         let rowbase = b.let_(Op::ShlI32(Opnd::Val(grp), Opnd::I32(lgg)));
-        let gy = b.add_i32(rowbase, rg);
-        let gx = b.let_(Op::LshrI32(Opnd::Val(r), Opnd::I32(lgg)));
-        // a permutation of the grid's tiles (host contract: the grid is N / BN = 2^lgx tile columns by a multiple of `swizzle` tile rows): the remapped tile lies inside the grid
-        b.assume_trusted(gx, Ext::c(0), Ext::grid_x() - Ext::c(1), "tile swizzle: a permutation of the grid's tiles (tile columns = 2^lgx, tile rows a multiple of the group)");
-        b.assume_trusted(gy, Ext::c(0), Ext::grid_y() - Ext::c(1), "tile swizzle: a permutation of the grid's tiles (tile columns = 2^lgx, tile rows a multiple of the group)");
+        let gyw = b.add_i32(rowbase, rg);
+        let gxw = b.let_(Op::LshrI32(Opnd::Val(r), Opnd::I32(lgg)));
+        // a permutation of the grid's tiles: the remapped tile is CLAMPED into the grid (tile columns N / BN from kernarg @44, tile rows from
+        // kernarg @48 = grid y), so the bound is proved, not claimed (GV-ASSUME-COMPUTED)
+        b.arg("tiles_y", DType::I32, 48, 4);
+        b.ka_is(48, Ext::grid_y());
+        let nk = b.let_(Op::KernargI32 { offset: 44 });
+        let txk = b.let_(Op::LshrI32(Opnd::Val(nk), Opnd::I32(tile_n.trailing_zeros() as i32)));
+        let txk1 = b.add_i32(txk, Opnd::I32(-1));
+        let tyk = b.let_(Op::KernargI32 { offset: 48 });
+        let tyk1 = b.add_i32(tyk, Opnd::I32(-1));
+        let gx = b.bind_i32(ev(gxw).min(ev(txk1)).max(0));
+        let gy = b.bind_i32(ev(gyw).min(ev(tyk1)).max(0));
         (gx, gy, gx, gy)
     } else {
         let gx = b.let_(Op::WorkgroupIdX);
