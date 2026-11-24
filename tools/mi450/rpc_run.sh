@@ -39,6 +39,8 @@ case "$WHAT" in
   *) echo "rpc_run: unknown mode '$WHAT'"; exit 2 ;;
 esac
 [ "$#" -ge 1 ] || { echo "rpc_run: no application"; exit 2; }
+# profiling CLUSTER kernels is suspended (node2 incident 2026-11-24), PMC_ALLOW_CLUSTER=1 to override
+bash "$(dirname "$0")/cluster_guard.sh" "$@" || { echo "rpc_run: (profile not run)"; exit 3; }
 # the PME state of GPU $GPU (read only; the same tool and card mapping as pmc_run.sh)
 PME_TOOL="${PMC_PME_TOOL:-/data/user/profiling-tool/scripts/pm_enable.sh}"
 UMR_BIN="${UMR_BIN:-/data/user/umr-build/src/app/umr}"

@@ -88,6 +88,13 @@ A trivial kernel (`out[i] = 3 i + 1`) is built with the node's ROCm clang as a b
 
 ## 7. Performance counters on node3 (`tools/mi450/pmc_run.sh`)
 
+**Rule (2026-11-24, after the node2 incident, `docs/gfx1250-hang-rules.md`): no counter passes on CLUSTER / multicast kernels** - the
+persistent-cluster GEMMs (PCC / persist family, `_c4x4_*`), the vendor ps kernel, anything launched with a cluster - with rocprofv3
+`--pmc` or rocprof-compute `profile`, until the failure is isolated. Kernel traces (`pmc_run.sh <tag> <gpu> trace ..`) stay allowed.
+`pmc_run.sh` (counter passes) and `rpc_run.sh` (profile) refuse such a run (`tools/mi450/cluster_guard.sh`: a code object argument
+whose metadata has `.cluster_workgroups` > 1, an assembly text with it, or `CLUSTER=x,y` with x * y > 1 in the environment);
+`PMC_ALLOW_CLUSTER=1` overrides it for an approved isolation run only (one cluster, watchdog, one trivial counter first).
+
 The only working PMC stack on node3 is rocprofv3 1.4.1 (ROCm 10.2.0) inside the docker image
 `<node-image>`. The host's
 `/opt/rocm-10.2.0a20261013` (rocprofv3 1.4.2) is not used. `pmc_run.sh` pins that image.

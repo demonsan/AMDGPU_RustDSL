@@ -171,6 +171,29 @@ variants has identical `S-1 B-1 S-3 B-3` sequences.
 **Lesson.** A pseudo-instruction that hides a branch must expose every implicit operand to the scheduler. A barrier arrival decided by
 SCC is a hang risk, so the branch's SCC producer is checked on the final text.
 
+## Incident: a counter pass on a cluster kernel hung node2 and the node was lost (2026-11-24, ~18:1x)
+
+**What happened.** A rocprofv3 counter session on `..._sp3_wo2_sega_hreqb` (the persistent-cluster bf16 GEMM with the activation ring
+loaded by two half-row TDMs, `PCC_BF16_P_S3H`) at 16384^2 x 8192 on node2: counter pass 1 completed, **pass 2 hung the device**, and node2
+became unreachable (no remote access until reset). Earlier counter passes on the same kernel family (and the vendor ps kernel) on node3 had
+completed, so the failure is **intermittent**.
+
+**The kernel is statically clean.** The scalar emulation of its emitted text (exact SALU and the lane-0 VALU chain, VGPR windows, the
+host's launch geometry; all 256 workgroups x 4 waves, 16384^2 x 8192 and 4096^2 x 8192): every tensor descriptor of both halves inside
+its buffer and inside LDS, no zero-extent tile, no same-wave tensor store -> later write of its LDS bytes before a retiring
+`s_wait_tensorcnt`, no unordered cross-wave overlap, every multicast request identical (and in the same order) across the workgroups of
+its mask, barrier counts identical to the base kernel, every `s_wait_tensorcnt` a full drain, at most 5 tensor operations outstanding per
+wave (the vendor's peak is 5 too; GV-1250-TDM-DRAIN keeps it at most 11). The kernel had also completed pass 1 at the same shape.
+
+**Working hypothesis (not proven).** A counter pass serialises / replays the dispatch and reprograms the counters between replays; a
+cluster rendezvous (a multicast tensor load, the cluster barrier -3) whose partner workgroups are not all resident at the same time waits
+forever - the cluster hangs the device exactly like this.
+
+**Rule until isolated.** No rocprofv3 / rocprof-compute counter passes on cluster or multicast kernels (the PCC / persist family, the
+vendor ps kernel); kernel traces only. `pmc_run.sh` and `rpc_run.sh` refuse such a run (`tools/mi450/cluster_guard.sh`;
+`PMC_ALLOW_CLUSTER=1` for an approved isolation run: the kernel alone first without the profiler, then one trivial counter on a
+one-cluster launch under the watchdog). See `docs/mi450-nodes.md` section 7.
+
 ## The vendor persistent GEMM kernel at K <= 512 (dispatch rule, 2026-11-23)
 
 The vendor `f4gemm` 256 x 256 persistent kernel hangs a cluster when K <= 512 (one K iteration): backend''s path-sensitive proof of the cluster-barrier signal counts shows a barrier phase that waits for workgroups that never signal it. Rule: no host, script or dispatch function may launch it at K <= 512. `g1250_gemm_dispatch::vendor_ps_safe(k)` is the predicate; every dispatch function keeps one of our kernels at K <= 512 (the skinny tiles down to a 2-slot 32-row kernel for N not a multiple of 64, the general tiles D / M4 / 128 x 128 / the single-tile bf16 kernel), checked by `no_dispatch_path_selects_the_vendor_ps_kernel_at_k_512` and bit-exact on node3 at K = 512 (64 x 32 / 64 x 64 skinny tiles at 64 x 32 / 64 x 96 / 128 x 2112 / 128 x 4096 / 128 x 32768, D at 256^2 / 1024^2, 128 x 128 at 2048^2, M4 at 1024^2 / 4096^2, bf16 single-tile at 4096^2). A `None` from a dispatch function at K <= 512 means no kernel of ours accepts the shape: refuse the launch.
