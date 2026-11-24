@@ -23,7 +23,7 @@ CONF=${ENERGY_AB_CONF:-tools/mi450/energy_ab.conf}
 [ -f "$CONF" ] || { echo "no config $CONF"; exit 2; }
 . "$CONF"
 : "${SHAPES:?}" "${KERNELS:?}"
-SECONDS_RUN=${SECONDS_RUN:-6}; ROUNDS=${ROUNDS:-2}
+SECONDS_RUN=${SECONDS_RUN:-6}; ROUNDS=${ROUNDS:-2}; COOLDOWN=${COOLDOWN:-0}; SKIP_START=${SKIP_START:-1.0}   # COOLDOWN: idle seconds after every leg; SKIP_START: seconds of a run before the samples count
 NOSMI=0; { [ "${MX_NOSMI:-0}" = 1 ] || [ "${ENERGY_AB_NOSMI:-0}" = 1 ]; } && NOSMI=1
 O="$W/rcbin"; mkdir -p $O/en
 A="$CARGO_TARGET_DIR/release/amdc"; CL=/opt/rocm/llvm/bin/clang
@@ -61,15 +61,16 @@ measure() { l=$1; tag=$2; f=$W/pw_${l}_${tag}.txt; : > $f
   if [ $NOSMI = 1 ]; then
     if [ "${KIND[$l]}" = own ]; then out=$(own_run $l $it); else out=$(vend_run $l); fi
     us=$(echo "$out" | us_of)
-    awk -v us=${us:-0} -v l=$l -v base=${BASE_US:-0} 'BEGIN{ if (us > 0) {d = base > 0 ? sprintf("%+.1f %%", (us / base - 1) * 100) : "base"; printf "%-14s %9.2f us (sustained)  %s\n", l, us, d} else printf "%-14s no time (run failed?)\n", l }'
+    awk -v us=${us:-0} -v l=$l -v base=${BASE_US:-0} -v ss=$SKIP_START 'BEGIN{ if (us > 0) {d = base > 0 ? sprintf("%+.1f %%", (us / base - 1) * 100) : "base"; printf "%-14s %9.2f us (sustained)  %s\n", l, us, d} else printf "%-14s no time (run failed?)\n", l }'
     LAST_US=$us
+  [ "$COOLDOWN" -gt 0 ] && sleep $COOLDOWN
     return
   fi
   sampler $f & SP=$!; sleep 1.0; t0=$(date +%s.%N)
   if [ "${KIND[$l]}" = own ]; then out=$(own_run $l $it); else out=$(vend_run $l); fi
   t1=$(date +%s.%N); kill $SP 2>/dev/null; wait $SP 2>/dev/null
   us=$(echo "$out" | us_of)
-  awk -v a=$t0 -v b=$t1 -v us=${us:-0} -v l=$l -v M=$M -v N=$N -v K=$K -v base=${BASE_US:-0} 'BEGIN{s=0;c=0;n=0} {if ($1 > a + 1.0 && $1 < b - 0.5 && $2 >= 2000) {s += $2; c += $3; n++}}
+  awk -v a=$t0 -v b=$t1 -v us=${us:-0} -v l=$l -v M=$M -v N=$N -v K=$K -v base=${BASE_US:-0} 'BEGIN{s=0;c=0;n=0} {if ($1 > a + ss && $1 < b - 0.5 && $2 >= 2000) {s += $2; c += $3; n++}}
     END {if (n && us > 0) {p = s / n; w = (M / 256) * (N / 256) * 8 * 16 * (K / 128); jl = p * us * 1e-6; d = base > 0 ? sprintf("%+.1f %%", (us / base - 1) * 100) : "base"; printf "%-14s %2d samples  %7.1f W  %5.0f MHz  %9.2f us  %7.3f nJ/WMMA  %s\n", l, n, p, c / n, us, jl / w * 1e9, d} else printf "%-14s no usable samples (%d, us %s)\n", l, n, us}' $f
   LAST_US=$us
 }
