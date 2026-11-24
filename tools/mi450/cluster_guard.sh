@@ -6,8 +6,12 @@
 # (`approved-by: <name>`), created by hand for one approved isolation run and deleted afterwards (never committed).
 FLAG="$(dirname "$0")/.allow_cluster_pmc"
 if [ -f "$FLAG" ] && [ "$(sed -n 1p "$FLAG" | tr -d '\r ')" = "$(date +%F)" ] && sed -n 2p "$FLAG" | grep -qE '^approved-by: *[A-Za-z]'; then
-  echo "cluster_guard: an APPROVED cluster counter pass ($(sed -n 2p "$FLAG" | tr -d '\r'), $(date +%F))"; exit 0
+  echo "cluster_guard: an APPROVED counter pass ($(sed -n 2p "$FLAG" | tr -d '\r'), $(date +%F))"; exit 0
 fi
+# STANDING RULE (2026-11-24, the user's diagnosis: high-power kernels can trigger system-instability hangs, especially with PMC enabled):
+# NO counter passes / profiles at all, on any node and any kernel, until further notice (the flag file above is the only exception)
+echo "REFUSED - no PMC (counter passes / rocprof-compute profiles) on any node until further notice (2026-11-24: high-power kernels with PMC enabled can hang the system; docs/mi450-nodes.md section 7); kernel traces only"
+exit 3
 why=""
 if [ -n "${CLUSTER:-}" ]; then
   cx=${CLUSTER%%,*}; cy=${CLUSTER#*,}; [ "$cx" = "$CLUSTER" ] && cy=1

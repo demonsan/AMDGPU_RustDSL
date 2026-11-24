@@ -7,8 +7,9 @@
 # Usage:   mi450-exec.ps1 -Node node3 -Sync -Tag <tag> -Repo <checkout> -TimeoutSec 3000 -GpuTimeoutSec 2600 -PayloadFile tools/mi450/energy_ab.sh
 # Config:  a shell file (default tools/mi450/energy_ab.conf in the synced checkout; override with ENERGY_AB_CONF=<path relative to the checkout>) that sets
 #            SHAPES="16384x16384x8192 8192x8192x4096"        # MxNxK, M and N multiples of 256, K a multiple of 1024
-#            SECONDS_RUN=6                                   # sustained duration of every run (>= 5)
-#            ROUNDS=2                                        # alternating rounds (kernels are interleaved inside a round)
+#            SECONDS_RUN=2                                   # sustained duration of every run (STANDING LIMIT: at most 2 s)
+#            ROUNDS=2                                        # alternating rounds (kernels are interleaved inside a round; at most 2)
+#          (standing limits since 2026-11-24: >= 10 s cool-down between legs, ~60 s GPU-busy per payload; anomaly -> stop)
 #            KERNELS=( "label|own|<kernel name for `amdc emit`>|<BPRESHUF mode>[|<VAR=value for the emit, e.g. AMDC_NO_WMMA_REUSE=1>]"      # our kernel, bf16 output, host mode 1 (BPRESHUF=1), 4 (A + B tiles), 5
 #                      "vendorB|vendorB"  "vendorAB|vendorAB" )                       # the vendor's BpreShuffle / ABpreShuffle 256x256 ps kernel
 # Output:  per run: loaded samples (power >= 2000 W), mean socket power (W), mean GFX clock (mean over the GFX domains of amd-smi), us per launch,
@@ -23,7 +24,13 @@ CONF=${ENERGY_AB_CONF:-tools/mi450/energy_ab.conf}
 [ -f "$CONF" ] || { echo "no config $CONF"; exit 2; }
 . "$CONF"
 : "${SHAPES:?}" "${KERNELS:?}"
-SECONDS_RUN=${SECONDS_RUN:-6}; ROUNDS=${ROUNDS:-2}
+SECONDS_RUN=${SECONDS_RUN:-2}; ROUNDS=${ROUNDS:-2}
+# STANDING LIMITS (2026-11-24: sustained high-power runs can trigger system-instability hangs): at most 2 s per kernel run, at most
+# 2 rounds, a cool-down of at least 10 s between legs, and at most ~60 s of GPU-busy time per payload (estimated: legs x (run + its
+# calibration) - refused above it). The limits are not configurable upward.
+COOL=${COOL_S:-10}; [ "$COOL" -lt 10 ] && COOL=10
+awk -v s="$SECONDS_RUN" 'BEGIN{exit !(s + 0 > 2)}' && { echo "energy_ab: SECONDS_RUN=$SECONDS_RUN capped to 2 (standing limit)"; SECONDS_RUN=2; }
+[ "$ROUNDS" -gt 2 ] && { echo "energy_ab: ROUNDS=$ROUNDS capped to 2 (standing limit)"; ROUNDS=2; }
 NOSMI=0; { [ "${MX_NOSMI:-0}" = 1 ] || [ "${ENERGY_AB_NOSMI:-0}" = 1 ]; } && NOSMI=1
 O="$W/rcbin"; mkdir -p $O/en
 A="$CARGO_TARGET_DIR/release/amdc"; CL=/opt/rocm/llvm/bin/clang
@@ -48,6 +55,9 @@ for e in "${KERNELS[@]}"; do
   esac
 done
 [ -n "${IDLE_GPU:-}" ] || { echo "NO-IDLE-GPU: refusing to run (no GPU lock held)"; exit 7; }
+NSH=$(echo $SHAPES | wc -w); NLEG=$((NSH * ROUNDS * ${#LABELS[@]}))
+BUSY=$(awk -v n=$NLEG -v s=$SECONDS_RUN 'BEGIN{printf "%d", n * (s + 0.5)}')   # (+ 0.5 s: the 20-launch calibration of our kernels)
+[ "$BUSY" -le 60 ] || { echo "energy_ab: REFUSED - $NLEG legs x ${SECONDS_RUN} s = ~${BUSY} s of GPU-busy time (the standing limit is ~60 s per payload): fewer shapes / kernels / rounds"; exit 3; }
 G=$IDLE_GPU
 echo "GPU $G $(hostname) $(date +%H:%M:%S); shapes: $SHAPES; ${SECONDS_RUN}s x $ROUNDS rounds$([ $NOSMI = 1 ] && echo '; TIMING ONLY (no smi on this node: no power / clock / nJ)')"
 own_run() { l=$1; it=$2; gpurun timeout 300 env PROBE_WATCHDOG_S=60 CLUSTER=4,4 SCALE_SHUF=1 OUT_BF16=1 BPRESHUF=${MODE[$l]} CHECK_ROWS=0 SKIPCHECK=1 $O/own_host_d ${CO[$l]} ${KN[$l]} $M $N $K $it 256 256 128 2>&1; }
@@ -56,6 +66,7 @@ us_of() { grep -E '^\{"host"' | sed -nE 's/.*"us":([0-9.]+).*/\1/p' | head -1; }
 # (nosmi-guarded: the sampler only runs when NOSMI = 0; mi450-exec's payload scan accepts this line)
 sampler() { out=$1; while :; do t=$(date +%s.%N); amd-smi metric -g $G --power --clock 2>/dev/null | awk -v t=$t '/SOCKET_POWER/ {p=$2} /CLK:/ && !/MIN_CLK|MAX_CLK/ {c+=$2; n++} END {printf "%s %s %.0f\n", t, p, (n ? c/n : 0)}' >> $out; done; }
 measure() { l=$1; tag=$2; f=$W/pw_${l}_${tag}.txt; : > $f
+  sleep $COOL   # the cool-down between legs (standing limit)
   if [ "${KIND[$l]}" = own ]; then us0=$(own_run $l 20 | us_of); it=$(awk -v s=$SECONDS_RUN -v u=${us0:-1000} 'BEGIN{v=int(s*1e6/u); if (v<50) v=50; if (v>400000) v=400000; print v}'); fi
   if [ $NOSMI = 1 ]; then
     if [ "${KIND[$l]}" = own ]; then out=$(own_run $l $it); else out=$(vend_run $l); fi

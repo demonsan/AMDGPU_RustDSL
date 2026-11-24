@@ -40,7 +40,7 @@ case "$WHAT" in
          PROF="/opt/rocm/bin/rocprofv3 --pmc $WHAT --output-format csv -d $P -o run --" ; APP="$*" ;;
 esac
 [ "$WHAT" = list ] || [ -n "$APP" ] || { echo "pmc_run: no application"; exit 2; }
-# counter passes on CLUSTER kernels are forbidden (two node losses, 2026-11-24): kernel traces only (tools/mi450/cluster_guard.sh)
+# NO counter passes at all until further notice (2026-11-24; tools/mi450/cluster_guard.sh): kernel traces only
 case "$WHAT" in list|trace) ;; *) bash "$(dirname "$0")/cluster_guard.sh" "$@" || { echo "pmc_run: (pass not run)"; exit 3; } ;; esac
 echo "pmc_run: tag=$TAG gpu=$GPU pass=$(basename "$P") what='$WHAT'"
 echo "$WHAT | $APP" > "$P/request.txt"

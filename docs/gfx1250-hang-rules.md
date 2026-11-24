@@ -196,7 +196,12 @@ during a read-only `amd-smi list` / `rocm-smi --showuse` after its GPU enumerati
 The failure is intermittent (earlier counter passes on the family on node3 had completed) and can surface AFTER the pass itself
 succeeded, in the next touch of the driver.
 
-**Rules.** (1) Counter passes on cluster or multicast kernels (the PCC / persist family, the vendor ps kernel) are FORBIDDEN; kernel traces
+**The user's diagnosis (2026-11-24, later):** not cluster kernels per se - high-power kernels can currently trigger system-instability
+hangs, especially with PMC enabled. Standing rules since: no PMC at all on any node until further notice (`pmc_run.sh` / `rpc_run.sh`
+refuse every counter pass / profile); sustained high-power runs limited (`energy_ab.sh`: at most 2 s per run, 2 rounds, a cool-down of at
+least 10 s between legs, ~60 s GPU-busy per payload); after any anomaly, stop.
+
+**Rules (before that diagnosis).** (1) Counter passes on cluster or multicast kernels (the PCC / persist family, the vendor ps kernel) are FORBIDDEN; kernel traces
 only. `pmc_run.sh` / `rpc_run.sh` refuse them (`tools/mi450/cluster_guard.sh`); no environment override - only a user-approved flag file
 `.allow_cluster_pmc` next to `cluster_guard.sh` (today's date, `approved-by:`; intentionally absent from the repository), never committed. (2) On node2 / node4 no smi metric query in a payload
 (only a timed `amd-smi list`; `mi450-exec.ps1` refuses and shadows the tools; GPU payloads name their GPU with `-GpuIdx`). See
