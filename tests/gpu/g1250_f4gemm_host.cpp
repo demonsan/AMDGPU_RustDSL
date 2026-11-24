@@ -146,8 +146,14 @@ int main(int argc, char** argv) {
     } ka{dD, dA, dB, dSA, dSB, (uint32_t)N * 2, (uint32_t)K / 2, (uint32_t)K / 2, (uint32_t)(K / 128 * 4), (uint32_t)(K / 128 * 4),
          (uint32_t)M, (uint32_t)N, (uint32_t)K, persistent ? lgx : 0u, persistent ? lgy : 0u};
     static_assert(sizeof(KA) == 80, "kernarg size");
-    size_t ksz = sizeof(ka);
-    void* cfg[] = {HIP_LAUNCH_PARAM_BUFFER_POINTER, &ka, HIP_LAUNCH_PARAM_BUFFER_SIZE, &ksz, HIP_LAUNCH_PARAM_END};
+    // STAMP_DBG=1: a stamped replica variant (kernarg 88: a debug-buffer pointer @80, 16 zeroed dwords the kernel adds counters into);
+    // the counters of the FIRST launch are printed after it (`stamp_dbg ...`)
+    struct __attribute__((packed)) KA2 { KA a; void* dbg; } ka2{ka, nullptr};
+    const bool stamp_dbg = getenv("STAMP_DBG") != nullptr;
+    void* dDbg = nullptr;
+    if (stamp_dbg) { HC(hipMalloc(&dDbg, 64)); HC(hipMemset(dDbg, 0, 64)); ka2.dbg = dDbg; }
+    size_t ksz = stamp_dbg ? sizeof(ka2) : sizeof(ka);
+    void* cfg[] = {HIP_LAUNCH_PARAM_BUFFER_POINTER, stamp_dbg ? (void*)&ka2 : (void*)&ka, HIP_LAUNCH_PARAM_BUFFER_SIZE, &ksz, HIP_LAUNCH_PARAM_END};
 
     hipModule_t mod;
     hipFunction_t f;
@@ -191,6 +197,13 @@ int main(int argc, char** argv) {
         dhash = (dhash ^ (x >> 8)) * 1099511628211ull;
     }
     std::printf("output hash %016llx\n", (unsigned long long)dhash);
+    if (stamp_dbg) {
+        uint32_t c[16];
+        HC(hipMemcpy(c, dDbg, sizeof c, hipMemcpyDeviceToHost));
+        std::printf("stamp_dbg");
+        for (int i = 0; i < 8; ++i) std::printf(" %u", c[i]);
+        std::printf("\n");
+    }
 
     // reference on sampled rows (fp32)
     const int cr = std::min(M, envi("CHECK_ROWS", 16));
