@@ -169,6 +169,7 @@ int main(int argc, char** argv) {
     if (!persist && strstr(kn, "persist")) { persist = tx * ty < 256 ? tx * ty : 256; fprintf(stderr, "PERSIST not set: using %d\n", persist); }
     int lgx = 0;
     while ((1 << lgx) < tx) ++lgx;
+    if (persist && strstr(kn, "_rast") && persist != 256) { fprintf(stderr, "LAUNCH-REFUSED: kernel %s walks the tiles in 16 x 16 blocks of a 256-workgroup launch: PERSIST=256 (got %d)\n", kn, persist); return 2; }
     if (persist && ((1 << lgx) != tx || persist % tx || persist > tx * ty)) { fprintf(stderr, "LAUNCH-REFUSED: PERSIST=%d: N / BN = %d must be a power of two, PERSIST a multiple of it and at most %d tiles (no kernel was launched)\n", persist, tx, tx * ty); return 2; }
     // STAMPS=1: the kernel stores per-wave K-loop phase sums (shader cycles: stage issue, window, wait, barrier; iterations) into a debug buffer (kernarg @64):
     // [tile row][tile column & 63][wave] x 8 dwords; N / BN must be <= 64

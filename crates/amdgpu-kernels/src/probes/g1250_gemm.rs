@@ -757,6 +757,36 @@ pub fn gemm_tdm_stage_f4_opts(name: &str, sh: F4Shape, coop: bool, grouped: bool
 }
 
 /// The MXFP4 stage kernel with an explicit ring depth (see `RingOpts`).
+/// `rast`: the persistent tile walk of a 256-workgroup launch as compact 16 x 16 tile BLOCKS (TX >= 16: BW = 16 tile columns, 256 / BW tile rows per block; TX < 16: BW = TX), the block raster along N: the 256 workgroups that
+/// run at the same time cover a square patch of tiles (16 A panels + 16 B panels for TX >= 16) instead of the whole tile row-group (TX B panels + 256 / TX A panels). `gx` = the workgroup's tile column of the plain walk
+/// (cluster id x * cx + position), `v` = its plain row index (gy + k GYS, GYS = 256 / TX), `k` = the tile counter (0, 1, ..: a separate loop variable: the multicast request of the column must not depend on the cluster position y): returns the (tile column, tile row) of the swizzled walk. The workgroup -> tile map stays a bijection per step and a 4 x 4 cluster stays a
+/// 4 x 4 block of tiles (the multicast partners).
+fn rast_map(b: &mut FnBuilder, gx: ValueId, gx0: ValueId, v: ValueId, k: ValueId) -> (ValueId, ValueId) {
+    use amdgpu_dsl::{ev, I32 as X};
+    let lgx = b.let_(Op::KernargI32 { offset: 52 });
+    let lgbw = b.bind_i32(ev(lgx).min(4));
+    let lgg = b.bind_i32(X::c(8) - ev(lgx));   // GYS = 256 / TX
+    let gmask = b.bind_i32((X::c(1) << ev(lgg)) - 1);
+    let gy0 = b.bind_i32(ev(v) & ev(gmask));
+    let bmask = b.bind_i32((X::c(1) << ev(lgbw)) - 1);
+    let colin = b.bind_i32(ev(gx) & ev(bmask));
+    let hi = b.bind_i32(ev(gx0) >> ev(lgbw));   // the cluster base column (cluster id x * cx): the row request must not depend on the cluster position x
+    let rowin = b.bind_i32((ev(hi) << ev(lgg)) + ev(gy0));
+    let lgn = b.bind_i32(ev(lgx) - ev(lgbw));
+    let nmask = b.bind_i32((X::c(1) << ev(lgn)) - 1);
+    let bc = b.bind_i32(ev(k) & ev(nmask));
+    let br = b.bind_i32(ev(k) >> ev(lgn));
+    let col = b.bind_i32((ev(bc) << ev(lgbw)) + ev(colin));
+    let lgbh = b.bind_i32(X::c(8) - ev(lgbw));
+    let row = b.bind_i32((ev(br) << ev(lgbh)) + ev(rowin));
+    b.assume_trusted(col, Ext::c(0), Ext::sym("TX") - Ext::c(1), "rast: the block column bc < TX / BW and the column inside the block < BW: col < TX (256-workgroup launch)");
+    b.assume_trusted(row, Ext::c(0), Ext::sym("GYS") * Ext::sym("NR") - Ext::c(1), "rast: the block row br < TY / BH and the row inside the block < BH = 256 / BW: row < TY (256-workgroup launch)");    (col, row)
+}
+
+fn b_lgx(b: &mut FnBuilder) -> ValueId {
+    b.let_(Op::KernargI32 { offset: 52 })
+}
+
 pub fn gemm_tdm_stage_f4_ring(name: &str, sh: F4Shape, coop: bool, grouped: bool, hoist_base: bool, pad: bool, ring: RingOpts) -> Function {
     use amdgpu_dsl::ev;
     use amdgpu_stage::gemm::tdm_f4::{F4Shape, TdmF4Body};
@@ -999,6 +1029,10 @@ pub fn gemm_tdm_stage_f4_ring(name: &str, sh: F4Shape, coop: bool, grouped: bool
     let mut ovl_vars: Option<(amdgpu_dsl::VarId, Vec<amdgpu_dsl::VarId>, Vec<amdgpu_dsl::VarId>)> = None;
     // the workgroup's tile coordinates and, in a cluster, its position inside the cluster (TTMP6[3:0] / [7:4]); in a cluster launch TTMP9 / TTMP7[15:0] are the CLUSTER ids
     let mut cl_ids: Option<(ValueId, ValueId)> = None;   // the CLUSTER ids (TTMP9, TTMP7[15:0]): identical in every workgroup of a cluster
+    let rast = name.contains("_rast");
+    let mut rast_gx: Option<ValueId> = None;
+    let mut rast_gx0: Option<ValueId> = None;
+    let mut rast_kv: Option<amdgpu_dsl::VarId> = None;   // the plain tile column of the workgroup (rast: the column varies per tile)
     let (wgx, wgy, wg_x, wg_y) = if clustered {
         let bfe = |b: &mut FnBuilder, v: ValueId, off: i32, wd: i32| {
             let sh = if off == 0 { v } else { b.let_(Op::LshrI32(Opnd::Val(v), Opnd::I32(off))) };
@@ -1033,8 +1067,16 @@ pub fn gemm_tdm_stage_f4_ring(name: &str, sh: F4Shape, coop: bool, grouped: bool
                 let one_c = b.c_i32(1);
                 cinits.push((DType::I32, Opnd::Val(one_c)));
             }
+            let ki = cinits.len();
+            if rast {
+                let z0 = b.c_i32(0);
+                cinits.push((DType::I32, Opnd::Val(z0)));
+            }
             let lv = b.begin_loop(&cinits);
             let vy = lv[0];
+            if rast {
+                rast_kv = Some(lv[ki]);
+            }
             if ring.tstamps {
                 tc_var = Some(lv[tc_i]);
             }
@@ -1044,7 +1086,16 @@ pub fn gemm_tdm_stage_f4_ring(name: &str, sh: F4Shape, coop: bool, grouped: bool
             persist_var = Some(vy);
             let gyc = b.let_(Op::AddI32(Opnd::Var(vy), Opnd::I32(0)));
             b.assume(gyc, Ext::c(0), Ext::sym("GYS") * Ext::sym("NR") - Ext::c(1));
-            (gx, gyc, wx, wy)
+            if rast {
+                assert!(ring.persistent && clustered, "rast: a persistent cluster launch");
+                rast_gx = Some(gx);
+                rast_gx0 = Some(gx0);
+                let kc = b.let_(Op::AddI32(Opnd::Var(rast_kv.expect("rast counter")), Opnd::I32(0)));
+                let (c, r) = rast_map(&mut b, gx, gx0, gyc, kc);
+                (c, r, wx, wy)
+            } else {
+                (gx, gyc, wx, wy)
+            }
         } else {
             (gx, gy, wx, wy)
         }
@@ -1354,18 +1405,45 @@ pub fn gemm_tdm_stage_f4_ring(name: &str, sh: F4Shape, coop: bool, grouped: bool
         next_live_c = Some(b.bind_cond(ev(nyr).lt(ev(tyk_c))));
         let mn = b.let_(Op::MinI32(Opnd::Val(nyr), Opnd::Val(lastr)));
         let gyn = b.bind_i32(ev(mn).max(0));
-        let row0n = b.mul_i32(gyn, Opnd::I32(tile_m));
+        // rast: the next tile's column differs too (the plain walk keeps the column)
+        let (rown, coln) = if rast {
+            let kvv = rast_kv.expect("rast counter");
+            let lgx_n = b_lgx(&mut b);
+            let lgg_n = b.bind_i32(amdgpu_dsl::I32::c(8) - ev(lgx_n));
+            let nrm1 = b.bind_i32((ev(tyk_c) >> ev(lgg_n)) - 1);
+            let kn = b.bind_i32((amdgpu_dsl::varx(kvv) + 1).min(ev(nrm1)));
+            let (cn, rn) = rast_map(&mut b, rast_gx.expect("rast"), rast_gx0.expect("rast"), gyn, kn);
+            (rn, Some(cn))
+        } else {
+            (gyn, None)
+        };
+        let row0n = b.mul_i32(rown, Opnd::I32(tile_m));
+        let col0n = coln.map(|c| b.mul_i32(c, Opnd::I32(tile_n)));
         if ring.swap {
             // swap: the B ring holds the A matrix (the tile row varies), the A ring keeps the tile column's B-matrix rows
             let row0wn = b.add_i32(row0n, rowb_w);
             let b_n = b.mul_i32(row0wn, pitch);
             let sb_n = b.mul_i32(row0wn, ks);
-            Some([a_org, b_n, sa_org, sb_n])
+            let (a_n, sa_n) = match col0n {
+                Some(c0) => {
+                    let c0w = b.add_i32(c0, rowa_w);
+                    (b.mul_i32(c0w, pitch), b.mul_i32(c0w, ks))
+                }
+                None => (a_org, sa_org),
+            };
+            Some([a_n, b_n, sa_n, sb_n])
         } else {
             let row0wn = b.add_i32(row0n, rowa_w);
             let a_n = b.mul_i32(row0wn, pitch);
             let sa_n = b.mul_i32(row0wn, ks);
-            Some([a_n, b_org, sa_n, sb_org])
+            let (b_n, sb_n) = match col0n {
+                Some(c0) => {
+                    let c0w = b.add_i32(c0, rowb_w);
+                    (b.mul_i32(c0w, pitch), b.mul_i32(c0w, ks))
+                }
+                None => (b_org, sb_org),
+            };
+            Some([a_n, b_n, sa_n, sb_n])
         }
     } else {
         None
@@ -2568,6 +2646,10 @@ for q in 0..8i32 {
         let tyk = b.let_(Op::KernargI32 { offset: 48 });
         let ny = b.bind_i32(amdgpu_dsl::varx(vy) + ev(ystep));
         b.set_var(vy, Opnd::Val(ny));
+        if let Some(kv) = rast_kv {
+            let k1 = b.bind_i32(amdgpu_dsl::varx(kv) + 1);
+            b.set_var(kv, Opnd::Val(k1));
+        }
         if let Some(fv) = first_var {
             let zero_c = b.c_i32(0);
             b.set_var(fv, Opnd::Val(zero_c));
