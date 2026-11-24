@@ -198,6 +198,8 @@ pub struct TdmF4Body {
     pub vipf: bool,
     /// `vnocarry2`: the vendor-style tile boundary of the carry-less persistent vloop: the last edge issues no dummy stage, the epilogue's stores are not waited for, the next tile refills stages 0 / 1 at once, stage 2 after the half-0 store retired, stage 3 after the half-1 store retired (counted waits)
     pub vnocarry2: bool,
+    /// `sp3`: THREE fragment sets live in the spread window: the loads of sub-step s + 2 are issued during sub-step s (s = 0: sub-steps 1 and 2), and the loads that reuse a set's registers start only after >= 8 WMMAs have aged its last reader (a scaled WMMA is two VA_VDST increments, the counter saturates at 15): no `s_wait_alu` WAR waits
+    pub sp3: bool,
     /// `vfour`: the persistent vloop with ALL FOUR ring stages carried across tiles (the staging is outside the ring: `_vchunk`): the last edge issues the next tile's stages 0 .. 3 (its steps 0 .. 3), no special edge
     pub vfour: bool,
     /// wide scale loads: ONE `ds_load_b128` per scale row block at the start of the window returns the scales of all four sub-steps (16 bytes per row = K / 32 for 512 K): 8 - 12 LDS instructions per window instead of 48
@@ -1406,6 +1408,7 @@ impl PipeBody for TdmF4Body {
             load(b, 0)
         };
         let mut pre: Option<Frags> = if self.ahead2 && sh.ks > 1 { Some(load(b, 1)) } else { None };
+        let mut sp3_ready: Vec<(i32, Frags)> = Vec::new();
         for s in 0..sh.ks {
             let use_spread = self.spread && !self.ahead2 && s + 1 < sh.ks && !self.nopf && !self.hoist && !noscale_c && wsc_v.is_none();
             let next = if use_spread {
@@ -1457,15 +1460,57 @@ impl PipeBody for TdmF4Body {
             let mut sp_items: Vec<It> = Vec::new();
             let mut sp_pd = Pend { pa: vec![Vec::new(); sh.tm as usize], psa: Vec::new(), pb: vec![Vec::new(); sh.tn as usize], psb: Vec::new() };
             let mut sp_next = 0usize;
-            if use_spread {
+            // sp3: the sub-steps whose loads are issued during this sub-step (and the sub-step of each item)
+            let sp3_jobs: Vec<i32> = if self.sp3 && self.spread && !self.ahead2 && !self.nopf && !self.hoist && !noscale_c && wsc_v.is_none() {
+                if s == 0 { (1..3.min(sh.ks)).collect() } else if s + 2 < sh.ks { vec![s + 2] } else { Vec::new() }
+            } else {
+                Vec::new()
+            };
+            let mut sp3_items: Vec<(i32, It)> = Vec::new();
+            let mut sp3_pds: Vec<(i32, Pend)> = Vec::new();
+            if !sp3_jobs.is_empty() {
+                for &js in &sp3_jobs {
+                    for it in items_for(js) {
+                        sp3_items.push((js, it));
+                    }
+                    sp3_pds.push((js, Pend { pa: vec![Vec::new(); sh.tm as usize], psa: Vec::new(), pb: vec![Vec::new(); sh.tn as usize], psb: Vec::new() }));
+                }
+            }
+            if use_spread && !self.sp3 {
                 sp_items = items_for(s + 1);
             }
             let nw_total = order.len();
+            let mut sp3_next = 0usize;
             for (wi, (i, j)) in order.into_iter().enumerate() {
                 let acc = self.acc[(i * sh.tn + j) as usize];
                 let d = b.wmma_scaled(WmmaKind::ScaleF4_32x16x128, cur.fa[i as usize], cur.fb[j as usize], Some(Opnd::Var(acc)), WmmaScale { sa: cur.sa[i as usize], sb: cur.sb[if row1_c { (j / 2) as usize } else { j as usize }], b_row1: row1_c && j % 2 == 1 });
                 b.set_var(acc, Opnd::Val(d));
-                if use_spread {
+                if !sp3_items.is_empty() {
+                    // sp3: the loads that reuse the registers of the set read in the PREVIOUS sub-step (s >= 1: the set of sub-step s - 1) start after WMMA 7 of this sub-step (8 WMMAs aged); the first batch over WMMAs
+                    // 8 .. 15, the second over 20 .. 27 (s = 0: the sets of sub-steps 1 and 2 are free registers: the vendor's 0 .. 7 / 16 .. 23)
+                    let n = sp3_items.len();
+                    let half = n / 2;
+                    let (b0, b1) = if s == 0 { (0usize, 16usize) } else { (8usize, 20usize) };
+                    let gl = nw_total / 4;
+                    let due = if wi < b0 {
+                        0
+                    } else if wi < b0 + gl {
+                        ((wi + 1 - b0) * half + gl - 1) / gl
+                    } else if wi < b1 {
+                        half
+                    } else if wi < b1 + gl {
+                        half + ((wi + 1 - b1) * (n - half) + gl - 1) / gl
+                    } else {
+                        n
+                    };
+                    while sp3_next < due.min(n) {
+                        let (js, it) = sp3_items[sp3_next];
+                        let pd = &mut sp3_pds.iter_mut().find(|(k, _)| *k == js).expect("sp3 pend").1;
+                        emit_item(b, js, it, pd);
+                        sp3_next += 1;
+                    }
+                }
+                if use_spread && !self.sp3 {
                     // the vendor's pattern: the first half of the items over WMMAs 0 .. 7, the second half over WMMAs 16 .. 23 (of 32): proportionally for other tile shapes
                     let half = sp_items.len() / 2;
                     let (g0, g1) = (nw_total / 4, nw_total / 4);
@@ -1485,12 +1530,26 @@ impl PipeBody for TdmF4Body {
                     }
                 }
             }
-            if use_spread {
+            if use_spread && !self.sp3 {
                 while sp_next < sp_items.len() {
                     emit_item(b, s + 1, sp_items[sp_next], &mut sp_pd);
                     sp_next += 1;
                 }
                 spread_next = Some(finish(b, sp_pd));
+            }
+            while sp3_next < sp3_items.len() {
+                let (js, it) = sp3_items[sp3_next];
+                let pd = &mut sp3_pds.iter_mut().find(|(k, _)| *k == js).expect("sp3 pend").1;
+                emit_item(b, js, it, pd);
+                sp3_next += 1;
+            }
+            for (js, pd) in sp3_pds.drain(..) {
+                let f = finish(b, pd);
+                sp3_ready.push((js, f));
+            }
+            if self.sp3 && s + 1 < sh.ks && use_spread {
+                let pos = sp3_ready.iter().position(|(k, _)| *k == s + 1).expect("sp3: the next sub-step's set is loaded");
+                spread_next = Some(sp3_ready.remove(pos).1);
             }
             if s == 0 {
                 if let (true, Some((first, _))) = (self.dov, self.first_win) {
