@@ -1056,6 +1056,22 @@ pub fn gemm_tdm_stage_f4_ring(name: &str, sh: F4Shape, coop: bool, grouped: bool
         b.assume_trusted(wy, Ext::c(0), Ext::c(cy as i64 - 1), "cluster position y < cluster dim y (TTMP6[7:4])");
         b.assume_trusted(gx, Ext::c(0), Ext::grid_x() - Ext::c(1), "tile x = cluster id x * cx + position < grid x (grid divisible by the cluster)");
         b.assume_trusted(gy, Ext::c(0), Ext::grid_y() - Ext::c(1), "tile y = cluster id y * cy + position < grid y (grid divisible by the cluster)");
+        if name.contains("_dbs") && persistent {
+            // de-burst: the clusters with an odd (cluster id x + cluster id y) start HALF A TILE (K / 32 x 64 clocks) later, so the epilogue stores of the 256 workgroups no longer all land in the same ~3 k cycles
+            // (finite `s_sleep 1` x K / 32; a cluster only waits on itself: its barriers are cluster-local)
+            let odd = b.bind_cond(((ev(t9) + ev(cyid)) & 1).eq(1));
+            b.begin_if(odd);
+            let z = b.c_i32(0);
+            let lvs = b.begin_loop(&[(DType::I32, Opnd::Val(z))]);
+            b.sleep(1);
+            let nn1 = b.bind_i32(amdgpu_dsl::varx(lvs[0]) + 1);
+            b.set_var(lvs[0], Opnd::Val(nn1));
+            let half = b.bind_i32(ev(kk) >> 5);
+            let fin = b.bind_cond(ev(nn1).ge(ev(half)));
+            b.break_if(fin);
+            b.end_loop();
+            b.end_if();
+        }
         if persistent {
             // the tile loop: this work-group's tile rows gy, gy + GYS, .. (< TY = GYS NR)
             let mut cinits: Vec<(DType, Opnd)> = vec![(DType::I32, Opnd::Val(gy))];
