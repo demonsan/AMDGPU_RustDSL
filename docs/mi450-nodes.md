@@ -88,7 +88,13 @@ A trivial kernel (`out[i] = 3 i + 1`) is built with the node's ROCm clang as a b
 
 ## 7. Performance counters on node3 (`tools/mi450/pmc_run.sh`)
 
-**Rule (2026-11-24, after two node losses, `docs/gfx1250-hang-rules.md`): counter passes on CLUSTER / multicast kernels are
+**STANDING RULES (2026-11-24, the user's diagnosis: high-power kernels can currently trigger system-instability hangs, especially with
+PMC enabled):** (1) **no PMC at all** on any node, any kernel, until further notice - `pmc_run.sh` counter passes and `rpc_run.sh`
+profiles are refused (`tools/mi450/cluster_guard.sh`), kernel traces only; (2) **limit sustained high-power runs** - `energy_ab.sh`
+caps every kernel run at 2 s and the rounds at 2, sleeps at least 10 s between legs and refuses a payload of more than ~60 s of
+GPU-busy time; (3) **after any anomaly, stop** and report (no retry, no second tool).
+
+**Earlier rule (2026-11-24, after two node losses, `docs/gfx1250-hang-rules.md`): counter passes on CLUSTER / multicast kernels are
 FORBIDDEN** - the persistent-cluster GEMMs (PCC / persist family, `_c4x4_*`), the vendor ps kernel, anything launched with a cluster -
 with rocprofv3 `--pmc` or rocprof-compute `profile`. Kernel traces (`pmc_run.sh <tag> <gpu> trace ..`) stay allowed. `pmc_run.sh`
 (counter passes) and `rpc_run.sh` (profile) refuse such a run (`tools/mi450/cluster_guard.sh`: a code object argument whose metadata
@@ -98,7 +104,8 @@ USER approved, whose first line is today's date (`YYYY-MM-DD`) and whose second 
 never commit it.
 
 **smi queries on node2 / node4 (2026-11-24):** both nodes were lost within minutes of an `amd-smi` / `rocm-smi` query after GPU work.
-`mi450-exec.ps1` therefore refuses a payload for node2 / node4 that mentions `amd-smi` / `rocm-smi` except `timeout N amd-smi list`,
+`mi450-exec.ps1` therefore refuses a payload for node2 / node4 that mentions `amd-smi` / `rocm-smi` except `timeout N amd-smi list` (which
+may feed pipes / redirects),
 requires `-GpuIdx N` for GPU payloads there (no amd-smi idle-GPU probe), and shadows `amd-smi` / `rocm-smi` in the payload's shell
 with functions that refuse anything but a timed `amd-smi list` (scripts the payload calls are covered too). On a node whose GPU
 enumeration looks wrong: stop and report, never try a second tool.

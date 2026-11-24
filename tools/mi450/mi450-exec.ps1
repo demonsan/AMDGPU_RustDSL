@@ -38,7 +38,9 @@ $cfg = @{
     # node2: docker (user rule 2026-11-24); the only image present with ROCm 10.2 + amdclang++ + rocprofv3 (none pulled); the work dir is under $HOME
     node2 = @{ host = 'gpu-node.example.invalid'; work = '$HOME/amdrustdsl'; lock = $true; pergpu = $true; nosmi = $true; docker = $true; image = '<node-image>'; mount = '$HOME/amdrustdsl' }   # the per-GPU gpu-lock (-g) since 2026-11-22
     # node4 (gpu-node.example.invalid): key login as user; shared node (other users): the node's gpu-lock is the old whole-node one (no -g)
-    node4 = @{ host = 'gpu-node.example.invalid'; work = '/data/user/amdrustdsl'; lock = $true; nosmi = $true }
+    # node4: docker (2026-11-24); the only present image with ROCm >= 10.2 + amdclang++ is the Triton CI one (ROCm 10.3.0 as python wheels,
+    # no /opt/rocm: the container links /opt/rocm to the wheel's devel tree before running, `rocm`); whole-node gpu-lock
+    node4 = @{ host = 'gpu-node.example.invalid'; work = '/data/user/amdrustdsl'; lock = $true; nosmi = $true; docker = $true; image = '<node-image>'; mount = '/data/user'; rocm = '/usr/local/lib/python3.12/dist-packages/_rocm_sdk_devel' }
     node3 = @{ host = '192.0.2.3'; user = 'amd'; work = '/data/user/amdrustdsl'; lock = $true; pergpu = $true; password = $true; docker = $true; image = '<node-image>'; mount = '/data/user'; extra = 'export HIPCC_COMPILE_FLAGS_APPEND=--gcc-install-dir=/usr/lib/gcc/x86_64-linux-gnu/15 CCC_OVERRIDE_OPTIONS=+--gcc-install-dir=/usr/lib/gcc/x86_64-linux-gnu/15' }   # Ubuntu 26.04: gcc 16 has no libstdc++ headers; clang must use gcc 15
 }[$Node]
 $user = if ($cfg.user) { $cfg.user } else { 'user' }
@@ -120,7 +122,8 @@ if ($PayloadFile) { $Payload = Get-Content -Raw -LiteralPath $PayloadFile }
 # shadows amd-smi / rocm-smi with refusing functions, so scripts the payload calls are covered too.
 $smiShadow = ''
 if ($cfg.nosmi) {
-    $bad = ($Payload -split "`n") | Where-Object { $_ -match '\b(amd-smi|rocm-smi|amdsmi)\b' -and $_ -notmatch '^\s*timeout\s+\d+\s+amd-smi\s+list\b' -and $_ -notmatch '^\s*#' -and $_ -notmatch '^sampler\(\) \{' }
+    # (a timed `amd-smi list` may sit anywhere on a line and feed pipes / redirects: it is removed before the test)
+    $bad = ($Payload -split "`n") | Where-Object { $_ -notmatch '^\s*#' -and $_ -notmatch '^sampler\(\) \{' -and (($_ -replace 'timeout\s+(-s\s+\w+\s+)?\d+\s+amd-smi\s+list\b', '') -match '\b(amd-smi|rocm-smi|amdsmi)\b') }
     if ($bad) { Write-Error "$Node`: REFUSED - smi metric queries are forbidden in payloads on this node (only 'timeout N amd-smi list'): $($bad | Select-Object -First 1)"; exit 3 }
     if (-not $NoGpu -and $GpuIdx -lt 0) { Write-Error "$Node`: a GPU payload must name its GPU (-GpuIdx N): the amd-smi idle-GPU probe is not used on this node"; exit 3 }
     $smiShadow = @"
@@ -184,40 +187,39 @@ export IDLE_GPU
 if [ -n "`$IDLE_GPU" ]; then export HIP_VISIBLE_DEVICES=`$IDLE_GPU; fi
 export PERF_AB_GPU_WRAP="${lockCmd}timeout -s KILL `$GPU_TIMEOUT"
 $envLines
-export MX_DOCKER=$useDocker MX_IMAGE='$DockerImage' MX_MOUNT=$dockerMount
+export MX_DOCKER=$useDocker MX_IMAGE='$DockerImage' MX_MOUNT=$dockerMount MX_ROCM='$($cfg.rocm)'
 $smiShadow
-# the container leaf: `mx_docker CMD..` (inside gpu-lock + timeout on the host)
-mx_docker() {
-  local name=mx-$Tag-`$`$-`$RANDOM
-  local envf=`$(mktemp `$W/.mx_env.XXXXXXXX)
-  env | grep -vE '^(PATH|HOME|HOSTNAME|PWD|OLDPWD|SHLVL|_|LD_LIBRARY_PATH|TERM|USER|LOGNAME|SHELL|MAIL|SSH_[A-Z_]*|XDG_[A-Z_]*|DBUS_[A-Z_]*|BASH_FUNC_[^=]*|LS_COLORS|LANG|LC_[A-Z_]*|CARGO_HOME|RUSTUP_HOME|MOTD_SHOWN|CCC_OVERRIDE_OPTIONS|HIPCC_COMPILE_FLAGS_APPEND)=' | grep -E '^[A-Za-z_][A-Za-z0-9_]*=' > `$envf
-  echo `$name >> `$W/.mx_containers
-  local gv=`$(getent group video | cut -d: -f3) gr=`$(getent group render | cut -d: -f3)
-  docker run --rm --name `$name --device=/dev/kfd --device=/dev/dri --group-add `${gv:-video} `${gr:+--group-add `$gr} --ipc=host --security-opt seccomp=unconfined     -v `$MX_MOUNT:`$MX_MOUNT -w "`$PWD" --env-file `$envf -e HIP_VISIBLE_DEVICES=`$HIP_VISIBLE_DEVICES -e MX_UG=`$(id -u):`$(id -g) -e MX_W=`$W "`$MX_IMAGE" \
-    bash -c '"`$@"; rc=`$?; find "`$MX_W" -xdev -user 0 -exec chown -h "`$MX_UG" {} + 2>/dev/null; exit `$rc' mx "`$@" &
-  local dp=`$!
-  # the leaf's timeout kills this shell with KILL: the trap cannot run then, so the container is killed by name from the caller (gpurun)
-  wait `$dp
-  local rc=`$?
-  rm -f `$envf
-  sed -i "/^`$name`$/d" `$W/.mx_containers 2>/dev/null
-  return `$rc
-}
-export -f mx_docker
+# the container leaf: a SCRIPT (not a shell function: a gpu-lock that runs its command with a clean environment - node4's - drops exported
+# functions and variables), called inside gpu-lock + timeout on the host as `bash $W/.mx_docker.sh NAME ENVFILE GPU CMD..`; the
+# environment file is written by gpurun BEFORE the lock (the payload's variables, minus the host's PATH / HOME / library paths)
+cat > `$W/.mx_docker.sh <<'MX_DOCKER_EOF'
+name=`$1; envf=`$2; gpu=`$3; shift 3
+gv=`$(getent group video | cut -d: -f3); gr=`$(getent group render | cut -d: -f3)
+docker run --rm --name "`$name" --device=/dev/kfd --device=/dev/dri --group-add `${gv:-video} `${gr:+--group-add `$gr} --ipc=host --security-opt seccomp=unconfined \
+  -v "`$MX_MOUNT_C:`$MX_MOUNT_C" -w "`$MX_PWD" --env-file "`$envf" -e HIP_VISIBLE_DEVICES=`$gpu -e MX_UG="`$MX_UG_C" -e MX_W="`$MX_W_C" -e MX_ROCM="`$MX_ROCM_C" "`$MX_IMAGE_C" \
+  bash -c '[ -n "`$MX_ROCM" ] && [ ! -e /opt/rocm ] && ln -s "`$MX_ROCM" /opt/rocm; "`$@"; rc=`$?; find "`$MX_W" -xdev -user 0 -exec chown -h "`$MX_UG" {} + 2>/dev/null; exit `$rc' mx "`$@"
+MX_DOCKER_EOF
+# the values the leaf script needs, baked into its first lines (they do not depend on the caller's environment)
+sed -i "1i MX_MOUNT_C='`$MX_MOUNT'; MX_IMAGE_C='`$MX_IMAGE'; MX_ROCM_C='`$MX_ROCM'; MX_W_C='`$W'; MX_UG_C='`$(id -u):`$(id -g)'" `$W/.mx_docker.sh
 # mxbuild CMD..: a BUILD step inside the container (no GPU device, no lock): host programs that link the HIP runtime must be built against the
 # container's ROCm (the host's libamdhip64 is another version); e.g. `mxbuild /opt/rocm/bin/amdclang++ -x hip ... -o `$O/host`
 mxbuild() {
   if [ "`$MX_DOCKER" != 1 ]; then "`$@"; return; fi
-  timeout -s KILL 600 docker run --rm -v `$MX_MOUNT:`$MX_MOUNT -w "`$PWD" -e MX_UG=`$(id -u):`$(id -g) -e MX_W=`$W "`$MX_IMAGE" \
-    bash -c '"`$@"; rc=`$?; find "`$MX_W" -xdev -user 0 -exec chown -h "`$MX_UG" {} + 2>/dev/null; exit `$rc' mx "`$@"
+  timeout -s KILL 600 docker run --rm -v `$MX_MOUNT:`$MX_MOUNT -w "`$PWD" -e MX_UG=`$(id -u):`$(id -g) -e MX_W=`$W -e MX_ROCM=`$MX_ROCM "`$MX_IMAGE" \
+    bash -c '[ -n "`$MX_ROCM" ] && [ ! -e /opt/rocm ] && ln -s "`$MX_ROCM" /opt/rocm; "`$@"; rc=`$?; find "`$MX_W" -xdev -user 0 -exec chown -h "`$MX_UG" {} + 2>/dev/null; exit `$rc' mx "`$@"
 }
 export -f mxbuild
 gpurun() {
   if [ -z "`$IDLE_GPU" ]; then echo "NO-IDLE-GPU: refusing to run `$*" >&2; return 251; fi
   if [ "`$MX_DOCKER" = 1 ]; then
     local before=`$(cat `$W/.mx_containers 2>/dev/null)
-    HIP_VISIBLE_DEVICES=`$IDLE_GPU ${lockCmd}timeout -s KILL `$GPU_TIMEOUT bash -c 'mx_docker "`$@"' mx "`$@"
+    local name=mx-$Tag-`$`$-`$RANDOM
+    local envf=`$(mktemp `$W/.mx_env.XXXXXXXX)
+    env | grep -vE '^(PATH|HOME|HOSTNAME|PWD|OLDPWD|SHLVL|_|LD_LIBRARY_PATH|TERM|USER|LOGNAME|SHELL|MAIL|SSH_[A-Z_]*|XDG_[A-Z_]*|DBUS_[A-Z_]*|BASH_FUNC_[^=]*|LS_COLORS|LANG|LC_[A-Z_]*|CARGO_HOME|RUSTUP_HOME|MOTD_SHOWN|CCC_OVERRIDE_OPTIONS|HIPCC_COMPILE_FLAGS_APPEND)=' | grep -E '^[A-Za-z_][A-Za-z0-9_]*=' > `$envf
+    echo `$name >> `$W/.mx_containers
+    HIP_VISIBLE_DEVICES=`$IDLE_GPU ${lockCmd}timeout -s KILL `$GPU_TIMEOUT env MX_PWD="`$PWD" bash `$W/.mx_docker.sh "`$name" "`$envf" "`$IDLE_GPU" "`$@"
     local rc=`$?
+    rm -f `$envf
     # a killed leaf leaves its container running: kill the containers it registered (not the ones another leaf had before)
     for n in `$(cat `$W/.mx_containers 2>/dev/null); do echo "`$before" | grep -qx "`$n" || { docker kill `$n >/dev/null 2>&1; sed -i "/^`$n`$/d" `$W/.mx_containers; }; done
   else
