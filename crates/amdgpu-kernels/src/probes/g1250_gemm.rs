@@ -761,7 +761,7 @@ pub fn gemm_tdm_stage_f4_opts(name: &str, sh: F4Shape, coop: bool, grouped: bool
 /// run at the same time cover a square patch of tiles (16 A panels + 16 B panels for TX >= 16) instead of the whole tile row-group (TX B panels + 256 / TX A panels). `gx` = the workgroup's tile column of the plain walk
 /// (cluster id x * cx + position), `v` = its plain row index (gy + k GYS, GYS = 256 / TX), `k` = the tile counter (0, 1, ..: a separate loop variable: the multicast request of the column must not depend on the cluster position y): returns the (tile column, tile row) of the swizzled walk. The workgroup -> tile map stays a bijection per step and a 4 x 4 cluster stays a
 /// 4 x 4 block of tiles (the multicast partners).
-fn rast_map(b: &mut FnBuilder, gx: ValueId, gx0: ValueId, v: ValueId, k: ValueId, txm1: ValueId, tym1: ValueId) -> (ValueId, ValueId) {
+fn rast_map(b: &mut FnBuilder, gx: ValueId, gx0: ValueId, v: ValueId, k: ValueId, txm1: ValueId, tym1: ValueId, lgty: Option<ValueId>) -> (ValueId, ValueId) {
     use amdgpu_dsl::{ev, I32 as X};
     let lgx = b.let_(Op::KernargI32 { offset: 52 });
     let lgbw = b.bind_i32(ev(lgx).min(4));
@@ -774,8 +774,16 @@ fn rast_map(b: &mut FnBuilder, gx: ValueId, gx0: ValueId, v: ValueId, k: ValueId
     let rowin = b.bind_i32((ev(hi) << ev(lgg)) + ev(gy0));
     let lgn = b.bind_i32(ev(lgx) - ev(lgbw));
     let nmask = b.bind_i32((X::c(1) << ev(lgn)) - 1);
-    let bc = b.bind_i32(ev(k) & ev(nmask));
-    let br = b.bind_i32(ev(k) >> ev(lgn));
+    let lgbh0 = b.bind_i32(X::c(8) - ev(lgbw));
+    let (bc, br) = match lgty {
+        // `rastc` (the vendor's order): the block step runs DOWN the tile rows first (the row-block index fastest), then to the next column band: the weights band stays resident
+        Some(lt) => {
+            let lgnbr = b.bind_i32(ev(lt) - ev(lgbh0));
+            let rmask = b.bind_i32((X::c(1) << ev(lgnbr)) - 1);
+            (b.bind_i32(ev(k) >> ev(lgnbr)), b.bind_i32(ev(k) & ev(rmask)))
+        }
+        None => (b.bind_i32(ev(k) & ev(nmask)), b.bind_i32(ev(k) >> ev(lgn))),
+    };
     let col = b.bind_i32((ev(bc) << ev(lgbw)) + ev(colin));
     let lgbh = b.bind_i32(X::c(8) - ev(lgbw));
     let row = b.bind_i32((ev(br) << ev(lgbh)) + ev(rowin));
@@ -861,6 +869,9 @@ pub fn gemm_tdm_stage_f4_ring(name: &str, sh: F4Shape, coop: bool, grouped: bool
         b.arg("tiles_y", DType::I32, 48, 4);
         b.arg("lg_tiles_x", DType::I32, 52, 4);
         b.arg("ystep", DType::I32, 56, 4);
+    if name.contains("_rastc") {
+        b.arg("lg_tiles_y", DType::I32, 60, 4);
+    }
     }
     // the host contract (docs/gfx1250-hang-rules.md, tensor bounds): the grid covers the output exactly (N = grid x * BN, M = grid y * BM), K a multiple of the slot's K; the buffers hold A / B
     // (fp4: K / 2 bytes per row), their scales (K / 32 bytes per row) and C (f32, M x N). Every tensor tile and every store is proven inside these extents.
@@ -1032,6 +1043,7 @@ pub fn gemm_tdm_stage_f4_ring(name: &str, sh: F4Shape, coop: bool, grouped: bool
     // the workgroup's tile coordinates and, in a cluster, its position inside the cluster (TTMP6[3:0] / [7:4]); in a cluster launch TTMP9 / TTMP7[15:0] are the CLUSTER ids
     let mut cl_ids: Option<(ValueId, ValueId)> = None;   // the CLUSTER ids (TTMP9, TTMP7[15:0]): identical in every workgroup of a cluster
     let rast = name.contains("_rast");
+    let rastc = name.contains("_rastc");
     let mut rast_gx: Option<ValueId> = None;
     let mut rast_gx0: Option<ValueId> = None;
     let mut rast_kv: Option<amdgpu_dsl::VarId> = None;   // the plain tile column of the workgroup (rast: the column varies per tile)
@@ -1113,7 +1125,8 @@ pub fn gemm_tdm_stage_f4_ring(name: &str, sh: F4Shape, coop: bool, grouped: bool
                 rast_gx0 = Some(gx0);
                 let kc = b.let_(Op::AddI32(Opnd::Var(rast_kv.expect("rast counter")), Opnd::I32(0)));
                 let txm1 = b.bind_i32((ev(nn) >> 8) - 1);
-                let (c, r) = rast_map(&mut b, gx, gx0, gyc, kc, txm1, tym1);
+                let lgty_c = if rastc { Some(b.let_(Op::KernargI32 { offset: 60 })) } else { None };
+                let (c, r) = rast_map(&mut b, gx, gx0, gyc, kc, txm1, tym1, lgty_c);
                 (c, r, wx, wy)
             } else {
                 (gx, gyc, wx, wy)
@@ -1458,7 +1471,8 @@ pub fn gemm_tdm_stage_f4_ring(name: &str, sh: F4Shape, coop: bool, grouped: bool
             let (cn, rn) = {
                 let tym1_n = b.bind_i32(ev(tyk_c) - 1);
                 let txm1_n = b.bind_i32((ev(nn) >> 8) - 1);
-                rast_map(&mut b, rast_gx.expect("rast"), rast_gx0.expect("rast"), gyn, kn, txm1_n, tym1_n)
+                let lgty_n = if rastc { Some(b.let_(Op::KernargI32 { offset: 60 })) } else { None };
+                rast_map(&mut b, rast_gx.expect("rast"), rast_gx0.expect("rast"), gyn, kn, txm1_n, tym1_n, lgty_n)
             };
             (rn, Some(cn))
         } else {

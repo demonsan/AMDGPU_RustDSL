@@ -170,6 +170,7 @@ int main(int argc, char** argv) {
     int lgx = 0;
     while ((1 << lgx) < tx) ++lgx;
     if (persist && strstr(kn, "_rast") && persist != 256) { fprintf(stderr, "LAUNCH-REFUSED: kernel %s walks the tiles in 16 x 16 blocks of a 256-workgroup launch: PERSIST=256 (got %d)\n", kn, persist); return 2; }
+    if (persist && strstr(kn, "_rastc")) { int lgty = 0; while ((1 << lgty) < ty) lgty++; if ((1 << lgty) != ty) { fprintf(stderr, "LAUNCH-REFUSED: kernel %s needs a power-of-two tile-row count (got %d)\n", kn, ty); return 2; } }
     if (persist && strstr(kn, "_rast")) {   // the 16 x 16 (TX < 16: TX x 256 / TX) tile blocks must tile the grid
         const int bw = tx < 16 ? tx : 16, bh = 256 / bw;
         if (tx % bw || ty % bh) { fprintf(stderr, "LAUNCH-REFUSED: kernel %s walks %d x %d tile blocks: the %d x %d tile grid is not a multiple\n", kn, bw, bh, tx, ty); return 2; }
@@ -187,6 +188,7 @@ int main(int argc, char** argv) {
     const size_t dbg_bytes = (size_t)ty * 64 * 4 * 64;
     if (stamps) { if (tx > 64) { fprintf(stderr, "STAMPS: N / BN = %d must be at most 64\n", tx); return 1; } HC(hipMalloc(&dDbg, dbg_bytes)); HC(hipMemset(dDbg, 0, dbg_bytes)); }
     struct { void *a, *b, *sa, *sb, *c; int k, n, ty, lgx, ystep; int pad_; void* dbg; unsigned lda; unsigned pad2_; void *ws, *ctr; } ka{dA, dB, dSA, dSB, dC, K, N, ty, lgx, 1, 0, dDbg, (unsigned)(KB + lda_pad), 0u, nullptr, nullptr};
+    if (strstr(kn, "_rastc")) { int lgty = 0; while ((1 << lgty) < ty) lgty++; ka.pad_ = lgty; }   // the vendor-order block walk reads log2(TY) at kernarg 60
     // SPLITS=S: a split-K kernel (launch ABI 4, `.amdc_split_k` = S): grid z = S, the f32 workspace (S x M x N) @80 and the zeroed per-(tile, wave) counters @88
     const int splits = getenv("SPLITS") ? atoi(getenv("SPLITS")) : 0;
     {
