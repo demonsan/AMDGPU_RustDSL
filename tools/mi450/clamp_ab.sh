@@ -26,20 +26,20 @@ for k in $KS; do
     $CL -x assembler -target amdgcn-amd-amdhsa -mcpu=gfx1250 -mcode-object-version=6 -o $O/$v.co $O/$v.s || exit 5
     # the B layout the kernel expects (the host refuses a wrong BPRESHUF): try the plain layout, then the preshuffled one
     bp=0
-    r1=$(env $envs PERSIST=16 CHECK_ROWS=16 gpurun $O/host $O/$v.co $k 1024 1024 4096 3 256 256 128 2>&1)
+    r1=$(export $envs PERSIST=16 CHECK_ROWS=16 ; gpurun $O/host $O/$v.co $k 1024 1024 4096 3 256 256 128 2>&1)
     m=$(echo "$r1" | sed -nE 's/.*needs B pre-shuffle mode ([0-9]+).*/\1/p' | head -1)
-    if [ -n "$m" ]; then bp=$m; r1=$(env $envs BPRESHUF=$bp PERSIST=16 CHECK_ROWS=16 gpurun $O/host $O/$v.co $k 1024 1024 4096 3 256 256 128 2>&1); fi
+    if [ -n "$m" ]; then bp=$m; r1=$(export $envs BPRESHUF=$bp PERSIST=16 CHECK_ROWS=16; gpurun $O/host $O/$v.co $k 1024 1024 4096 3 256 256 128 2>&1); fi
     b1=$(echo "$r1" | grep -oE '"bad":[0-9]+|HANG|REFUSED.*' | head -1)
     [ "$b1" = '"bad":0' ] || { echo "STOP $k $v 1 cluster: $b1 :: $(echo "$r1" | tail -2 | tr '\n' ' ' | cut -c1-300)"; exit 3; }
-    b2=$(env $envs BPRESHUF=$bp CHECK_ROWS=0 gpurun $O/host $O/$v.co $k 4096 4096 4096 3 256 256 128 2>&1 | grep -oE '"bad":[0-9]+|HANG' | head -1)
+    b2=$(export $envs BPRESHUF=$bp CHECK_ROWS=0; gpurun $O/host $O/$v.co $k 4096 4096 4096 3 256 256 128 2>&1 | grep -oE '"bad":[0-9]+|HANG' | head -1)
     [ "$b2" = '"bad":0' ] || { echo "STOP $k $v full 4096^3: $b2"; exit 3; }
     eval "BP_$v=$bp"
   done
   cmp -s $O/old.s $O/new.s && same=identical || same="$(diff $O/old.s $O/new.s | grep -c '^[<>]') lines differ"
   echo "== ${k#gemm_g1250_tdm_stage_f4_}: correct (1 cluster, 4096^3 full) old and new; text $same"
   for r in 1 2 3; do
-    to=$(env $envs BPRESHUF=$BP_old gpurun $O/host $O/old.co $k 8192 8192 8192 10 256 256 128 2>&1 | grep -oE '"us":[0-9.]+' | cut -d: -f2)
-    tn=$(env $envs BPRESHUF=$BP_new gpurun $O/host $O/new.co $k 8192 8192 8192 10 256 256 128 2>&1 | grep -oE '"us":[0-9.]+' | cut -d: -f2)
+    to=$(export $envs BPRESHUF=$BP_old; gpurun $O/host $O/old.co $k 8192 8192 8192 10 256 256 128 2>&1 | grep -oE '"us":[0-9.]+' | cut -d: -f2)
+    tn=$(export $envs BPRESHUF=$BP_new; gpurun $O/host $O/new.co $k 8192 8192 8192 10 256 256 128 2>&1 | grep -oE '"us":[0-9.]+' | cut -d: -f2)
     echo "   8192^3: old $to new $tn"
   done
 done
