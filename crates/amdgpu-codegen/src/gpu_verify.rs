@@ -303,7 +303,7 @@ struct An<'a> {
     /// the address operand (and constant offset) of the LDS access being checked: private-region checks need it symbolically
     cur_addr: Option<(Opnd, i128)>,
     /// async global -> LDS copies issued since the last completing wait in the current straight-line region: (statement, LDS address interval). Two of them in flight must write disjoint LDS
-    /// bytes (the async LDS writes may land in any order, even between two loads of one wave)
+    /// bytes (no order is assumed between the LDS writes of async copies still in flight)
     async_pending: Vec<(usize, Opnd, Itv)>,
     acc: HashMap<VarId, Itv>,
     defs: HashMap<ValueId, Op>,
@@ -4022,7 +4022,7 @@ impl<'a> An<'a> {
                 let a = self.int_of(lds);
                 let clash = self.async_pending.iter().find(|(s, po, pi)| *s != i && !self.async_lds_apart(lds, &a, po, pi)).map(|(s, _, pi)| (*s, pi.show()));
                 if let Some((s, pshow)) = clash {
-                    self.rep.add("GV-LDS-ASYNC-OVERLAP", Severity::Error, format!("stmt {i}: an async copy global -> LDS whose LDS bytes (address {}) are not provably disjoint from those of the copy at stmt {s} (address {pshow}), still in flight: the async LDS writes may land in any order", a.show()));
+                    self.rep.add("GV-LDS-ASYNC-OVERLAP", Severity::Error, format!("stmt {i}: an async copy global -> LDS whose LDS bytes (address {}) are not provably disjoint from those of the copy at stmt {s} (address {pshow}), still in flight: no order is assumed between the LDS writes of copies in flight", a.show()));
                 }
                 self.async_pending.retain(|(s, _, _)| *s != i);
                 self.async_pending.push((i, *lds, a));
