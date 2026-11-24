@@ -113,7 +113,7 @@ static inline void g1250_check_bpreshuf(const char* path, const char* kname, int
     const CoMeta m = co_meta(path, kname);
     if (m.kernarg < 0) return;
     if (m.bpre != host_mode) {
-        fprintf(stderr, "LAUNCH-REFUSED: kernel %s needs B pre-shuffle mode %ld (0 = none, 1 = rows 3 / 4 bits exchanged per 32-row block, 2 = also the block / lane-group order per 128 rows, 3 = A and B in 16 x 16-byte tiles, 4 = 1 then 3), the host passes mode %d (BPRESHUF=%ld)\n", kname, m.bpre, host_mode, m.bpre);
+        fprintf(stderr, "LAUNCH-REFUSED: kernel %s needs B pre-shuffle mode %ld (0 = none, 1 = rows 3 / 4 bits exchanged per 32-row block, 2 = also the block / lane-group order per 128 rows, 3 = A and B in 16 x 16-byte tiles, 4 = 1 then 3, 5 = 4 with a row-major A), the host passes mode %d (BPRESHUF=%ld)\n", kname, m.bpre, host_mode, m.bpre);
         _exit(2);
     }
 }
