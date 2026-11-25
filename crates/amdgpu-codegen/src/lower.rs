@@ -3653,6 +3653,13 @@ impl Lowerer {
                         inst = inst.srcreg(r);
                     }
                     self.push(inst);
+                    // an instruction prefetch is a scalar-memory request (KMcnt) reading its SGPR operands: with the author's waits released,
+                    // wait for it before anything may reuse those registers (the author's own `s_wait_kmcnt 0` follows its prefetches)
+                    if matches!(op, amdgpu_dsl::SysOp::PrefetchInst) && crate::exact::release::released(crate::exact::release::WAITS) {
+                        let mut w = MInst::new(MOp::SWaitCtr).imm(3 << 8);
+                        w.pin = true;
+                        self.push(w);
+                    }
                 }
                 Stmt::Raw { text, reads } => {
                     let inst = self.raw_inst(text, reads)?;

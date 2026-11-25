@@ -103,6 +103,21 @@ fn effects_core(m: &MFunction, inst: &MInst) -> Effects {
         if at.scc_write {
             push_unique(&mut e.writes, SCC);
         }
+        // ... and their REGISTER operands (an exact kernel's `s_prefetch_inst s[pc], imm, s_count` is a fence-only `SSys`: without its
+        // reads the allocator put the count on the PC pair's low word - the prefetch went to a garbage address, an intermittent illegal
+        // fault on MI450, 2026-11-25)
+        for s in &inst.srcs {
+            if let Src::Reg(r) = s {
+                for x in reg_slots(m, *r) {
+                    push_unique(&mut e.reads, x);
+                }
+            }
+        }
+        if let Some(d) = inst.dst {
+            for x in reg_slots(m, d) {
+                push_unique(&mut e.writes, x);
+            }
+        }
         return e;
     }
     for s in &inst.srcs {
