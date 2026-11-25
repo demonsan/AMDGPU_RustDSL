@@ -727,6 +727,7 @@ struct Lowerer {
     lane_tuple: Vec<VReg>,
     /// the tuples of the `frag_cat`s of loads (created by their first load) and how many parts were produced in them
     cat_tuple: HashMap<ValueId, (VReg, usize)>,
+    super_tuple: Vec<VReg>,
 }
 
 impl Lowerer {
@@ -862,6 +863,7 @@ impl Lowerer {
             lanes: crate::lanes::LanePlan::default(),
             lane_tuple: Vec::new(),
             cat_tuple: HashMap::new(),
+            super_tuple: Vec::new(),
         }
     }
 
@@ -1108,7 +1110,7 @@ impl Lowerer {
             let r = match self.lanes.lane.get(var).copied() {
                 Some((g, k)) if class == RClass::V1 => {
                     let tup = self.lane_group_reg(g);
-                    self.alias_vreg(tup, k, RClass::V1)
+                    self.sub_alias(tup, k, RClass::V1)
                 }
                 _ => self.new_vreg(class),
             };
@@ -1277,9 +1279,22 @@ impl Lowerer {
         }
     }
 
-    /// The tuple register of lane group `g` (created on first use).
+    /// The tuple register of lane group `g` (created on first use; a fused group is a view of its super tuple).
     fn lane_group_reg(&mut self, g: usize) -> VReg {
         if self.lane_tuple[g] == u32::MAX {
+            if let Some(&(sid, off)) = self.lanes.fused.get(&g) {
+                if self.super_tuple.len() <= sid {
+                    self.super_tuple.resize(sid + 1, u32::MAX);
+                }
+                if self.super_tuple[sid] == u32::MAX {
+                    let cls = if self.lanes.supers[sid] == 16 { RClass::V16 } else { RClass::V8 };
+                    self.super_tuple[sid] = self.new_vreg(cls);
+                }
+                let cls = Self::lane_class(self.lanes.groups[g].len() as u8);
+                let v = self.alias_vreg(self.super_tuple[sid], off, cls);
+                self.lane_tuple[g] = v;
+                return v;
+            }
             let cls = match self.lanes.groups[g].len() {
                 2 => RClass::V2,
                 4 => RClass::V4,
@@ -2814,6 +2829,26 @@ impl Lowerer {
                 Stmt::Let { dst, op } => {
                     self.cur_origin = *dst;
                     self.lower_op(*dst, op)?;
+                    if let Some(&var) = self.lanes.var_scatter.get(dst) {
+                        // the load writes the variable's register directly (its set_var then finds the value there)
+                        if let (Some(&r), Some(&rv)) = (self.val.get(dst), self.vars.get(var.0 as usize)) {
+                            if rv != u32::MAX && self.mir.vreg_class(rv) == RClass::V1 && self.mir.vreg_class(r) == RClass::V1 && !self.mir.alias.contains_key(&r) && self.vreg_exclusive(r) {
+                                let blk = &mut self.mir.blocks[self.cur];
+                                if let Some(k) = blk.insts.iter().rposition(|i| i.dst == Some(r)) {
+                                    if !blk.insts[k + 1..].iter().any(|i| i.uses().contains(&r)) {
+                                        blk.insts[k].dst = Some(rv);
+                                        let (cr, cv) = (self.mir.canon(r), self.mir.canon(rv));
+                                        for p in self.pending_lds.iter_mut().chain(self.pending_vmem.iter_mut()) {
+                                            if *p == cr {
+                                                *p = cv;
+                                            }
+                                        }
+                                        self.val.insert(*dst, rv);
+                                    }
+                                }
+                            }
+                        }
+                    }
                     if let Some(&(cat, off)) = self.lanes.load_cat.get(dst) {
                         if let Some(&r) = self.val.get(dst) {
                             let cls = self.mir.vreg_class(r);
@@ -2850,7 +2885,7 @@ impl Lowerer {
                             let ok = self.retarget_def(r, tup, o, cls);
                             if std::env::var("AMDC_LANES_DEBUG").is_ok() && !ok { eprintln!("scatter v{} -> group {g} lane {o}: retarget refused (r{r} {:?}, exclusive {}, alias {}, def {:?})", dst, cls, self.vreg_exclusive(r), self.mir.alias.contains_key(&r), self.mir.blocks[self.cur].insts.iter().rev().find(|i| i.dst == Some(r)).map(|i| i.op)); }
                             if ok {
-                                let v = if o == 0 && cls == self.mir.vreg_class(tup) { tup } else { self.alias_vreg(tup, o, cls) };
+                                let v = if o == 0 && cls == self.mir.vreg_class(tup) { tup } else { self.sub_alias(tup, o, cls) };
                                 self.val.insert(*dst, v);
                             }
                         }
@@ -3532,8 +3567,13 @@ impl Lowerer {
                 // released waits (the replica ladder): the author's REGISTER-dependency waits go (the compiler's wait plan computes those);
                 // the memory-protocol waits stay - every tensor-counter wait and the waits right before a barrier / tensor operation (they
                 // complete LDS / global traffic another wave or the tensor engine depends on, which no register scoreboard sees)
+                // (AMDC_KEEP_AUTHOR_CTR=1, the factor study: the author's COUNTER waits stay too - they count operations, not registers, and
+                // the instruction order is the author's; the compiler's plan adds only what the new registers need)
                 Stmt::WaitCounter { .. } | Stmt::WaitAlu { .. }
-                    if self.exact && crate::exact::release::released(crate::exact::release::WAITS) && !protocol_wait(f, self.cur_stmt as usize - 1) => {}
+                    if self.exact
+                        && crate::exact::release::released(crate::exact::release::WAITS)
+                        && !protocol_wait(f, self.cur_stmt as usize - 1)
+                        && !(matches!(st, Stmt::WaitCounter { .. }) && std::env::var("AMDC_KEEP_AUTHOR_CTR").map_or(false, |v| v == "1")) => {}
                 // (the author's scheduling mode stays the kernel's: mode 2 through the compiler's own mode-2 plan and its prologue write)
                 Stmt::SetSchedMode { mode } if self.exact && crate::exact::release::released(crate::exact::release::WAITS) => {
                     // the author's mode write stays where the author put it (an exact kernel has no compiler prologue); the compiler's
@@ -3653,6 +3693,13 @@ impl Lowerer {
                         inst = inst.srcreg(r);
                     }
                     self.push(inst);
+                    // an instruction prefetch is a scalar-memory request (KMcnt) reading its SGPR operands: with the author's waits released,
+                    // wait for it before anything may reuse those registers (the author's own `s_wait_kmcnt 0` follows its prefetches)
+                    if matches!(op, amdgpu_dsl::SysOp::PrefetchInst) && crate::exact::release::released(crate::exact::release::WAITS) {
+                        let mut w = MInst::new(MOp::SWaitCtr).imm(3 << 8);
+                        w.pin = true;
+                        self.push(w);
+                    }
                 }
                 Stmt::Raw { text, reads } => {
                     let inst = self.raw_inst(text, reads)?;
@@ -4414,7 +4461,7 @@ impl Lowerer {
             Op::FragCat { .. } if self.lanes.views.contains_key(&dst) => {
                 let (g, k0, w) = self.lanes.views[&dst];
                 let tup = self.lane_group_reg(g);
-                let d = if k0 == 0 && w as usize == self.lanes.groups[g].len() { tup } else { self.alias_vreg(tup, k0, Self::lane_class(w)) };
+                let d = if k0 == 0 && w as usize == self.lanes.groups[g].len() { tup } else { self.sub_alias(tup, k0, Self::lane_class(w)) };
                 self.val.insert(dst, d);
             }
             Op::FragCat { parts, .. } => {

@@ -24,6 +24,13 @@ pub struct LanePlan {
     pub load_cat: HashMap<ValueId, (ValueId, u8)>,
     /// the `frag_cat`s all of whose parts are such loads: frag_cat -> (the representative frag_cat naming the shared tuple, number of parts)
     pub cat_parts: HashMap<ValueId, (ValueId, usize)>,
+    /// single-dword LDS loads whose only reader is `set_var(v, load)`: produced in the variable's register (no copy), when nothing reads or
+    /// writes v between the load and the set_var (one straight-line run)
+    pub var_scatter: HashMap<ValueId, VarId>,
+    /// groups fused into one wider tuple (a fragment assembly covering several groups in order): group -> (super tuple, dword offset)
+    pub fused: HashMap<usize, (usize, u8)>,
+    /// the super tuples' widths (dwords)
+    pub supers: Vec<u8>,
 }
 
 fn boundary(st: &Stmt) -> bool {
@@ -183,6 +190,25 @@ pub fn plan(f: &Function, uvars: &HashSet<VarId>) -> LanePlan {
             }
         }
     }
+    // 2c. single-dword loads into variables
+    for (&x, &xi) in &def_at {
+        if !matches!(&st[xi], Stmt::Let { op: Op::LoadLdsB32 { .. }, .. }) {
+            continue;
+        }
+        let rs = readers.get(&x).cloned().unwrap_or_default();
+        if rs.len() != 1 {
+            continue;
+        }
+        let si = rs[0];
+        let Stmt::SetVar { var, value: Opnd::Val(v0) } = &st[si] else { continue };
+        if *v0 != x || si <= xi || p.lane.contains_key(var) || uvars.contains(var) || !matches!(f.var_ty(*var), Some(DType::F32 | DType::I32 | DType::U32)) {
+            continue;
+        }
+        if !straight(xi, si) || (xi + 1..si).any(|j| read_vars(&st[j]).contains(var) || written_vars(&st[j]).contains(var)) {
+            continue;
+        }
+        p.var_scatter.insert(x, *var);
+    }
     if p.groups.is_empty() {
         return p;
     }
@@ -325,8 +351,71 @@ pub fn plan(f: &Function, uvars: &HashSet<VarId>) -> LanePlan {
             let (g, o0) = lanes[0].unwrap();
             lanes.iter().enumerate().all(|(j, l)| *l == Some((g, o0 + 4 * j as u8)))
         };
+        // several whole groups in order (each covered from lane 0, consecutively): fuse them into one tuple, then a view of the first
+        if !ok_shape && lanes.iter().all(|l| l.is_some()) {
+            let mut seq: Vec<usize> = Vec::new();
+            let mut ok = true;
+            let mut expect = 0u8;
+            for l in &lanes {
+                let (g, o) = l.unwrap();
+                if seq.last() != Some(&g) {
+                    if expect != 0 && seq.last().map_or(false, |&pg| expect as usize != p.groups[pg].len()) {
+                        ok = false;
+                    }
+                    if seq.contains(&g) {
+                        ok = false;
+                    }
+                    seq.push(g);
+                    expect = 0;
+                }
+                if o != expect {
+                    ok = false;
+                }
+                expect += 4;
+            }
+            if let Some(&lg) = seq.last() {
+                if expect as usize != p.groups[lg].len() {
+                    ok = false;
+                }
+            }
+            let total: usize = seq.iter().map(|&g| p.groups[g].len()).sum();
+            if ok && seq.len() > 1 && matches!(total, 8 | 16) {
+                // consistent with earlier fusions: either none of these groups is fused, or all are, in this order
+                let existing: Vec<Option<(usize, u8)>> = seq.iter().map(|g| p.fused.get(g).copied()).collect();
+                let mut offs = Vec::new();
+                let mut o = 0u8;
+                for &g in &seq {
+                    offs.push(o);
+                    o += p.groups[g].len() as u8;
+                }
+                let fresh = existing.iter().all(|e| e.is_none());
+                let same = existing.iter().zip(&offs).all(|(e, &o2)| matches!(e, Some((s0, oo)) if *oo == o2 && Some(*s0) == existing[0].map(|x| x.0)));
+                if fresh {
+                    let sid = p.supers.len();
+                    p.supers.push(total as u8);
+                    for (g, o2) in seq.iter().zip(&offs) {
+                        p.fused.insert(*g, (sid, *o2));
+                    }
+                }
+                if fresh || same {
+                    let (g0, _) = lanes[0].unwrap();
+                    let w = 4 * ps.len() as u8;
+                    let own_scatter = |j: usize| matches!(&st[j], Stmt::SetVar { value: Opnd::Val(v), .. } if matches!(def_at.get(v).map(|&d| &st[d]), Some(Stmt::Let { op: Op::Frag4Lane { frag: Opnd::Val(f0), .. }, .. }) if ps.contains(f0)));
+                    let rs = readers.get(&c).cloned().unwrap_or_default();
+                    if let Some(&last) = rs.iter().max() {
+                        let clean = !(ci + 1..last).any(|j| !own_scatter(j) && seq.iter().any(|&g| lanes_of(&written_vars(&st[j]), g, 0, p.groups[g].len() as u8)));
+                        if rs.iter().all(|&r| r > ci) && straight(ci, last) && clean {
+                            p.views.insert(c, (g0, 0, w));
+                        }
+                    }
+                }
+            }
+        }
         let rs = readers.get(&c).cloned().unwrap_or_default();
         let Some(&last) = rs.iter().max() else { continue };
+        if std::env::var("AMDC_LANES_DEBUG").is_ok() && !(ok_shape && straight(ci, last)) {
+            eprintln!("lanes: cat v{c} (stmt {ci}) not a group view: shape {ok_shape} lanes {:?} straight {}", lanes, straight(ci, last));
+        }
         if ok_shape && rs.iter().all(|&r| r > ci) && straight(ci, last) {
             let (g, k0) = lanes[0].unwrap();
             let w = 4 * ps.len() as u8;

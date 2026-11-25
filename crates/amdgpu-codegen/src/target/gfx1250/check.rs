@@ -183,9 +183,16 @@ pub fn verify_mode_pairs(m: &MFunction, a: &Alloc, mode0: u8, pair_second: &std:
             Term::Endpgm => vec![],
         })
         .collect();
+    // a kernel whose waves branch on their wave index (the vendor's role switch): each wave role's own CFG (a path that changes role
+    // mid-life is not executed by any wave), the findings of all roles together
+    let role_succs: Vec<Vec<Vec<usize>>> = match crate::roles::role_cfg(m, &succ) {
+        Some(rc) => rc.succs,
+        None => vec![succ.clone()],
+    };
+    let mut errs: BTreeMap<(usize, usize, Ctr), (u32, bool, String)> = BTreeMap::new();
+    for succ in &role_succs {
     let mut entry: Vec<Option<State>> = vec![None; n];
     entry[0] = Some(State { items: BTreeMap::new(), mode: Some(mode0) });
-    let mut errs: BTreeMap<(usize, usize, Ctr), (u32, bool, String)> = BTreeMap::new();
     for _round in 0..200 {
         let mut changed = false;
         for bi in 0..n {
@@ -312,6 +319,7 @@ pub fn verify_mode_pairs(m: &MFunction, a: &Alloc, mode0: u8, pair_second: &std:
         if !changed {
             break;
         }
+    }
     }
     let mut out: Vec<(u32, bool, String)> = errs.into_values().collect();
     // the software hazards: the author's instructions must already satisfy them
@@ -475,7 +483,10 @@ pub fn mode2_plan(m: &MFunction, a: &Alloc, plan: &super::waits::Plan) -> Result
                                 _ => hit(&writes, &v.src),
                             };
                             if dep {
-                                let _ = k;
+                                if std::env::var("AMDC_MODE2_WHY").is_ok() && c == Ctr::VmVsrc {
+                                    let src = &m2.blocks[k.1 .0].insts[k.1 .1];
+                                    eprintln!("MODE2-WHY vm_vsrc: b{bi}.{ii} {:?} writes {:?} read by b{}.{} {:?} (srcs {:?})", inst.op, writes.iter().filter(|x| v.src.contains(x)).collect::<Vec<_>>(), k.1 .0, k.1 .1, src.op, v.src.iter().take(6).collect::<Vec<_>>());
+                                }
                                 // (the younger operations of its own event class: see `wait`)
                                 let cnt = v.same;
                                 if c == Ctr::VaVdst {

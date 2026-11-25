@@ -726,7 +726,52 @@ pub fn emit_kd(m: &MFunction, a: &Alloc, kd: &[(String, i64)]) -> Result<String,
     out.push_str(&format!("amdhsa.target: amdgcn-amd-amdhsa--{}\n", t.name));
     out.push_str("amdhsa.version:\n  - 1\n  - 2\n...\n");
     out.push_str(".end_amdgpu_metadata\n");
+    if std::env::var("AMDC_DSCNT_MERGE").map_or(false, |v| v == "1") {
+        out = merge_dscnt(&out);
+    }
     Ok(out)
+}
+
+/// (`AMDC_DSCNT_MERGE=1`, the replica-release factor study) Consecutive `s_wait_dscnt` with no LDS instruction issued between them (and no
+/// label): one wait, at the first position, for the smaller count. Waiting earlier for more is always correct (no LDS operation was added
+/// in between, so the later wait is implied); it trades an earlier stall for fewer wait instructions - the author's grouping.
+fn merge_dscnt(text: &str) -> String {
+    let lines: Vec<&str> = text.lines().collect();
+    let mut keep: Vec<Option<String>> = lines.iter().map(|l| Some(l.to_string())).collect();
+    let mut last: Option<(usize, u32)> = None;
+    for (i, l) in lines.iter().enumerate() {
+        let s = l.trim();
+        if s.ends_with(':') || s.starts_with('.') || s.starts_with("s_branch") || s.starts_with("s_cbranch") || s.starts_with("s_endpgm") {
+            last = None;
+            continue;
+        }
+        if let Some(n) = s.strip_prefix("s_wait_dscnt") {
+            let n = n.trim();
+            let v = if let Some(h) = n.strip_prefix("0x") { u32::from_str_radix(h, 16).ok() } else { n.parse().ok() };
+            let Some(v) = v else {
+                last = None;
+                continue;
+            };
+            if let Some((j, w)) = last {
+                let m = v.min(w);
+                keep[j] = Some(format!("  s_wait_dscnt {m:#x}"));
+                keep[i] = None;
+                last = Some((j, m));
+            } else {
+                last = Some((i, v));
+            }
+            continue;
+        }
+        if s.starts_with("ds_") {
+            last = None;
+        }
+    }
+    let mut out = String::with_capacity(text.len());
+    for l in keep.into_iter().flatten() {
+        out.push_str(&l);
+        out.push('\n');
+    }
+    out
 }
 
 /// The gfx1250 lines of one instruction.

@@ -297,7 +297,7 @@ fn lower_and_allocate_inner(f: &amdgpu_dsl::Function, extra: &[&str], inner_star
     }
     let mut base = base;
     if exact_free && rel::released(rel::REGS) {
-        base.reg_hints.pins_v.clear();
+        base.reg_hints.released_pins_v = std::mem::take(&mut base.reg_hints.pins_v);
         if std::env::var("AMDC_KEEP_SPINS").is_err() { base.reg_hints.released_pins_s = std::mem::take(&mut base.reg_hints.pins_s); }
     }
     // (opt-in, gfx1250: `AMDC_COALESCE=1` coalesces the vector copies before scheduling / allocation; MI450 node paired: correct, neutral to
