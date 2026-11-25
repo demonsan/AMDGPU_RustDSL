@@ -727,6 +727,7 @@ struct Lowerer {
     lane_tuple: Vec<VReg>,
     /// the tuples of the `frag_cat`s of loads (created by their first load) and how many parts were produced in them
     cat_tuple: HashMap<ValueId, (VReg, usize)>,
+    super_tuple: Vec<VReg>,
 }
 
 impl Lowerer {
@@ -862,6 +863,7 @@ impl Lowerer {
             lanes: crate::lanes::LanePlan::default(),
             lane_tuple: Vec::new(),
             cat_tuple: HashMap::new(),
+            super_tuple: Vec::new(),
         }
     }
 
@@ -1108,7 +1110,7 @@ impl Lowerer {
             let r = match self.lanes.lane.get(var).copied() {
                 Some((g, k)) if class == RClass::V1 => {
                     let tup = self.lane_group_reg(g);
-                    self.alias_vreg(tup, k, RClass::V1)
+                    self.sub_alias(tup, k, RClass::V1)
                 }
                 _ => self.new_vreg(class),
             };
@@ -1277,9 +1279,22 @@ impl Lowerer {
         }
     }
 
-    /// The tuple register of lane group `g` (created on first use).
+    /// The tuple register of lane group `g` (created on first use; a fused group is a view of its super tuple).
     fn lane_group_reg(&mut self, g: usize) -> VReg {
         if self.lane_tuple[g] == u32::MAX {
+            if let Some(&(sid, off)) = self.lanes.fused.get(&g) {
+                if self.super_tuple.len() <= sid {
+                    self.super_tuple.resize(sid + 1, u32::MAX);
+                }
+                if self.super_tuple[sid] == u32::MAX {
+                    let cls = if self.lanes.supers[sid] == 16 { RClass::V16 } else { RClass::V8 };
+                    self.super_tuple[sid] = self.new_vreg(cls);
+                }
+                let cls = Self::lane_class(self.lanes.groups[g].len() as u8);
+                let v = self.alias_vreg(self.super_tuple[sid], off, cls);
+                self.lane_tuple[g] = v;
+                return v;
+            }
             let cls = match self.lanes.groups[g].len() {
                 2 => RClass::V2,
                 4 => RClass::V4,
@@ -2870,7 +2885,7 @@ impl Lowerer {
                             let ok = self.retarget_def(r, tup, o, cls);
                             if std::env::var("AMDC_LANES_DEBUG").is_ok() && !ok { eprintln!("scatter v{} -> group {g} lane {o}: retarget refused (r{r} {:?}, exclusive {}, alias {}, def {:?})", dst, cls, self.vreg_exclusive(r), self.mir.alias.contains_key(&r), self.mir.blocks[self.cur].insts.iter().rev().find(|i| i.dst == Some(r)).map(|i| i.op)); }
                             if ok {
-                                let v = if o == 0 && cls == self.mir.vreg_class(tup) { tup } else { self.alias_vreg(tup, o, cls) };
+                                let v = if o == 0 && cls == self.mir.vreg_class(tup) { tup } else { self.sub_alias(tup, o, cls) };
                                 self.val.insert(*dst, v);
                             }
                         }
@@ -4446,7 +4461,7 @@ impl Lowerer {
             Op::FragCat { .. } if self.lanes.views.contains_key(&dst) => {
                 let (g, k0, w) = self.lanes.views[&dst];
                 let tup = self.lane_group_reg(g);
-                let d = if k0 == 0 && w as usize == self.lanes.groups[g].len() { tup } else { self.alias_vreg(tup, k0, Self::lane_class(w)) };
+                let d = if k0 == 0 && w as usize == self.lanes.groups[g].len() { tup } else { self.sub_alias(tup, k0, Self::lane_class(w)) };
                 self.val.insert(dst, d);
             }
             Op::FragCat { parts, .. } => {

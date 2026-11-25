@@ -483,7 +483,10 @@ pub fn mode2_plan(m: &MFunction, a: &Alloc, plan: &super::waits::Plan) -> Result
                                 _ => hit(&writes, &v.src),
                             };
                             if dep {
-                                let _ = k;
+                                if std::env::var("AMDC_MODE2_WHY").is_ok() && c == Ctr::VmVsrc {
+                                    let src = &m2.blocks[k.1 .0].insts[k.1 .1];
+                                    eprintln!("MODE2-WHY vm_vsrc: b{bi}.{ii} {:?} writes {:?} read by b{}.{} {:?} (srcs {:?})", inst.op, writes.iter().filter(|x| v.src.contains(x)).collect::<Vec<_>>(), k.1 .0, k.1 .1, src.op, v.src.iter().take(6).collect::<Vec<_>>());
+                                }
                                 // (the younger operations of its own event class: see `wait`)
                                 let cnt = v.same;
                                 if c == Ctr::VaVdst {
