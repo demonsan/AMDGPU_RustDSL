@@ -1339,6 +1339,41 @@ pub fn respell(line: &str) -> Result<Vec<String>, String> {
 mod tests {
     use super::*;
 
+    /// Released register assignment: a verbatim scalar instruction's SGPR fields re-encoded per operand. The regs_v1 miscompile: an in-place
+    /// author form names ONE author register for the destination and a source, which the allocator placed apart; one shared map gave the
+    /// source the destination's register.
+    fn reencode(text: &str, pins: &[(u32, u32, u32)], phys: &[u32], srcs: &[u32], dst: Option<u32>) -> Result<String, String> {
+        RELEASED_PINS.with(|p| {
+            let mut p = p.borrow_mut();
+            p.clear();
+            for &(r, base, w) in pins {
+                p.insert(r, (base, w));
+            }
+        });
+        let a = Alloc { phys: phys.to_vec(), max_v: 0, max_s: 0, scalar: vec![true; phys.len()] };
+        let mut inst = MInst::new(MOp::RawInst);
+        for s in srcs {
+            inst = inst.srcreg(*s);
+        }
+        inst.dst = dst;
+        reencode_raw_salu(text, &a, &inst)
+    }
+
+    #[test]
+    fn in_place_verbatim_forms_take_each_operands_own_register() {
+        // s_max_i32 s26, s26, 0: source r0 (author s26) now in s3, destination r1 (author s26) now in s2
+        let l = reencode(".long 0x8a1a801a // s_max_i32 s26, s26, 0", &[(0, 26, 1), (1, 26, 1)], &[3, 2], &[0], Some(1)).unwrap();
+        assert!(l.starts_with(".long 0x8a028003") && l.contains("s_max_i32 s2, s3, 0"), "{l}");
+        // s_cselect_b64 s[34:35], s[34:35], s[62:63]: pair sources r0 -> s[2:3], r1 -> s[4:5]; destination r2 -> s[6:7]
+        let l = reencode(".long 0x98a23e22 // s_cselect_b64 s[34:35], s[34:35], s[62:63]", &[(0, 34, 2), (1, 62, 2), (2, 34, 2)], &[2, 4, 6], &[0, 1], Some(2)).unwrap();
+        assert!(l.starts_with(".long 0x98860402") && l.contains("s_cselect_b64 s[6:7], s[2:3], s[4:5]"), "{l}");
+        // a borrow whose value is the SCC: the destination field stays on the dying source's register
+        let l = reencode(".long 0x8299191b // s_sub_co_ci_u32 s25, s27, s25", &[(0, 27, 1), (1, 25, 1)], &[2, 3], &[0, 1], None).unwrap();
+        assert!(l.starts_with(".long 0x82830302") && l.contains("s_sub_co_ci_u32 s3, s2, s3"), "{l}");
+        // a field naming a register that is none of the declared operands is refused
+        assert!(reencode(".long 0x8a1a801b // s_max_i32 s26, s27, 0", &[(0, 26, 1)], &[3], &[0], None).is_err());
+    }
+
     #[test]
     fn the_renames_are_one_to_one() {
         let mut seen = std::collections::HashSet::new();
