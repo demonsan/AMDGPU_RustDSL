@@ -58,6 +58,11 @@ pub fn build(m: &MFunction, insts: &[MInst], term: &Term, alu_across: bool) -> G
     };
     let mut last_def: HashMap<Slot, usize> = HashMap::new();
     let mut readers: HashMap<Slot, Vec<usize>> = HashMap::new();
+    // (AMDC_SCHED_WMMA_WAR=L, relaxed scheduling mode 2) a memory load overwriting a register a matrix op reads keeps L cycles after that
+    // matrix op: the hardware does not interlock the matrix op's late source reads, so issuing the load sooner costs an s_wait_alu va_vdst
+    // drain of the matrix pipe
+    let wmma_war: u32 = std::env::var("AMDC_SCHED_WMMA_WAR").ok().and_then(|v| v.parse().ok()).unwrap_or(0);
+    let is_mm = |op: MOp| matches!(op, MOp::VWmmaScaleF32_32x16x128F4 | MOp::VWmmaScaleF32_32x16x128F4Z);
     for i in 0..n {
         let e = &eff[i];
         g.ver[i] = e.mem.as_ref().and_then(|a| a.base).and_then(|b| last_def.get(&b).copied());
@@ -76,7 +81,8 @@ pub fn build(m: &MFunction, insts: &[MInst], term: &Term, alu_across: bool) -> G
             if let Some(rs) = readers.get_mut(&s) {
                 for &r in rs.iter() {
                     if r != i {
-                        add_edge(&mut g, r, i, 0);
+                        let lat = if wmma_war > 0 && is_mm(insts[r].op) && eff[i].mem.is_some() { wmma_war } else { 0 };
+                        add_edge(&mut g, r, i, lat);
                     }
                 }
                 rs.clear();
