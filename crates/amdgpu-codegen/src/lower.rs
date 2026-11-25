@@ -710,6 +710,10 @@ struct Lowerer {
     uvars: HashSet<amdgpu_dsl::VarId>,
     /// `addrfold`: integer values held as `reg + constant` without an instruction for the constant (value -> (reg, k)).
     lazy: HashMap<ValueId, (VReg, i64)>,
+    /// `tdmsel`: the `tensor_load_by_wave` chains decided up front (by the first condition value), and the per-arm descriptor tuples only
+    /// those chains read (their words are selected directly: the tuples themselves are never built)
+    tdmsel_ok: HashSet<ValueId>,
+    tdmsel_skip: HashSet<ValueId>,
 }
 
 impl Lowerer {
@@ -839,6 +843,8 @@ impl Lowerer {
             uniform: HashSet::new(),
             uvars: HashSet::new(),
             lazy: HashMap::new(),
+            tdmsel_ok: HashSet::new(),
+            tdmsel_skip: HashSet::new(),
         }
     }
 
@@ -2423,11 +2429,61 @@ impl Lowerer {
     /// Lowers the region tree: every node is handed to `lower_stmt` in program order, the structure markers of loops / ifs / tile
     /// regions at their boundaries (the handlers keep the label / snapshot stacks), so the emitted code is that of the linear walk.
     fn run(&mut self, f: &Function) -> Result<(), String> {
+        if opt_on("tdmsel") && !self.exact && crate::target::cur().name == "gfx1250" {
+            let (uv, _) = amdgpu_dsl::uniform_values(f);
+            let uni = |o: &Opnd| match o {
+                Opnd::Val(v) => uv.contains(v),
+                Opnd::I32(_) => true,
+                _ => false,
+            };
+            let mut found: Vec<(ValueId, Vec<(Opnd, Opnd)>)> = Vec::new();
+            fn scan(this: &Lowerer, nodes: &[Node], uni: &dyn Fn(&Opnd) -> bool, out: &mut Vec<(ValueId, Vec<(Opnd, Opnd)>)>) {
+                for n in nodes {
+                    match n {
+                        Node::If { cond, then, els } => {
+                            if let (Opnd::Val(c), Some(e)) = (cond, els) {
+                                if let Some((_, arms, _)) = this.tdm_select_chain(*cond, then, e, uni) {
+                                    out.push((*c, arms));
+                                    continue;
+                                }
+                            }
+                            scan(this, then, uni, out);
+                            if let Some(e) = els {
+                                scan(this, e, uni, out);
+                            }
+                        }
+                        Node::Loop { body, .. } | Node::Region { body, .. } | Node::Stage { body, .. } => scan(this, body, uni, out),
+                        Node::S(_) => {}
+                    }
+                }
+            }
+            scan(self, f.body(), &uni, &mut found);
+            for (c, arms) in found {
+                self.tdmsel_ok.insert(c);
+                for (g0, g1) in arms {
+                    for g in [g0, g1] {
+                        if let Opnd::Val(v) = g {
+                            if self.use_counts.get(&v).copied() == Some(1) && matches!(self.defs.get(&v), Some(Op::RsrcCat { .. } | Op::SgprCat8 { .. })) {
+                                self.tdmsel_skip.insert(v);
+                            }
+                        }
+                    }
+                }
+            }
+        }
         self.walk(f, f.body())
     }
 
     fn walk(&mut self, f: &Function, nodes: &[Node]) -> Result<(), String> {
         for n in nodes {
+            // `tdmsel` (gfx1250): the `tensor_load_by_wave` chain, if-converted (one tensor load, its descriptor words selected)
+            if let Node::If { cond: Opnd::Val(c), then, els: Some(e) } = n {
+                if self.tdmsel_ok.contains(c) {
+                    let ch = self.tdm_select_chain(Opnd::Val(*c), then, e, &|_| true).ok_or("tdmsel: the chain decided up front no longer matches")?;
+                    self.lower_tdm_select(ch)?;
+                    continue;
+                }
+            }
             match n {
                 Node::S(st) => self.lower_stmt(f, st)?,
                 Node::Loop { vars, init, body } => {
@@ -2474,6 +2530,154 @@ impl Lowerer {
                 Node::Stage { body, .. } => self.walk(f, body)?,
             }
         }
+        Ok(())
+    }
+
+    /// The `tensor_load_by_wave` chain `if sel == 0 { A0 } else if sel == 1 { A1 } ... else { An-1 }`: every arm exactly one produce region
+    /// holding exactly one `tensor_load_to_lds` (groups 0 and 1 only, values computed before the chain, one cache policy), every condition
+    /// `sel == k` of the same wave-uniform `sel` with k the arm's index. None when the shape differs in any way (then: branches).
+    fn tdm_select_chain(&self, cond: Opnd, then: &[Node], els: &[Node], uni: &dyn Fn(&Opnd) -> bool) -> Option<(Opnd, Vec<(Opnd, Opnd)>, amdgpu_dsl::TdmCpol)> {
+        let arm = |body: &[Node]| -> Option<(Opnd, Opnd, amdgpu_dsl::TdmCpol)> {
+            match body {
+                [Node::Region { kind: RegionKind::Produce, body, .. }] => match body.as_slice() {
+                    [Node::S(Stmt::TensorLoadToLds { g0, g1, g2: None, g3: None, cpol, raw: None })] => Some((*g0, *g1, *cpol)),
+                    _ => None,
+                },
+                _ => None,
+            }
+        };
+        let mut sel: Option<Opnd> = None;
+        let mut arms: Vec<(Opnd, Opnd)> = Vec::new();
+        let mut cp: Option<amdgpu_dsl::TdmCpol> = None;
+        let (mut c, mut th, mut el) = (cond, then, els);
+        loop {
+            let k = arms.len() as i32;
+            let Opnd::Val(cv) = c else { return None };
+            let s = match self.defs.get(&cv) {
+                Some(Op::Cmp { pred: amdgpu_dsl::CmpPred::Eq, ty: amdgpu_dsl::CmpTy::I32 | amdgpu_dsl::CmpTy::U32, a, b }) => match (a, b) {
+                    (x, Opnd::I32(kk)) | (Opnd::I32(kk), x) if *kk == k => *x,
+                    _ => return None,
+                },
+                _ => return None,
+            };
+            if sel.map_or(false, |s0| s0 != s) {
+                return None;
+            }
+            sel = Some(s);
+            let (g0, g1, cpol) = arm(th)?;
+            if cp.map_or(false, |c0| c0 != cpol) {
+                return None;
+            }
+            cp = Some(cpol);
+            arms.push((g0, g1));
+            match el {
+                [Node::If { cond: c2, then: t2, els: Some(e2) }] if arm(t2).is_some() => {
+                    c = *c2;
+                    th = t2;
+                    el = e2;
+                }
+                _ => {
+                    let (g0, g1, cpol) = arm(el)?;
+                    if cp != Some(cpol) {
+                        return None;
+                    }
+                    arms.push((g0, g1));
+                    break;
+                }
+            }
+        }
+        // the selector: a wave-uniform value or a constant
+        let s = sel?;
+        if !uni(&s) {
+            return None;
+        }
+        Some((s, arms, cp?))
+    }
+
+    /// The if-converted chain: per descriptor group, the words that differ between the arms are selected (`s_cmp_eq_u32 sel, k` +
+    /// `s_cselect_b32` per such word, k from the second-to-last arm down to 0, starting from the last arm's word); the words common to every
+    /// arm are moved once; then one `tensor_load_to_lds`. Every wave issues exactly the arm `if sel == 0 .. else` would have run.
+    fn lower_tdm_select(&mut self, ch: (Opnd, Vec<(Opnd, Opnd)>, amdgpu_dsl::TdmCpol)) -> Result<(), String> {
+        tdm_target()?;
+        let (sel, arms, cpol) = ch;
+        let n = arms.len();
+        // the words of a group: from its `RsrcCat` / `SgprCat8` definition, else the dwords of the tuple register
+        let words_of = |this: &mut Self, g: Opnd, cls: RClass| -> Result<Vec<Src>, String> {
+            let def_words: Option<Vec<Opnd>> = match g {
+                Opnd::Val(v) => match this.defs.get(&v) {
+                    Some(Op::RsrcCat { words }) if cls == RClass::S4 => Some(words.to_vec()),
+                    Some(Op::SgprCat8 { words }) if cls == RClass::S8 => Some(words.to_vec()),
+                    _ => None,
+                },
+                _ => None,
+            };
+            match def_words {
+                Some(ws) => ws.into_iter().map(|w| this.s_operand(w)).collect(),
+                None => {
+                    let r = match g {
+                        Opnd::Val(v) => *this.val.get(&v).ok_or_else(|| format!("value v{v} not lowered"))?,
+                        Opnd::Var(w) => *this.vars.get(w.0 as usize).ok_or("variable not lowered")?,
+                        _ => return Err("tensor descriptor groups are SGPR tuples".into()),
+                    };
+                    if this.mir.vreg_class(r) != cls {
+                        return Err(format!("tensor descriptor group: {:?} expected, {:?} given", cls, this.mir.vreg_class(r)));
+                    }
+                    Ok((0..cls.dwords() as u8).map(|i| Src::Reg(this.sub_alias(r, i, RClass::S1))).collect())
+                }
+            }
+        };
+        let mut groups: Vec<VReg> = Vec::new();
+        let ssel = self.s_operand(sel)?;
+        for (gi, cls) in [(0usize, RClass::S4), (1usize, RClass::S8)] {
+            let mut per: Vec<Vec<Src>> = Vec::with_capacity(n);
+            for a in &arms {
+                let g = if gi == 0 { a.0 } else { a.1 };
+                per.push(words_of(self, g, cls)?);
+            }
+            let regs: Vec<Src> = per.iter().flatten().copied().filter(|s| matches!(s, Src::Reg(_))).chain(std::iter::once(ssel).filter(|s| matches!(s, Src::Reg(_)))).collect();
+            self.touch(&regs);
+            let d = self.new_vreg(cls);
+            let nw = cls.dwords() as usize;
+            let differs: Vec<bool> = (0..nw).map(|w| per.iter().any(|p| p[w] != per[0][w])).collect();
+            // (a selected word that is a literal goes through an SGPR first: the compare / select sequence below stays SALU-only and
+            // back to back)
+            for w in (0..nw).filter(|w| differs[*w]) {
+                for k in 0..n - 1 {
+                    if let Src::Imm(x) = per[k][w] {
+                        if !is_inline_const(x) {
+                            let r = self.new_vreg(RClass::S1);
+                            self.push(MInst::new(MOp::SMovB32).def(r).imm(x));
+                            per[k][w] = Src::Reg(r);
+                        }
+                    }
+                }
+            }
+            for w in 0..nw {
+                let slot = self.sub_alias(d, w as u8, RClass::S1);
+                self.push(MInst::new(MOp::SMovB32).def(slot).src(per[n - 1][w]));
+            }
+            if differs.iter().any(|x| *x) {
+                if let Src::Imm(k) = ssel {
+                    // a constant selector: the arm it names (or the last), word by word
+                    let a = if (0..n as i64 - 1).contains(&k) { k as usize } else { n - 1 };
+                    for w in (0..nw).filter(|w| differs[*w]) {
+                        let slot = self.sub_alias(d, w as u8, RClass::S1);
+                        self.push(MInst::new(MOp::SMovB32).def(slot).src(per[a][w]));
+                    }
+                } else {
+                    for k in (0..n - 1).rev() {
+                        self.push(MInst::new(MOp::SCmpEqU32).src(ssel).src(Src::Imm(k as i64)));
+                        for w in (0..nw).filter(|w| differs[*w]) {
+                            let slot = self.sub_alias(d, w as u8, RClass::S1);
+                            self.push(MInst::new(MOp::SCselectB32).def(slot).src(per[k][w]).srcreg(slot));
+                        }
+                    }
+                }
+            }
+            groups.push(d);
+        }
+        let imm = (cpol.th as i64 & 7) | ((cpol.scope as i64 & 3) << 3) | ((cpol.nv as i64) << 5);
+        self.push(MInst::new(MOp::TensorLoadToLds).srcreg(groups[0]).srcreg(groups[1]).imm(imm));
         Ok(())
     }
 
@@ -4704,6 +4908,8 @@ impl Lowerer {
                 self.sgpr_words(d, &[*lo, *hi])?;
                 self.val.insert(dst, d);
             }
+            // (`tdmsel`: a per-arm descriptor read only by an if-converted chain is never built: its words are selected directly)
+            Op::RsrcCat { .. } | Op::SgprCat8 { .. } if self.tdmsel_skip.contains(&dst) => {}
             Op::RsrcCat { words } => {
                 let d = self.new_vreg(RClass::S4);
                 self.sgpr_words(d, words)?;

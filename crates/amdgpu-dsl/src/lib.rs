@@ -1473,6 +1473,17 @@ pub struct TensorTile {
     pub wg_mask: u16,
 }
 
+/// One arm of `FnBuilder::tensor_load_by_wave`: the tile / slot / version it produces and its descriptor groups 0 and 1 (computed before the
+/// chain, e.g. by `tensor_desc_2d_m`).
+#[derive(Clone, Debug)]
+pub struct TdmArm {
+    pub tile: String,
+    pub slot: Opnd,
+    pub version: Opnd,
+    pub g0: Opnd,
+    pub g1: Opnd,
+}
+
 /// Cache policy of a gfx1250 tensor operation: TH (temporal hint, 3 bits), SCOPE (2 bits), NV.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Default)]
 pub struct TdmCpol {
@@ -4152,6 +4163,34 @@ impl FnBuilder {
     /// gfx1250 TDM load (see `Stmt::TensorLoadToLds`).
     pub fn tensor_load_to_lds(&mut self, g0: Opnd, g1: Opnd, g23: Option<(Opnd, Opnd)>, cpol: TdmCpol) {
         self.push_stmt(Stmt::TensorLoadToLds { g0, g1, g2: g23.map(|x| x.0), g3: g23.map(|x| x.1), cpol, raw: None });
+    }
+
+    /// gfx1250: ONE tensor load per wave, its operand chosen by a wave-uniform selector `sel` (e.g. the wave index): the wave whose `sel` is
+    /// `k` issues `arms[k]` (a selector >= arms.len() - 1 issues the last arm). In the IR this is the chain
+    /// `if sel == 0 { produce(arm 0) } else if sel == 1 { produce(arm 1) } ... else { produce(last arm) }`, each arm one tile-produce region
+    /// holding one `tensor_load_to_lds` - so the verifier reasons per wave about which tile / slot / version each wave's operation produces,
+    /// the descriptor bounds of every arm, the multicast requests per operand, and each wave's own tensor counter. Every descriptor is
+    /// computed BEFORE the chain (the arms hold nothing else). With the `tdmsel` lowering token (gfx1250) the chain is if-converted: the
+    /// descriptor words that differ between the arms are selected with `s_cmp_eq_u32` + `s_cselect_b32` (no branch) and one
+    /// `tensor_load_to_lds` is issued; without it the chain is lowered as branches. Both are the same per-wave program.
+    pub fn tensor_load_by_wave(&mut self, sel: Opnd, arms: &[TdmArm], cpol: TdmCpol) {
+        assert!(arms.len() >= 2, "tensor_load_by_wave: at least two arms");
+        let conds: Vec<ValueId> = (0..arms.len() - 1).map(|k| self.cmp(CmpPred::Eq, CmpTy::I32, sel, Opnd::I32(k as i32))).collect();
+        for (k, c) in conds.iter().enumerate() {
+            self.begin_if(Opnd::Val(*c));
+            let a = &arms[k];
+            self.tile_produce(&a.tile, a.slot, a.version);
+            self.tensor_load_to_lds(a.g0, a.g1, None, cpol);
+            self.tile_end();
+            self.else_();
+        }
+        let a = arms.last().unwrap();
+        self.tile_produce(&a.tile, a.slot, a.version);
+        self.tensor_load_to_lds(a.g0, a.g1, None, cpol);
+        self.tile_end();
+        for _ in 0..conds.len() {
+            self.end_if();
+        }
     }
 
     /// gfx1250 TDM load / store whose instruction words are given verbatim (an exact replay; the groups still name what it reads).
