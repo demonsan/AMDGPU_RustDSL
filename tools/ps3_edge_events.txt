@@ -1,0 +1,172 @@
+# P_S3 innermost K loop: 256 WMMAs (two 512-K windows). Events as (WMMA index after which, instruction, first operand); w=-1 = before the first WMMA of the loop
+# counts: {'tensor_load_to_lds': 4, 's_set_vgpr_msb': 81, 's_wait_alu': 12, 's_wait_dscnt': 26, 's_barrier_signal': 8, 's_barrier_wait': 8, 's_cbranch_scc0': 3, 's_branch': 8, 's_wait_tensorcnt': 2}
+# other classes in the loop: ds_load_b128 256 ds_load_b32 64 SALU 61 VALU 0
+-1 tensor_load_to_lds ...
+-1 tensor_load_to_lds ...
+-1 s_set_vgpr_msb 0xc0
+-1 s_wait_alu 0x2f9f
+-1 s_set_vgpr_msb 0x0
+-1 s_set_vgpr_msb 0x40
+-1 s_set_vgpr_msb 0xc0
+-1 s_wait_alu 0xf9f
+-1 s_set_vgpr_msb 0x0
+-1 s_wait_dscnt 0x3
+-1 s_set_vgpr_msb 0x57
+0 s_set_vgpr_msb 0xd4
+0 s_set_vgpr_msb 0x5f
+1 s_wait_dscnt 0xc
+3 s_set_vgpr_msb 0xdc
+3 s_set_vgpr_msb 0x1c
+3 s_wait_dscnt 0x15
+3 s_set_vgpr_msb 0x5f
+5 s_set_vgpr_msb 0xdc
+5 s_wait_dscnt 0x1e
+5 s_set_vgpr_msb 0x5f
+13 s_set_vgpr_msb 0x1c
+13 s_wait_alu 0xcf9f
+13 s_set_vgpr_msb 0x57
+14 s_set_vgpr_msb 0xaf
+28 s_set_vgpr_msb 0xa7
+30 s_set_vgpr_msb 0xe4
+30 s_set_vgpr_msb 0x24
+30 s_wait_alu 0x2f9f
+30 s_set_vgpr_msb 0xff
+31 s_wait_dscnt 0x2b
+31 s_set_vgpr_msb 0x5f
+33 s_wait_dscnt 0x2a
+35 s_wait_dscnt 0x29
+37 s_wait_dscnt 0x28
+45 s_set_vgpr_msb 0x53
+46 s_set_vgpr_msb 0xd0
+46 s_set_vgpr_msb 0x10
+46 s_set_vgpr_msb 0xa3
+48 s_set_vgpr_msb 0xaf
+62 s_set_vgpr_msb 0x6c
+62 s_set_vgpr_msb 0xec
+62 s_wait_alu 0xcf9f
+62 s_wait_alu 0xaf9f
+62 s_set_vgpr_msb 0x2c
+62 s_set_vgpr_msb 0xf3
+63 s_wait_dscnt 0x2b
+63 s_set_vgpr_msb 0x53
+65 s_wait_dscnt 0x2a
+67 s_wait_dscnt 0x29
+69 s_wait_dscnt 0x28
+78 s_set_vgpr_msb 0xa3
+79 s_set_vgpr_msb 0xa0
+94 s_set_vgpr_msb 0xf0
+95 s_wait_dscnt 0x0
+95 s_barrier_signal -1
+95 s_barrier_wait -1
+95 s_set_vgpr_msb 0
+95 s_cbranch_scc0 BB14
+95 s_branch BB15
+95 s_barrier_signal -3
+95 s_branch BB16
+95 s_branch BB16
+95 s_set_vgpr_msb 0x57
+97 s_set_vgpr_msb 0x5f
+110 s_set_vgpr_msb 0xaf
+124 s_set_vgpr_msb 0xa7
+126 s_set_vgpr_msb 0xff
+127 s_wait_tensorcnt 0x0
+127 s_barrier_signal -1
+127 s_barrier_wait -1
+127 s_barrier_wait -3
+127 s_barrier_signal -1
+127 s_barrier_wait -1
+127 tensor_load_to_lds ...
+127 tensor_load_to_lds ...
+127 s_set_vgpr_msb 0xfc
+127 s_wait_alu 0x2f9f
+127 s_set_vgpr_msb 0x3c
+127 s_set_vgpr_msb 0x7c
+127 s_set_vgpr_msb 0xfc
+127 s_wait_alu 0xf9f
+127 s_set_vgpr_msb 0x3c
+127 s_wait_dscnt 0x3
+127 s_set_vgpr_msb 0x57
+128 s_set_vgpr_msb 0xd4
+128 s_set_vgpr_msb 0x5f
+129 s_wait_dscnt 0xc
+131 s_set_vgpr_msb 0xdc
+131 s_set_vgpr_msb 0x1c
+131 s_wait_dscnt 0x15
+131 s_set_vgpr_msb 0x5f
+133 s_set_vgpr_msb 0xdc
+133 s_wait_dscnt 0x1e
+133 s_set_vgpr_msb 0x5f
+141 s_set_vgpr_msb 0x1c
+141 s_wait_alu 0xcf9f
+141 s_set_vgpr_msb 0x57
+142 s_set_vgpr_msb 0xaf
+156 s_set_vgpr_msb 0xa7
+158 s_set_vgpr_msb 0xe4
+158 s_set_vgpr_msb 0x24
+158 s_wait_alu 0x2f9f
+158 s_set_vgpr_msb 0xff
+159 s_wait_dscnt 0x2b
+159 s_set_vgpr_msb 0x5f
+161 s_wait_dscnt 0x2a
+163 s_wait_dscnt 0x29
+165 s_wait_dscnt 0x28
+173 s_set_vgpr_msb 0x53
+174 s_set_vgpr_msb 0xd0
+174 s_set_vgpr_msb 0x10
+174 s_set_vgpr_msb 0xa3
+176 s_set_vgpr_msb 0xaf
+190 s_set_vgpr_msb 0x6c
+190 s_set_vgpr_msb 0xec
+190 s_wait_alu 0xcf9f
+190 s_wait_alu 0xaf9f
+190 s_set_vgpr_msb 0x2c
+190 s_set_vgpr_msb 0xf3
+191 s_wait_dscnt 0x2b
+191 s_set_vgpr_msb 0x53
+193 s_wait_dscnt 0x2a
+195 s_wait_dscnt 0x29
+197 s_wait_dscnt 0x28
+206 s_set_vgpr_msb 0xa3
+207 s_set_vgpr_msb 0xa0
+222 s_set_vgpr_msb 0xf0
+223 s_wait_dscnt 0x0
+223 s_barrier_signal -1
+223 s_barrier_wait -1
+223 s_set_vgpr_msb 0
+223 s_cbranch_scc0 BB17
+223 s_branch BB18
+223 s_barrier_signal -3
+223 s_branch BB19
+223 s_branch BB19
+223 s_set_vgpr_msb 0x57
+225 s_set_vgpr_msb 0x5f
+238 s_set_vgpr_msb 0xaf
+252 s_set_vgpr_msb 0xa7
+254 s_set_vgpr_msb 0xff
+255 s_wait_tensorcnt 0x0
+255 s_barrier_signal -1
+255 s_barrier_wait -1
+255 s_barrier_wait -3
+255 s_barrier_signal -1
+255 s_barrier_wait -1
+255 s_set_vgpr_msb 0
+255 s_cbranch_scc0 BB13
+255 s_branch BB20
+255 s_branch BB12
+# DS loads per WMMA gap: "DS <WMMA index after which> <ds_load_b128> <ds_load_b32>"
+DS -1 32 8
+DS 0 10 0
+DS 3 6 4
+DS 5 14 0
+DS 13 2 4
+DS 30 32 8
+DS 46 16 4
+DS 62 16 4
+DS 127 32 8
+DS 128 10 0
+DS 131 6 4
+DS 133 14 0
+DS 141 2 4
+DS 158 32 8
+DS 174 16 4
+DS 190 16 4
