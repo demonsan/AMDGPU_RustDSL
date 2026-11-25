@@ -159,6 +159,8 @@ pub struct TdmF4Body {
     /// (`tensor_load_by_wave`; with the `tdmsel` lowering token a select of the differing descriptor words and one load, no branch). The four full-tile group-1 descriptors and the per-wave origin
     /// NEGATED offsets (wave slice rows x pitch) that turn a wave's origin into the role's tile origin.
     pub op1: bool,
+    /// `op1m`: the vendor's wave -> operand mapping: the waves of role A issue the A tile (wave 0) and the B tile (wave 1), the waves of role B the A scales (wave 2) and the B scales (wave 3)
+    pub op1m: bool,
     pub wsel: Opnd,
     pub org_off: [ValueId; 4],
     pub g1f: [Option<ValueId>; 4],
@@ -341,7 +343,13 @@ impl TdmF4Body {
             assert!(self.th_data == self.th_scale, "op1: one cache policy per stage");
             let mut cp1 = amdgpu_dsl::TdmCpol::default();
             cp1.th = self.th_data;
-            let (r_t, r_s, p_t, p_s, o_t, o_s, k_t, k_s, i_t, i_s) = if do_a {
+            let (r_t, r_s, p_t, p_s, o_t, o_s, k_t, k_s, i_t, i_s) = if self.op1m {
+                if do_a {
+                    (&ra, &rb, self.pa, self.pb, self.a_org, self.b_org, kb_a, kb_b, 0usize, 1usize)
+                } else {
+                    (&rsa, &rsb, self.psa, self.psb, self.sa_org, self.sb_org, ks, ks, 2usize, 3usize)
+                }
+            } else if do_a {
                 (&ra, &rsa, self.pa, self.psa, self.a_org, self.sa_org, kb_a, ks, 0usize, 2usize)
             } else {
                 (&rb, &rsb, self.pb, self.psb, self.b_org, self.sb_org, kb_b, ks, 1usize, 3usize)
