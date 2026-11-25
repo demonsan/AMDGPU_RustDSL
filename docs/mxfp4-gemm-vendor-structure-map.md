@@ -163,3 +163,34 @@ Method: the vendor kernel's replica (bit-exact code object) is mutated TOWARD th
 | shipped / 4-slot loop with every `s_wait_alu` removed | -1 .. -3 % | -1 .. -3 % cycles |
 
 Reading: the instruction stream (waits, msb switches, dscnt waits, barriers, copies), the LDS ring placement and the cluster-barrier frequency are not the gap; the number of stages in flight is the dominant cycle lever (depth 3 -> 1 costs 55 % of the cycles), and the shipped 2 x 512-K window sits at about depth 1.4 (one stage, one window of lead). The 4-slot loop has the vendor's depth (its wait leaves two stages in flight) and still needs 29 % more cycles: what it does per stage that the vendor does not is two serialized tensor operations per wave (tile half + scale half; the vendor issues one op per wave: A tile, B tile, A scales, B scales on the four waves, completing in parallel). Matrix-core data power is a separate, data-dependent term (zero data: -19 % time for the shipped kernel, -27 % for the vendor).
+
+### 10.9 One tensor operation per wave, and the full ruled-out / established table (MI450 node, docker, 2026-11-25)
+
+`op1` (exp-only token; `op1b` = branch form, `op1` = `tdmsel` select form, both bit-exact on hardware): in a role arm the wave with `wave_in_role == 0` loads the WHOLE operand tile and the other wave the WHOLE scale tile (`tensor_load_by_wave`), so a wave issues ONE tensor operation per stage as the vendor's loop does; the counted tensor waits follow `ops_per_stage`. Paired, 16384^2 x 8192, 2 s x 2 rounds (all-zero data legs: accounting only):
+
+| kernel | random data nJ per WMMA (us) | zero data cycles (us at clock) |
+|---|---|---|
+| vendor | 25.3 (344) | 247 k (249 us at 990 MHz) |
+| shipped window kernel | 28.7 - 29.1 (391) | 348 k (316 us at 1100 MHz) |
+| window kernel + `op1b` | 31.2 (424) | 390 k (+11 %) |
+| 4-slot loop (phi coalescing) | 30.3 (412) | 317 k |
+| 4-slot loop + `op1b` | 31.3 (424) | 341 k (+8 %) |
+
+Both configurations that copy the vendor's one-operation-per-wave arrangement are slower: the stage latency is set by the bytes of the busiest queue (one whole tile per wave: twice the bytes in the 512-K window), not by the number of operations per wave.
+
+Ruled out (each measured paired on one node, bit-exact, short legs; effect on nJ per WMMA at the power cap):
+
+| experiment | effect |
+|---|---|
+| WMMA order: the vendor's 4 x 4 serpentine (`ord3`), reuse hints removed | within +-1 % |
+| DS loads as a just-in-time ramp instead of the window-start burst (`jit`) | 0 to +1 % |
+| TDM issue deferred into a DS-quiet slot of the window (`tdmq`, Pipeline hook `stage_steady`) | +6 to +15 % (the 2-slot ring has one window of slack) |
+| copies at the loop back edge removed (phi coalescing, VALU 44 -> 0) | -0.2 to -0.4 % (-0.5 to -1.1 % on the shipped kernel) |
+| `s_wait_alu` waits stripped | -1 to -3 % (cycles too) |
+| replica + 12 `s_wait_alu` / 13 msb sets / 6 dscnt waits / 4 barrier pairs | +0.7 to +1.6 % |
+| replica + 1 extra cluster-barrier phase per 256 WMMAs | -0.6 % |
+| replica with the LDS rings placed like the shipped kernel's | 0 to +2 % |
+| scale range 124 .. 130 instead of 125 .. 129 | 0 |
+| one tensor operation per wave per stage (window and 4-slot loop) | worse (above) |
+
+Established: (1) the number of stages in flight is a very large cycle lever (replica: depth 3 / 2 / 1 = 247 k / 324 k / 384 k cycles at zero data), the shipped window sits at about depth 1.4 and the 4-slot loop, which has the vendor's depth, still needs 29 % more cycles than the vendor; (2) matrix-core data power is a separate term (all-zero data: -27 % time for the vendor, -19 % for the shipped kernel); (3) the instruction stream, register copies, waits, barriers, ring placement and the tensor-operation structure of the shipped kernels are within a few percent of the vendor's or worse when changed toward it, so the remaining difference is in what feeds the matrix core (the lane-to-LDS read pattern and the global layout of the operands), not in what the loop issues.
