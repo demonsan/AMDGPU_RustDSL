@@ -509,7 +509,7 @@ pub fn gemm_tdm_stage_f4_skinny(name: &str) -> Function {
 pub fn gemm_tdm_stage_f4_256x256_ks1_cluster(name: &str) -> Function {
     let ks: i32 = if name.contains("_ks2_s") { 2 } else { 1 };
     let slots: u8 = name.split(if ks == 2 { "_ks2_s" } else { "_ks1_s" }).nth(1).and_then(|r| r.chars().next()).and_then(|c| c.to_digit(10)).unwrap_or(5) as u8;
-    gemm_tdm_stage_f4_ring(name, F4Shape { wm: 2, wn: 2, tm: 4, tn: 8, ks, relax: name.contains("_relax"), cx: 4, cy: 4, bf16: name.contains("_bf16"), lock: true, split: name.contains("_split") }, true, false, false, true, RingOpts { slots, epilogue_lds: if name.contains("_bf16") { 3 } else { 2 }, swap: name.contains("_bf16"), preshuf: name.contains("_bf16"), roles: true, persistent: name.contains("_persist") || name.contains("_rcarry") || name.contains("_vcarry") || name.contains("_vfour"), carry: name.contains("_rcarry") || name.contains("_vcarry") || name.contains("_vfour"), rcarry: name.contains("_rcarry") || name.contains("_vcarry") || name.contains("_vfour"), epi_rot: name.contains("_vcarry") || name.contains("_vnocarry"), lazy: name.contains("_rcarry"), b_rowmajor: name.contains("_brm"), wave_order: if name.contains("_wo2") { 2 } else if name.contains("_wo1") { 1 } else { 0 }, tstamps: name.ends_with("_tst"), scale_shuf: name.contains("_sshuf"), pre3: name.contains("_pre3"), stamps: name.ends_with("_stamps"), ..RingOpts::default() })
+    gemm_tdm_stage_f4_ring(name, F4Shape { wm: 2, wn: 2, tm: 4, tn: 8, ks, relax: name.contains("_relax"), cx: 4, cy: 4, bf16: name.contains("_bf16"), lock: true, split: name.contains("_split") }, true, false, false, true, RingOpts { slots, epilogue_lds: if name.contains("_bf16") { 3 } else { 2 }, swap: name.contains("_bf16"), preshuf: name.contains("_bf16"), roles: true, persistent: name.contains("_persist") || name.contains("_rcarry") || name.contains("_vcarry") || name.contains("_vfour"), carry: name.contains("_rcarry") || name.contains("_vcarry") || name.contains("_vfour"), rcarry: name.contains("_rcarry") || name.contains("_vcarry") || name.contains("_vfour"), epi_rot: name.contains("_vcarry") || name.contains("_vnocarry"), lazy: name.contains("_rcarry"), b_rowmajor: name.contains("_brm"), wave_order: if name.contains("_wo2") { 2 } else if name.contains("_wo1") { 1 } else { 0 }, tstamps: name.ends_with("_tst"), scale_shuf: name.contains("_sshuf"), row1: name.contains("_row1") && name.contains("_vrow1"), pre3: name.contains("_pre3"), stamps: name.ends_with("_stamps"), ..RingOpts::default() })
 }
 
 /// The ks 4 two-slot tile in a lockstep multicast cluster of `cx` x `cy` workgroups (one cluster barrier per 512 K).
@@ -2773,6 +2773,11 @@ for q in 0..8i32 {
     }
     if name.contains("_msbg") {
         f.lower_opts.push("msbgroup".to_string());   // group instructions by VGPR window: fewer s_set_vgpr_msb switches (gfx1250 msbgroup pass)
+    }
+    if name.contains("_vsch") {
+        // the scheduler recipe measured on the 4-slot loop (backend's order rung): VGPR pressure limit near the file, LDS-read hoisting, reordering, a matrix op's late source reads protected by a 32-cycle load distance; plus in-place fragment loads (phi coalescing)
+        f.lower_opts.push("phicoalesce".to_string());
+        f.sched_opts = Some("reorder,ldshoist,limit=1000,wmmawar=32".to_string());
     }
     if name.contains("_op1") && !name.contains("_op1b") {
         f.lower_opts.push("tdmsel".to_string());   // one tensor load per wave: the arm select is an if-conversion (s_cselect of the differing words), no branch
