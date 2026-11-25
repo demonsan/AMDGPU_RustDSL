@@ -151,6 +151,10 @@ pub struct TdmF4Body {
     /// 3-slot cluster lock (prototype): the next stage is issued in the MIDDLE of the window (after the first sub-step's WMMAs), after the cluster barrier wait; the window-end `stage_complete` only waits for the
     /// landed stage (relaxed), meets the workgroup and signals the cluster barrier (no wait): the skew of the 16 workgroups is absorbed by half a window instead of stalling every iteration
     pub defer: bool,
+    /// `vrg`: the loop's fragment sets live in fixed VGPR groups (vendor-style windows): the carried / next set (X) A -> group 0, B + scales -> group 1; the in-step set (Y) A -> group 2, B + scales -> group 3 (a set is rewritten a full sub-step after its last reader)
+    pub vrg: bool,
+    /// vrg partial modes (diagnosis): 1 = only the in-step set Y, 2 = only the carried / next set X and the variables
+    pub vrg_mode: u8,
     /// `op1`: ONE tensor operation per wave per stage (the vendor's arrangement): in a role arm the wave with `wsel == 0` loads the WHOLE operand tile, the other wave the WHOLE scale tile
     /// (`tensor_load_by_wave`; with the `tdmsel` lowering token a select of the differing descriptor words and one load, no branch). The four full-tile group-1 descriptors and the per-wave origin
     /// NEGATED offsets (wave slice rows x pitch) that turn a wave's origin into the role's tile origin.
@@ -653,6 +657,37 @@ impl TdmF4Body {
         // loop counter), 2 = the last edge of a persistent tile (carries the next tile's stages 0 and 1), 3 = a steady edge of a non-persistent kernel (stage indices clamped to the last stage)
         let edge = |this: &mut TdmF4Body, b: &mut FnBuilder, kind: u8, e_op: Opnd, e_x: amdgpu_dsl::I32| {
             let xvars = this.xvars.clone();
+            let vrg = this.vrg;
+            let (vy, vx) = (this.vrg_mode != 2, this.vrg_mode != 1);
+            // the scale operands of a WMMA are read WITHOUT the VGPR MSBs: every scale register is in group 0 (v0..v255; the vendor's window 0 holds them too)
+            let mark = |b: &mut FnBuilder, f: &Frag, ga: u8, gb: u8| {
+                for o in f.fa.iter() {
+                    if let Opnd::Val(v) = o {
+                        b.reg_group(amdgpu_dsl::RegRef::Val(*v), ga);
+                    }
+                }
+                for o in f.fb.iter() {
+                    if let Opnd::Val(v) = o {
+                        b.reg_group(amdgpu_dsl::RegRef::Val(*v), gb);
+                    }
+                }
+                for o in f.sa.iter().chain(f.sb.iter()) {
+                    if let Opnd::Val(v) = o {
+                        b.reg_group(amdgpu_dsl::RegRef::Val(*v), 0);
+                    }
+                }
+            };
+            if vrg {
+                // the 32 accumulator tiles, 8 per window (the vendor's layout: every window holds 128 accumulator registers)
+                for (k, a) in this.acc.iter().enumerate() {
+                    b.reg_group(amdgpu_dsl::RegRef::Var(*a), (k / 8) as u8 % 4);
+                }
+            }
+            if vrg && vx {
+                for (k, v) in xvars.iter().enumerate() {
+                    b.reg_group(amdgpu_dsl::RegRef::Var(*v), if k < nfa { 1 } else if k < nfa + nsa_ { 0 } else if k < nfa + nsa_ + nfb { 3 } else { 0 });
+                }
+            }
             let accs = this.acc.clone();
             let mut carried: Option<Frag> = None;   // the next step's first set, as SSA values inside the edge (the loop-carried variables only at the edge boundary: no register copies)
             for j in 0..4i32 {
@@ -698,6 +733,9 @@ impl TdmF4Body {
                     y_next += 1;
                 }
                 let fy = finish(b, pend_y);
+                if vrg && vy {
+                    mark(b, &fy, 2, 0);
+                }
                 // ---- the synchronisation in the middle of the step: the landing of stage k + 1 (two stages, 4 tensor operations, stay in flight), every wave's reads of this slot done, the workgroup arrival.
                 // Special edge: step 0 retires the half-0 store (1 younger operation), step 1 the half-1 store and stage 2 (0), step 2 stage 3 (0); last edge, step 3: the carried stage 0 of the next tile has landed (only stage 1 younger: 2)
                 let w: u8 = match (kind, j) {
@@ -822,6 +860,9 @@ impl TdmF4Body {
                 }
                 if !skip_next {
                     let fx = finish(b, nextp);
+                    if vrg && vx {
+                        mark(b, &fx, 1, 3);
+                    }
                     if j == 3 {
                         for (k, o) in fx.fa.iter().chain(fx.sa.iter()).chain(fx.fb.iter()).chain(fx.sb.iter()).enumerate() {
                             b.set_var(xvars[k], *o);
