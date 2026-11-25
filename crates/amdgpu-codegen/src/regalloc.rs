@@ -163,6 +163,16 @@ fn low_window_values(m: &MFunction) -> std::collections::HashSet<VReg> {
                     s.insert(root(*r));
                 }
             }
+            // DS stores of an exact kernel released to the allocator: the vendor keeps a store's address and data in ONE window (it even
+            // replicates the address VGPR per window), i.e. the hardware may not apply separate MSBs to them; both stay in v0..v255
+            // (`AMDC_DS_STORE_LOW=1`: the same for any kernel)
+            if (m.exact || std::env::var("AMDC_DS_STORE_LOW").is_ok()) && { let mn = crate::op_attrs::attrs(i.op).mnemonic; mn.starts_with("ds_store") || mn.starts_with("ds_write") } {
+                for r in i.srcs.iter().filter_map(|x| if let Src::Reg(r) = x { Some(*r) } else { None }) {
+                    if m.vreg_class(r).is_vector() {
+                        s.insert(root(r));
+                    }
+                }
+            }
             // DPP instructions (`v_mov_b32_dpp`, the cross-lane exchanges of a packing epilogue): the MSB table has no DPP forms, so their
             // registers stay in v0..v255 (no window switch needed)
             if crate::op_attrs::attrs(i.op).mnemonic.ends_with("_dpp") {
