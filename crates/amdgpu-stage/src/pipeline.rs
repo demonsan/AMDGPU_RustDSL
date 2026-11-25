@@ -68,6 +68,11 @@ pub enum Cadence {
 pub trait PipeBody {
     /// Issue the copies of tile `key0` (first row) into `slot` for the stages this role produces (e.g. `RowsCopy::issue` on `buf.at(slot)`).
     fn stage(&mut self, b: &mut FnBuilder, role: Role, key0: &I32, slot: &SlotIdx);
+    /// The stage issue of a STEADY window of the carry form (`iter_static`: issued at the window start, before `window`). A body may defer it into the window (R-TDM-QUIET: a DS-quiet slot)
+    /// and issue it there itself; the prologue / carry / tile-0 stage calls never go through this hook (they sit inside the tile loop's top-level `if`s). Default: `stage`.
+    fn stage_steady(&mut self, b: &mut FnBuilder, role: Role, key0: &I32, slot: &SlotIdx) {
+        self.stage(b, role, key0, slot)
+    }
     /// Called right after the pipeline's `wait_vm(0)` that completes the stage of `slot` (e.g. the VGPR path of the K scales: `ds_write` them now).
     fn stage_complete(&mut self, _b: &mut FnBuilder, _role: Role, _slot: &SlotIdx) {}
     /// Constant LDS data written once before the first barrier (Q staging, ones block).
@@ -533,7 +538,7 @@ b.assume_trusted(
                     let live = b.bind_cond(it_p1.lt(&nkv));
                     body.stage_live(b, live);
                 }
-                body.stage(b, role, &key_n2, &n2);
+                body.stage_steady(b, role, &key_n2, &n2);
             }
             1 => body.window(b, role, &t),
             2 => {

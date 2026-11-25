@@ -151,6 +151,9 @@ pub struct TdmF4Body {
     /// 3-slot cluster lock (prototype): the next stage is issued in the MIDDLE of the window (after the first sub-step's WMMAs), after the cluster barrier wait; the window-end `stage_complete` only waits for the
     /// landed stage (relaxed), meets the workgroup and signals the cluster barrier (no wait): the skew of the 16 workgroups is absorbed by half a window instead of stalling every iteration
     pub defer: bool,
+    /// `tdmq<N>` (R-TDM-QUIET): the steady window's stage (the TDM issue) goes out after WMMA N of sub-step 0 (a DS-quiet slot) instead of at the window start, next to the fragment burst: -1 = off
+    pub tdmq: i32,
+    pub pending_q: Option<(amdgpu_dsl::I32, SlotIdx, Role)>,
     /// `jit<L>` (R-DS-SPREAD): the fragments of sub-step 0 of a window are loaded just in time, in the order the WMMAs consume them, L WMMAs ahead (no 40-load burst before WMMA 0): -1 = off
     pub jit0: i32,
     pub pending: Option<(amdgpu_dsl::I32, SlotIdx, Role)>,
@@ -872,6 +875,15 @@ impl TdmF4Body {
 impl PipeBody for TdmF4Body {
     fn set_first_window_cond(&mut self, c: Option<(ValueId, ValueId)>) {
         self.first_win = c;
+    }
+
+    fn stage_steady(&mut self, b: &mut FnBuilder, role: Role, key0: &amdgpu_dsl::I32, slot: &SlotIdx) {
+        if self.tdmq >= 0 && self.sh.lock && self.sh.split && !self.dov && !self.defer && self.spread {
+            self.role_b = role == Role::B;
+            self.pending_q = Some((key0.clone(), slot.clone(), role));
+        } else {
+            self.stage(b, role, key0, slot);
+        }
     }
 
     fn stage(&mut self, b: &mut FnBuilder, role: Role, key0: &amdgpu_dsl::I32, slot: &SlotIdx) {
@@ -1655,6 +1667,11 @@ impl PipeBody for TdmF4Body {
                 let acc = self.acc[(i * sh.tn + j) as usize];
                 let d = b.wmma_scaled(WmmaKind::ScaleF4_32x16x128, cur.fa[i as usize], cur.fb[j as usize], Some(Opnd::Var(acc)), WmmaScale { sa: cur.sa[i as usize], sb: cur.sb[if row1_c { (j / 2) as usize } else { j as usize }], b_row1: row1_c && j % 2 == 1 });
                 b.set_var(acc, Opnd::Val(d));
+                if s == 0 && wi as i32 == self.tdmq {
+                    if let Some((key, slot, role)) = self.pending_q.take() {
+                        self.stage_impl(b, role, &key, &slot);
+                    }
+                }
                 if !sp3_items.is_empty() {
                     // sp3: the loads that reuse the registers of the set read in the PREVIOUS sub-step (s >= 1: the set of sub-step s - 1) start after WMMA 7 of this sub-step (8 WMMAs aged); the first batch over WMMAs
                     // 8 .. 15, the second over 20 .. 27 (s = 0: the sets of sub-steps 1 and 2 are free registers: the vendor's 0 .. 7 / 16 .. 23)
@@ -1706,6 +1723,12 @@ impl PipeBody for TdmF4Body {
                     sp_next += 1;
                 }
                 spread_next = Some(finish(b, sp_pd));
+            }
+            if s == 0 {
+                // (a stage still pending after the sub-step's WMMAs: issue it now)
+                if let Some((key, slot, role)) = self.pending_q.take() {
+                    self.stage_impl(b, role, &key, &slot);
+                }
             }
             while sp3_next < sp3_items.len() {
                 let (js, it) = sp3_items[sp3_next];
