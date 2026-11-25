@@ -2814,6 +2814,26 @@ impl Lowerer {
                 Stmt::Let { dst, op } => {
                     self.cur_origin = *dst;
                     self.lower_op(*dst, op)?;
+                    if let Some(&var) = self.lanes.var_scatter.get(dst) {
+                        // the load writes the variable's register directly (its set_var then finds the value there)
+                        if let (Some(&r), Some(&rv)) = (self.val.get(dst), self.vars.get(var.0 as usize)) {
+                            if rv != u32::MAX && self.mir.vreg_class(rv) == RClass::V1 && self.mir.vreg_class(r) == RClass::V1 && !self.mir.alias.contains_key(&r) && self.vreg_exclusive(r) {
+                                let blk = &mut self.mir.blocks[self.cur];
+                                if let Some(k) = blk.insts.iter().rposition(|i| i.dst == Some(r)) {
+                                    if !blk.insts[k + 1..].iter().any(|i| i.uses().contains(&r)) {
+                                        blk.insts[k].dst = Some(rv);
+                                        let (cr, cv) = (self.mir.canon(r), self.mir.canon(rv));
+                                        for p in self.pending_lds.iter_mut().chain(self.pending_vmem.iter_mut()) {
+                                            if *p == cr {
+                                                *p = cv;
+                                            }
+                                        }
+                                        self.val.insert(*dst, rv);
+                                    }
+                                }
+                            }
+                        }
+                    }
                     if let Some(&(cat, off)) = self.lanes.load_cat.get(dst) {
                         if let Some(&r) = self.val.get(dst) {
                             let cls = self.mir.vreg_class(r);

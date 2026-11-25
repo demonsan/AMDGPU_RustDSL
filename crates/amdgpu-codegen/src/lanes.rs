@@ -24,6 +24,9 @@ pub struct LanePlan {
     pub load_cat: HashMap<ValueId, (ValueId, u8)>,
     /// the `frag_cat`s all of whose parts are such loads: frag_cat -> (the representative frag_cat naming the shared tuple, number of parts)
     pub cat_parts: HashMap<ValueId, (ValueId, usize)>,
+    /// single-dword LDS loads whose only reader is `set_var(v, load)`: produced in the variable's register (no copy), when nothing reads or
+    /// writes v between the load and the set_var (one straight-line run)
+    pub var_scatter: HashMap<ValueId, VarId>,
 }
 
 fn boundary(st: &Stmt) -> bool {
@@ -182,6 +185,25 @@ pub fn plan(f: &Function, uvars: &HashSet<VarId>) -> LanePlan {
                 p.cat_parts.insert(*c, (rep, items.len()));
             }
         }
+    }
+    // 2c. single-dword loads into variables
+    for (&x, &xi) in &def_at {
+        if !matches!(&st[xi], Stmt::Let { op: Op::LoadLdsB32 { .. }, .. }) {
+            continue;
+        }
+        let rs = readers.get(&x).cloned().unwrap_or_default();
+        if rs.len() != 1 {
+            continue;
+        }
+        let si = rs[0];
+        let Stmt::SetVar { var, value: Opnd::Val(v0) } = &st[si] else { continue };
+        if *v0 != x || si <= xi || p.lane.contains_key(var) || uvars.contains(var) || !matches!(f.var_ty(*var), Some(DType::F32 | DType::I32 | DType::U32)) {
+            continue;
+        }
+        if !straight(xi, si) || (xi + 1..si).any(|j| read_vars(&st[j]).contains(var) || written_vars(&st[j]).contains(var)) {
+            continue;
+        }
+        p.var_scatter.insert(x, *var);
     }
     if p.groups.is_empty() {
         return p;
