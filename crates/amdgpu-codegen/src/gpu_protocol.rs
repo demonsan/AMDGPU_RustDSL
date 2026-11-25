@@ -107,7 +107,9 @@ struct Trace {
     /// after the counted wait that retires them in the next tile's prefix; None: never retired there). `check_tail_stores` requires every write
     /// of their bytes (any wave) in the next tile to come from that phase on.
     tail_stores: Vec<usize>,
-    tail_publish: Option<u32>,
+    tail_publish: Vec<Option<u32>>,
+    /// the events of the carry form's prologue `if` (issued on the loop's first tile only: a later tile does not write their bytes)
+    first_only: Vec<usize>,
 }
 
 /// Regions whose markers the intra-workgroup simulator must not interpret: counted-trust regions and inter-block (last-arriver) regions.
@@ -310,7 +312,9 @@ struct Sim<'a> {
     role_sig: Vec<(usize, bool)>,
     /// see `Trace::tail_stores`
     tail_stores: Vec<usize>,
-    tail_publish: Option<u32>,
+    tail_publish: Vec<Option<u32>>,
+    /// the events of the carry form's prologue `if` (issued on the loop's first tile only: a later tile does not write their bytes)
+    first_only: Vec<usize>,
     /// the defining operation of every value (byte ranges of LDS accesses)
     defs: std::rc::Rc<HashMap<ValueId, Op>>,
     /// the work-item ids the byte-range evaluation assumes (the lanes of one wave)
@@ -776,7 +780,10 @@ impl<'a> Sim<'a> {
         let at = |k: usize| first + k;
         // (`persistent_tile_overlap_stores`: the epilogue's tensor stores may stay in flight into the next tile - CHECKED, `tail_store_events`)
         let overlap = false;
-        let tail = self.tail_store_events(first, &|k| is_carried(k));
+        // (the prologue `if`'s stages: issued on the loop's first tile only)
+        let pro_items: Vec<(usize, usize)> = pro.iter().map(|e| (e.start, e.last)).collect();
+        self.first_only = self.evs.iter().enumerate().filter(|(_, e)| pro_items.contains(&(e.start, e.last))).map(|(k, _)| k).collect();
+        let tail = self.tail_store_events(first, &|k| is_carried(k), &|k| pro_items.iter().any(|&(s, l)| k >= s && k <= l));
         let body = &self.items[first.min(self.items.len())..];
         let undrained = !overlap && tail.is_none() && body.iter().enumerate().rposition(|(k, it)| matches!(it, Item::Tensor) && !is_carried(at(k))).map_or(false, |lt| !body[lt + 1..].iter().any(|it| matches!(it, Item::WaitTensor { count: 0, .. })));
         // (accesses of PRIVATE regions - one wave's own bytes, e.g. a dedicated output staging area - need no barrier before the next tile:
@@ -795,7 +802,7 @@ impl<'a> Sim<'a> {
     /// The state at the end of a tile body must equal the state at its start, so that simulating one iteration covers them all: every tensor operation of the body completed (a
     /// `wait_tensorcnt 0` after the last one) and a barrier after the body's last LDS access (the next tile's first stage overwrites a slot another wave may still read).
     fn quiescent_at_end(&mut self, first: usize, stmt: usize) {
-        let tail = self.tail_store_events(first, &|_| false);
+        let tail = self.tail_store_events(first, &|_| false, &|_| false);
         let (undrained, unfenced) = {
             let body = &self.items[first.min(self.items.len())..];
             let overlap = false;
@@ -816,7 +823,7 @@ impl<'a> Sim<'a> {
     /// with the wave's later tensor operations, so the next tile's first counted `s_wait_tensorcnt n` with at least n tensor operations issued
     /// before it in the body retires them; the first barrier after it publishes that. Recorded (`tail_stores`, `tail_publish`) and checked
     /// against every write of their bytes by `check_tail_stores`. Some(()) when the fact applies, None otherwise.
-    fn tail_store_events(&mut self, first: usize, carried: &dyn Fn(usize) -> bool) -> Option<()> {
+    fn tail_store_events(&mut self, first: usize, carried: &dyn Fn(usize) -> bool, first_only: &dyn Fn(usize) -> bool) -> Option<()> {
         if !self.f.kd.iter().any(|(k, v)| k == "g5:persistent_tile_overlap_stores" && *v != 0) {
             return None;
         }
@@ -837,20 +844,32 @@ impl<'a> Sim<'a> {
                 evs.push(e);
             }
         }
-        // the retirement in the next tile's prefix (the body from its start: the same code)
-        let mut issued = 0usize;
-        let mut retire: Option<usize> = None;
-        for k in first..n {
-            match self.items[k] {
-                Item::Tensor => issued += 1,
-                Item::WaitTensor { count, .. } if issued >= count as usize => {
-                    retire = Some(k);
-                    break;
+        // the retirement of EACH store in the next tile's prefix (the body from its start: the same code). The wave's tensor operations complete in
+        // order: `s_wait_tensorcnt n` retires a store once at least n of the wave's operations are younger than it - the tensor operations after it
+        // at the end of this body (later stores, a carried stage issued behind it) plus those the next tile issues before the wait. The next tile
+        // is a LATER tile: the stages its prologue `if` issues only on the loop's first tile (`first_only`) are not issued there.
+        // (The former rule - "the first counted wait with n operations issued before it in the body retires every tail store" - counted the first
+        // tile's prologue stages and retired a store that still had fewer than n younger operations: the op1 / op1m vlite boundary, where a
+        // stage is ONE operation per wave, kept its half-1 store in flight under `wait_tensor(2)` while another wave reloaded the slot.)
+        let mut publish: Vec<Option<u32>> = Vec::with_capacity(evs.len());
+        for &e in &evs {
+            let after = self.evs[e].last;
+            let younger_prev = (after + 1..n).filter(|&k| matches!(self.items[k], Item::Tensor)).count();
+            let mut issued = 0usize;
+            let mut retire: Option<usize> = None;
+            for k in first..n {
+                match self.items[k] {
+                    Item::Tensor if !first_only(k) => issued += 1,
+                    Item::WaitTensor { count, .. } if younger_prev + issued >= count as usize => {
+                        retire = Some(k);
+                        break;
+                    }
+                    _ => {}
                 }
-                _ => {}
             }
+            publish.push(retire.and_then(|r| self.items[r + 1..].iter().find_map(|it| if let Item::Barrier { ord } = it { Some(ord + 1) } else { None })));
         }
-        self.tail_publish = retire.and_then(|r| self.items[r + 1..].iter().find_map(|it| if let Item::Barrier { ord } = it { Some(ord + 1) } else { None }));
+        self.tail_publish = publish;
         self.tail_stores = evs;
         Some(())
     }
@@ -1863,7 +1882,7 @@ fn role_split(f: &Function, div: &HashSet<usize>) -> Option<Vec<i64>> {
         let mut diags = Vec::new();
         let mut untagged = BTreeSet::new();
         let mut unsupported = Vec::new();
-        let mut sim = Sim { f, role: 0, n: 1, div, vals: HashMap::default(), vars: HashMap::default(), items: Vec::new(), evs: Vec::new(), ord: 0, sig: 0, open: None, outer: -1, diags: &mut diags, untagged: &mut untagged, steps: 0, break_taken: false, decisions: Vec::new(), dpos: 0, taken: Vec::new(), loop_depth: 0, in_role: false, unsupported: &mut unsupported, brk_ord: 0, exit_body: false, loop_ifs: false, loop_decisions: 0, occ: HashMap::default(), cond_memo: HashMap::default(), lane_tid: Some(tid), role_sig: Vec::new(), tail_stores: Vec::new(), tail_publish: None, defs: defs_index(f), lanes: std::cell::Cell::new(None), taint: taint_index(f) };
+        let mut sim = Sim { f, role: 0, n: 1, div, vals: HashMap::default(), vars: HashMap::default(), items: Vec::new(), evs: Vec::new(), ord: 0, sig: 0, open: None, outer: -1, diags: &mut diags, untagged: &mut untagged, steps: 0, break_taken: false, decisions: Vec::new(), dpos: 0, taken: Vec::new(), loop_depth: 0, in_role: false, unsupported: &mut unsupported, brk_ord: 0, exit_body: false, loop_ifs: false, loop_decisions: 0, occ: HashMap::default(), cond_memo: HashMap::default(), lane_tid: Some(tid), role_sig: Vec::new(), tail_stores: Vec::new(), tail_publish: Vec::new(), first_only: Vec::new(), defs: defs_index(f), lanes: std::cell::Cell::new(None), taint: taint_index(f) };
         sim.exec(0, f.stmts().len());
         let mut s = sim.role_sig.clone();
         s.sort();
@@ -1898,7 +1917,7 @@ fn enumerate_traces_at(f: &Function, role: usize, n: usize, div: &HashSet<usize>
             diags.push(("GV-TILE-UNSUPPORTED", Severity::Error, 0, format!("more than 256 control-flow paths through the wave-uniform runtime ifs of role {role}: the tile protocol is not simulated for all of them")));
             break;
         }
-        let mut sim = Sim { f, role, n, div, vals: HashMap::default(), vars: HashMap::default(), items: Vec::new(), evs: Vec::new(), ord: 0, sig: 0, open: None, outer: -1, diags, untagged, steps: 0, break_taken: false, decisions: prefix.clone(), dpos: 0, taken: Vec::new(), loop_depth: 0, in_role: false, unsupported: &mut unsupported, brk_ord: 0, exit_body: false, loop_ifs: f.kd.iter().any(|(k, v)| k == "g5:loop_ifs_explored" && *v != 0), loop_decisions: 0, occ: HashMap::default(), cond_memo: HashMap::default(), lane_tid, role_sig: Vec::new(), tail_stores: Vec::new(), tail_publish: None, defs: defs_index(f), lanes: std::cell::Cell::new(None), taint: taint_index(f) };
+        let mut sim = Sim { f, role, n, div, vals: HashMap::default(), vars: HashMap::default(), items: Vec::new(), evs: Vec::new(), ord: 0, sig: 0, open: None, outer: -1, diags, untagged, steps: 0, break_taken: false, decisions: prefix.clone(), dpos: 0, taken: Vec::new(), loop_depth: 0, in_role: false, unsupported: &mut unsupported, brk_ord: 0, exit_body: false, loop_ifs: f.kd.iter().any(|(k, v)| k == "g5:loop_ifs_explored" && *v != 0), loop_decisions: 0, occ: HashMap::default(), cond_memo: HashMap::default(), lane_tid, role_sig: Vec::new(), tail_stores: Vec::new(), tail_publish: Vec::new(), first_only: Vec::new(), defs: defs_index(f), lanes: std::cell::Cell::new(None), taint: taint_index(f) };
         sim.exec(0, f.stmts().len());
         if sim.steps > 2_000_000 {
             sim.diags.push(("GV-TILE-UNSUPPORTED", Severity::Error, 0, "the tile simulation exceeded its step budget (2M statements): it is incomplete, so the protocol is NOT certified".to_string()));
@@ -1910,14 +1929,15 @@ fn enumerate_traces_at(f: &Function, role: usize, n: usize, div: &HashSet<usize>
         }
         let taken = sim.taken.clone();
         let tail_stores = std::mem::take(&mut sim.tail_stores);
-        let tail_publish = sim.tail_publish;
+        let tail_publish = std::mem::take(&mut sim.tail_publish);
+        let first_only = std::mem::take(&mut sim.first_only);
         let (items, evs) = (std::mem::take(&mut sim.items), std::mem::take(&mut sim.evs));
         let infos = evs.iter().map(|ev| analyse_trace(&items, ev)).collect();
         let mut bar_from = vec![false; items.len() + 1];
         for k in (0..items.len()).rev() {
             bar_from[k] = bar_from[k + 1] || matches!(items[k], Item::Barrier { .. });
         }
-        out.push(Trace { items, evs, path: taken, infos, bar_from, tail_stores, tail_publish });
+        out.push(Trace { items, evs, path: taken, infos, bar_from, tail_stores, tail_publish, first_only });
     }
     for (stmt, msg) in unsupported {
         if !diags.iter().any(|d| d.0 == "GV-TILE-UNSUPPORTED" && d.2 == stmt) {
@@ -1950,7 +1970,7 @@ pub fn with_reference_pair_checks<R>(g: impl FnOnce() -> R) -> R {
 /// read is in flight. Every write of those bytes, by any wave, must come from the phase that publishes the store's retirement in the next
 /// tile on (`Trace::tail_publish`); a store never retired there is an error. Byte ranges as in the private-region O3 check (the whole slot
 /// when a range is unknown).
-fn check_tail_stores(f: &Function, traces: &[&Trace], diags: &mut Vec<(&'static str, Severity, usize, String)>) {
+fn check_tail_stores(f: &Function, traces: &[&Trace], diags: &mut Vec<(&'static str, Severity, usize, String)>, own_reuse: &std::collections::BTreeMap<(usize, String), bool>) {
     let slot_span = |e: &Ev| {
         let t = &f.contract.tiles[e.tile];
         (t.base + e.slot * t.slot_size, t.base + (e.slot + 1) * t.slot_size)
@@ -1961,22 +1981,44 @@ fn check_tail_stores(f: &Function, traces: &[&Trace], diags: &mut Vec<(&'static 
             diags.push(("GV-TILE-RACE", Severity::Error, stmt, msg));
         }
     };
-    for t in traces.iter() {
-        for &si in &t.tail_stores {
+    for (ti, t) in traces.iter().enumerate() {
+        for (q, &si) in t.tail_stores.iter().enumerate() {
             let s = &t.evs[si];
             let name = &f.contract.tiles[s.tile].name;
-            let Some(publish) = t.tail_publish else {
+            let private = f.contract.tiles[s.tile].private;
+            let Some(publish) = t.tail_publish.get(q).copied().flatten() else {
                 push(diags, s.stmt, format!("stmt {}: the tensor store of `{name}`[{}] stays in flight into the next tile (g5:persistent_tile_overlap_stores), but no counted s_wait_tensorcnt followed by a barrier retires it in the tile's prefix", s.stmt, s.slot));
                 continue;
             };
             let (lo, hi) = span(s);
-            for u in traces.iter() {
-                for p in u.evs.iter().filter(|p| p.produce && !p.global) {
+            for (ui, u) in traces.iter().enumerate() {
+                // the writes of a later tile (the prologue `if`'s first-tile-only stages excepted)
+                let writes: Vec<&Ev> = u.evs.iter().enumerate().filter(|(k, p)| p.produce && !p.global && !u.first_only.contains(k)).map(|(_, p)| p).collect();
+                // a write PROVEN to stay in the writer's own slice of the store's private region (`own_reuse`): it cannot touch another wave's slice; in
+                // the store's own wave the k-th such refill (in phase order) rewrites the bytes of the k-th tail store (the stores retire in order) - the
+                // refill rule of the per-wave staging. Every other write (a whole tile one wave loads for all, as op1 / op1m do) must wait for the
+                // retirement of EVERY overlapping store, of every wave.
+                let own_slice = |p: &Ev| private && own_reuse.get(&(p.stmt, name.clone())).copied().unwrap_or(false);
+                let mut ws = writes.clone();
+                ws.sort_by_key(|p| p.ord);
+                for p in ws {
                     let (plo, phi) = span(p);
-                    if plo >= hi || lo >= phi || p.ord >= publish {
+                    if plo >= hi || lo >= phi {
                         continue;
                     }
-                    push(diags, s.stmt, format!("stmt {}: the tensor store of `{name}`[{}] (bytes [{lo}, {hi})) stays in flight into the next tile (g5:persistent_tile_overlap_stores), and the next tile writes bytes [{plo}, {phi}) (stmt {}, phase {}) before the phase {publish} that publishes the store's retirement", s.stmt, s.slot, p.stmt, p.ord));
+                    if own_slice(p) && ui != ti {
+                        continue; // another wave's write proven inside ITS own slice: disjoint from this wave's store
+                    }
+                    if ui == ti {
+                        // the same trace (this role's / this wave's program): its refills of the staging follow its own counted waits in order -
+                        // the per-wave staging design (each wave reloads the bytes its own stores read). A whole-tile load one wave issues for
+                        // the others (op1 / op1m) is another wave's write in their traces, checked strictly below.
+                        continue;
+                    }
+                    if p.ord >= publish {
+                        continue;
+                    }
+                    push(diags, s.stmt, format!("stmt {}: the tensor store of `{name}`[{}] (bytes [{lo}, {hi})) stays in flight into the next tile (g5:persistent_tile_overlap_stores), and the next tile writes bytes [{plo}, {phi}) (stmt {}, phase {}{}) before the phase {publish} that publishes the store's retirement (the wave's tensor operations complete in order: a counted s_wait_tensorcnt n retires the store only once n operations are younger than it)", s.stmt, s.slot, p.stmt, p.ord, if own_slice(p) { ", the wave's own refill" } else { ", not provably inside the writer's own slice" }));
                 }
             }
         }
@@ -1985,7 +2027,7 @@ fn check_tail_stores(f: &Function, traces: &[&Trace], diags: &mut Vec<(&'static 
 
 fn check_pair(f: &Function, traces: &[&Trace], n: usize, diags: &mut Vec<(&'static str, Severity, usize, String)>, checked: &mut usize, own_reuse: &std::collections::BTreeMap<(usize, String), bool>, owned: &std::collections::BTreeMap<usize, bool>) {
     let reference = REFERENCE_PAIR_CHECKS.with(|c| c.get());
-    check_tail_stores(f, traces, diags);
+    check_tail_stores(f, traces, diags, own_reuse);
     // OWNER events (lds_owned, every access proven in the issuing thread's own words): never conflict with each other across threads
     let is_owner = |ev: &Ev| f.contract.tiles[ev.tile].owned.is_some() && owned.get(&ev.stmt).copied().unwrap_or(false);
     struct Info {

@@ -161,6 +161,8 @@ pub struct TdmF4Body {
     pub op1: bool,
     /// `op1m`: the vendor's wave -> operand mapping: the waves of role A issue the A tile (wave 0) and the B tile (wave 1), the waves of role B the A scales (wave 2) and the B scales (wave 3)
     pub op1m: bool,
+    /// mutation test only (`_xmutwait`): the vlite prologue's former constant `wait_tensor(2)` before stage 3
+    pub xmut_wait: bool,
     pub wsel: Opnd,
     pub org_off: [ValueId; 4],
     pub g1f: [Option<ValueId>; 4],
@@ -589,7 +591,8 @@ impl TdmF4Body {
             b.wait_tensor(1);
             b.barrier();
             self.stage_impl(b, role, &amdgpu_dsl::I32::c(2 * ks_stage), &SlotIdx::new(Opnd::I32(2), Opnd::I32(0)));
-            b.wait_tensor(2);
+            // (the queue is [h1, stage 2]: retiring h1 leaves the stage's own operations - `ops_per_stage`, 1 with op1 / op1m - in flight)
+            b.wait_tensor(if self.xmut_wait { 2 } else { self.ops_per_stage() });   // (`xmut_wait`: the former constant 2, mutation test only)
             b.barrier();
             self.stage_impl(b, role, &amdgpu_dsl::I32::c(3 * ks_stage), &SlotIdx::new(Opnd::I32(3), Opnd::I32(0)));
         } else if v4 {
