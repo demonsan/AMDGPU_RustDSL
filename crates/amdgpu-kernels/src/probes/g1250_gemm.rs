@@ -2774,6 +2774,11 @@ for q in 0..8i32 {
     if name.contains("_msbg") {
         f.lower_opts.push("msbgroup".to_string());   // group instructions by VGPR window: fewer s_set_vgpr_msb switches (gfx1250 msbgroup pass)
     }
+    if name.contains("_vsch") {
+        // the scheduler recipe measured on the 4-slot loop (backend's order rung): VGPR pressure limit near the file, LDS-read hoisting, reordering, a matrix op's late source reads protected by a 32-cycle load distance; plus in-place fragment loads (phi coalescing)
+        f.lower_opts.push("phicoalesce".to_string());
+        f.sched_opts = Some("reorder,ldshoist,limit=1000,wmmawar=32".to_string());
+    }
     if name.contains("_op1") && !name.contains("_op1b") {
         f.lower_opts.push("tdmsel".to_string());   // one tensor load per wave: the arm select is an if-conversion (s_cselect of the differing words), no branch
     }
