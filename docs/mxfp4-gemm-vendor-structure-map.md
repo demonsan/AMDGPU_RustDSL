@@ -218,3 +218,22 @@ Further features moved toward the vendor, bit-exact, no effect on the loop:
 | launch geometry | identical (grid 16 x 16, cluster 4 x 4, persistent) |
 
 What this leaves: no single instruction-stream, layout, structure or descriptor feature of the vendor's loop reproduces its cycle count when moved into ours, and none of them slows the vendor's loop when moved toward ours; the remaining difference is in the combination that the vendor's own instruction text realises (instruction order within the WMMA stream, register assignment and waits as decided by its compiler).
+
+### 10.11 The vendor's structure through our compiler, the scheduled 4-slot loop, and the promotion grid (MI450 node, docker, 2026-11-25)
+
+Compiling the vendor's own loop structure through our compiler (our register assignment, waits and scheduler) lands within +2 .. 3 % of the vendor, so the ~40 % of our kernels is authored structure, not backend. Two scheduler fixes make the 4-slot loop (`vlite`) approach the shipped kernel: `wmmawar=L` (a load overwriting a register a matrix op reads stays L cycles behind it in mode 2: L = 32 removed the `va_vdst` drains on the replica) and `limitfile` (VGPR pressure limit = the register file instead of 240), together with `ldshoist` and `reorder`. The kernel token `_vsch` = phi coalescing + `sched_opts "reorder,ldshoist,limit=1000,wmmawar=32"` (identical code to the `AMDC_SCHED` environment recipe). `_vrow1` (S1) row-packs the loop's scale loads (the ks1 / ks2 cluster constructor never set `row1`: 96 -> 64 `ds_load_b32` per edge).
+
+16384^2 x 8192, paired, 2 s x 2 rounds (nJ per WMMA; all-zero-data cycles):
+
+| kernel | random data | zero-data cycles |
+|---|---|---|
+| vendor BpreShuffle | 25.3 | 247 k |
+| shipped window kernel | 28.6 .. 29.1 | 348 k |
+| 4-slot loop + phi coalescing | 30.4 (+20 %) | 318 k |
+| + scheduler recipe | 28.9 .. 29.0 | 291 k |
+| + `vrow1` (S1) | alone 30.5; with the scheduler **28.3 (+11.5 %)** | **281 k** |
+| + one tensor op per wave per step (S2, select or branch form) | 30.2 .. 30.6 | 326 k (worse) |
+
+Promotion grid (scheduled row-packed loop vs the shipped kernel, bit-exact on 7 shapes): 8192^2 x 6144 +0.5 / +0.7 %, 8192^2 x 4096 +1.6 / +1.9 %, 8192^3 +1.3 / +1.8 %, 4096^2 x 8192 (one tile per workgroup) +4 % time, 16384^2 x 4096 0 / +0.3 %, x 8192 -1.8 / -2.3 %, x 16384 0 / -1.2 %: no shape wins by more than 2 % in both rounds, so nothing is promoted. The vendor is 8.5 .. 12 % below both from 8192^2 x 4096 up.
+
+S3 (the vendor's fragment-set rotation and load / wait placement): the authored step of the loop already has the vendor's structure at the granularity its event list shows (sub-step sets X / Y of 16 + 16 `ds_load_b128`, the next set's loads spread over WMMAs 0 .. 7 and 16 .. 23 and after the step barrier, the stage issue right after the barrier); what remains in the scheduled loop is 9 `va_vdst`-0 drains per edge (the vendor's loop has none; stripping every `s_wait_alu` is worth only 1 .. 3 %), two tensor-issue groups per step instead of one (one-op-per-wave is worse, S2) and 54 waits per edge: no single remaining feature is worth more than a few percent, and the zero-data cycle gap that is left (281 k vs 247 k) is spread over them.
