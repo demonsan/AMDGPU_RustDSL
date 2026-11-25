@@ -1565,6 +1565,17 @@ impl PipeBody for TdmF4Body {
                         }
                     }
                 }
+                3 => {
+                    // serpentine over 4 x 4 (A block x B block) tiles: A held for 4 WMMAs, the B direction reverses at every A change (the WMMA after a turn reuses the B of the one before)
+                    for jb in (0..sh.tn).step_by(4) {
+                        for i in 0..sh.tm {
+                            for k in 0..4.min(sh.tn - jb) {
+                                let j = if i % 2 == 0 { jb + k } else { jb + 3.min(sh.tn - jb - 1) - k };
+                                order.push((i, j));
+                            }
+                        }
+                    }
+                }
                 _ => {
                     for i in 0..sh.tm {
                         for j in 0..sh.tn {
