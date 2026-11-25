@@ -94,7 +94,7 @@ fn allocate_any(m: &MFunction) -> Result<Alloc, String> {
 
 fn allocate_any_default(m: &MFunction) -> Result<Alloc, String> {
     // (the author's windows as hints live in the two-phase packing)
-    if !m.reg_hints.released_pins_v.is_empty() && std::env::var("AMDC_REL_WINDOWS").map_or(false, |v| v == "1") {
+    if !m.reg_hints.released_pins_v.is_empty() && std::env::var("AMDC_REL_WINDOWS").map_or(false, |v| v == "1" || v == "2") {
         return allocate_two_phase(m).and_then(|a| checked(m, a, "two-phase"));
     }
     if std::env::var("AMDC_RA_TRY_ALL").is_ok() {
@@ -406,7 +406,33 @@ fn allocate_policy_once(m: &MFunction, policy: Policy) -> Result<Alloc, String> 
     // Used by the two-phase policy: a register may be reused inside a hole of another value's live range. Liveness is
     // tracked per register DWORD (the scheduler's effects model: lane writes, partial writers, in-place operands), so a
     // fragment built lane by lane stays live between its lane writes.
-    let segs: Vec<Vec<(usize, usize)>> = if matches!(policy, Policy::TwoPhase) { precise_segments(m, &idx_of, &succs) } else { vec![Vec::new(); n] };
+    let mut segs: Vec<Vec<(usize, usize)>> = if matches!(policy, Policy::TwoPhase) { precise_segments(m, &idx_of, &succs) } else { vec![Vec::new(); n] };
+    // (AMDC_WMMA_SRC_HOLD=K, mode 2) a matrix op reads its sources after issue: its source registers stay occupied K positions after the
+    // read, so the allocator does not hand them to a value written right after (a load into a register an in-flight WMMA still reads
+    // needs an s_wait_alu va_vdst in the relaxed mode)
+    if let Some(k) = std::env::var("AMDC_WMMA_SRC_HOLD").ok().and_then(|v| v.parse::<usize>().ok()).filter(|_| matches!(policy, Policy::TwoPhase)) {
+        for (bi, b) in m.blocks.iter().enumerate() {
+            for (ii, i) in b.insts.iter().enumerate() {
+                if !matches!(i.op, MOp::VWmmaScaleF32_32x16x128F4 | MOp::VWmmaScaleF32_32x16x128F4Z) {
+                    continue;
+                }
+                let at = idx_of[bi][ii];
+                let end = (at + k).min(idx_of[bi].last().copied().unwrap_or(at));
+                for s in &i.srcs {
+                    if let Src::Reg(r) = s {
+                        let mut t0 = *r;
+                        while let Some(&(u, _)) = m.alias.get(&t0) {
+                            t0 = u;
+                        }
+                        if !segs[t0 as usize].is_empty() {
+                            segs[t0 as usize].push((at, end));
+                            merge_segs(&mut segs[t0 as usize]);
+                        }
+                    }
+                }
+            }
+        }
+    }
     // `radword`: per tuple DWORD (a tuple's dead dwords hold other values while its live ones stay put)
     let slot_segs: Vec<Vec<(usize, usize)>> = if matches!(policy, Policy::TwoPhase) && m.ra_dword { precise_slot_segments(m, &idx_of, &succs) } else { Vec::new() };
     // --- register plan (MFunction::reg_hints; regplan.rs) ----------------
@@ -512,8 +538,30 @@ fn allocate_policy_once(m: &MFunction, policy: Policy) -> Result<Alloc, String> 
         }
         // (released exact kernel, AMDC_REL_WINDOWS=1) the author's VGPR window of each value as a placement hint: a value first searches
         // the window its author used, so consecutive instructions keep the author's s_set_vgpr_msb fields
-        let win_hint: HashMap<VReg, usize> = if std::env::var("AMDC_REL_WINDOWS").map_or(false, |v| v == "1") {
+        let rel_mode = std::env::var("AMDC_REL_WINDOWS").ok().and_then(|v| v.parse::<u32>().ok()).unwrap_or(0);
+        // (the values LDS loads write: their tuple roots)
+        let lds_defs: std::collections::HashSet<VReg> = m
+            .blocks
+            .iter()
+            .flat_map(|b| b.insts.iter())
+            .filter(|i| {
+                let mn = crate::op_attrs::attrs(i.op).mnemonic;
+                mn.starts_with("ds_read") || mn.starts_with("ds_load")
+            })
+            .filter_map(|i| i.dst)
+            .map(|d| {
+                let mut t = d;
+                while let Some(&(u, _)) = m.alias.get(&t) {
+                    t = u;
+                }
+                t
+            })
+            .collect();
+        // (mode 2: also the author's exact base, tried first)
+        let mut base_hint: HashMap<VReg, usize> = HashMap::new();
+        let win_hint: HashMap<VReg, usize> = if rel_mode >= 1 {
             let mut votes: HashMap<VReg, HashMap<usize, usize>> = HashMap::new();
+            let mut bvotes: HashMap<VReg, HashMap<usize, usize>> = HashMap::new();
             for &(r, base) in &m.reg_hints.released_pins_v {
                 let (mut t, mut off) = (r, 0u32);
                 for _ in 0..16 {
@@ -527,7 +575,11 @@ fn allocate_policy_once(m: &MFunction, policy: Policy) -> Result<Alloc, String> 
                 }
                 if base >= off {
                     *votes.entry(t).or_default().entry(((base - off) / 256) as usize).or_default() += 1;
+                    *bvotes.entry(t).or_default().entry((base - off) as usize).or_default() += 1;
                 }
+            }
+            if rel_mode >= 2 {
+                base_hint = bvotes.into_iter().map(|(t, v)| (t, v.into_iter().max_by_key(|x| x.1).map(|x| x.0).unwrap_or(0))).collect();
             }
             votes.into_iter().map(|(t, v)| (t, v.into_iter().max_by_key(|x| x.1).map(|x| x.0).unwrap_or(0))).collect()
         } else {
@@ -546,8 +598,15 @@ fn allocate_policy_once(m: &MFunction, policy: Policy) -> Result<Alloc, String> 
             let lo = if width == 1 { V_RESERVED() } else { width };
             let forbid = plan.forbidden(r, s, e, &start, &end, &phys, m);
             let mut found = None;
-            // the author's window first (hint), within the file limits
-            if let Some(&w) = win_hint.get(&r) {
+            // the author's register, then the author's window first (hints), within the file limits
+            if let Some(&b) = base_hint.get(&r) {
+                let topb = if low_only.contains(&r) { 256 } else { vgpr_count() };
+                if b >= lo && b + width <= topb && b % width.min(2).max(1) == 0 && plan.pin(r).is_none() && (0..width).all(|k| !forbid[b + k] && occ[b + k].iter().all(|(os, oe)| my_dw[k].iter().all(|(ms, me)| *oe < *ms || *me < *os))) {
+                    found = Some(b);
+                }
+            }
+            let tp_lru = std::env::var("AMDC_TP_LRU").map_or(false, |v| v == "1") && lds_defs.contains(&r);
+            if let (None, Some(&w), false) = (found, win_hint.get(&r), tp_lru) {
                 let (a0, a1) = ((256 * w).max(lo), (256 * w + 256).min(if low_only.contains(&r) { 256 } else { vgpr_count() }));
                 let mut i = a0.div_ceil(width) * width;
                 while i + width <= a1 {
@@ -556,6 +615,35 @@ fn allocate_policy_once(m: &MFunction, policy: Policy) -> Result<Alloc, String> 
                         break;
                     }
                     i += width;
+                }
+            }
+            // (AMDC_TP_LRU=1, mode 2) no hint taken: among the fitting slots of the file (the author's window first when hinted), the one whose
+            // previous occupant ended LONGEST before this value starts - a load destination then does not land on registers an in-flight
+            // matrix op still reads (the mode-2 WAR waits)
+            if found.is_none() && tp_lru && plan.pin(r).is_none() {
+                let topl = if low_only.contains(&r) { 256.min(vgpr_count()) } else { vgpr_count() };
+                let ranges: Vec<(usize, usize)> = match win_hint.get(&r) {
+                    Some(&w) => vec![((256 * w).max(lo), (256 * w + 256).min(topl)), (lo, topl)],
+                    None => vec![(lo, topl)],
+                };
+                for (a0, a1) in ranges {
+                    let mut best: Option<(usize, usize)> = None;
+                    let mut i = a0.div_ceil(width) * width;
+                    while i + width <= a1 {
+                        if (0..width).all(|k| !forbid[i + k] && occ[i + k].iter().all(|(os, oe)| my_dw[k].iter().all(|(ms, me)| *oe < *ms || *me < *os))) {
+                            // the latest end of an earlier occupant on these dwords (0 = never used)
+                            let last = (0..width).map(|k| occ[i + k].iter().filter(|(_, oe)| *oe < s).map(|(_, oe)| *oe + 1).max().unwrap_or(0)).max().unwrap_or(0);
+                            let gap = s.saturating_sub(last);
+                            if best.map_or(true, |(_, g)| gap > g) {
+                                best = Some((i, gap));
+                            }
+                        }
+                        i += width;
+                    }
+                    if let Some((i, _)) = best {
+                        found = Some(i);
+                        break;
+                    }
                 }
             }
             // gfx1250: v0..v255-only values search below 256; under the retry, wide tuples search above v255 first

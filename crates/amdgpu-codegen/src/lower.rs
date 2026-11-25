@@ -3532,8 +3532,13 @@ impl Lowerer {
                 // released waits (the replica ladder): the author's REGISTER-dependency waits go (the compiler's wait plan computes those);
                 // the memory-protocol waits stay - every tensor-counter wait and the waits right before a barrier / tensor operation (they
                 // complete LDS / global traffic another wave or the tensor engine depends on, which no register scoreboard sees)
+                // (AMDC_KEEP_AUTHOR_CTR=1, the factor study: the author's COUNTER waits stay too - they count operations, not registers, and
+                // the instruction order is the author's; the compiler's plan adds only what the new registers need)
                 Stmt::WaitCounter { .. } | Stmt::WaitAlu { .. }
-                    if self.exact && crate::exact::release::released(crate::exact::release::WAITS) && !protocol_wait(f, self.cur_stmt as usize - 1) => {}
+                    if self.exact
+                        && crate::exact::release::released(crate::exact::release::WAITS)
+                        && !protocol_wait(f, self.cur_stmt as usize - 1)
+                        && !(matches!(st, Stmt::WaitCounter { .. }) && std::env::var("AMDC_KEEP_AUTHOR_CTR").map_or(false, |v| v == "1")) => {}
                 // (the author's scheduling mode stays the kernel's: mode 2 through the compiler's own mode-2 plan and its prologue write)
                 Stmt::SetSchedMode { mode } if self.exact && crate::exact::release::released(crate::exact::release::WAITS) => {
                     // the author's mode write stays where the author put it (an exact kernel has no compiler prologue); the compiler's
