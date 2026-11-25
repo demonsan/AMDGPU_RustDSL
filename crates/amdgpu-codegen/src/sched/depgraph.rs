@@ -44,6 +44,11 @@ fn add_edge(g: &mut Graph, from: usize, to: usize, lat: u32) {
     g.preds[to].push((from, lat));
 }
 
+thread_local! {
+    /// the scheduler's `wmmawar=L` option for the graphs built on this thread (`AMDC_SCHED_WMMA_WAR` overrides)
+    pub static WMMA_WAR: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
+
 pub fn build(m: &MFunction, insts: &[MInst], term: &Term, alu_across: bool) -> Graph {
     let n = insts.len();
     let eff: Vec<Effects> = insts.iter().map(|i| effects(m, i)).collect();
@@ -61,7 +66,7 @@ pub fn build(m: &MFunction, insts: &[MInst], term: &Term, alu_across: bool) -> G
     // (AMDC_SCHED_WMMA_WAR=L, relaxed scheduling mode 2) a memory load overwriting a register a matrix op reads keeps L cycles after that
     // matrix op: the hardware does not interlock the matrix op's late source reads, so issuing the load sooner costs an s_wait_alu va_vdst
     // drain of the matrix pipe
-    let wmma_war: u32 = std::env::var("AMDC_SCHED_WMMA_WAR").ok().and_then(|v| v.parse().ok()).unwrap_or(0);
+    let wmma_war: u32 = std::env::var("AMDC_SCHED_WMMA_WAR").ok().and_then(|v| v.parse().ok()).unwrap_or_else(|| WMMA_WAR.with(|c| c.get()));
     let is_mm = |op: MOp| matches!(op, MOp::VWmmaScaleF32_32x16x128F4 | MOp::VWmmaScaleF32_32x16x128F4Z);
     for i in 0..n {
         let e = &eff[i];

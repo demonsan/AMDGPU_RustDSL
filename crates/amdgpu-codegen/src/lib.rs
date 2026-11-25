@@ -241,6 +241,11 @@ fn lower_and_allocate_inner(f: &amdgpu_dsl::Function, extra: &[&str], inner_star
     if !extra_all.contains(&"noedgepad") && !f.compile_policy().lower.contains(&"noedgepad") {
         extra_all.push("edgepad");
     }
+    // (A/B experiments: `AMDC_LOWER_ADD=tok1,tok2` appends lowering tokens to every kernel, e.g. `lanetuples`)
+    let env_add: Vec<String> = std::env::var("AMDC_LOWER_ADD").map(|v| v.split(',').map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).collect()).unwrap_or_default();
+    for t in &env_add {
+        extra_all.push(t.as_str());
+    }
     let extra: &[&str] = &extra_all;
     // the kernel's declared compile policy (amdgpu_dsl::CompileProfile::policy): its lowering tokens, then the retry ladder's and the kernel's own
     let pol = f.compile_policy();
