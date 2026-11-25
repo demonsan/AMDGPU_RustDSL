@@ -60,11 +60,14 @@ pub struct Options {
     pub hzfill: bool,
     /// `sweave=GL/GW[/LEAD[/HOIST]]` (sched/sweave.rs): window blocks (>= 16 WMMAs and 16 LDS loads) woven with load groups of GL between WMMA groups of GW
     pub sweave: Option<sweave::Params>,
+    /// `wmmawar=L` (relaxed mode 2): a memory load overwriting a register a matrix op reads stays L cycles behind it (depgraph WAR edge;
+    /// the matrix op's late source reads are not interlocked, an earlier load costs an `s_wait_alu va_vdst` drain). 0 = off
+    pub wmma_war: u32,
 }
 
 impl Default for Options {
     fn default() -> Self {
-        Options { reorder: true, alu_across_barrier: false, cfg_cleanup: true, max_vgprs: 240, verify: true, stats: false, ldshoist: false, hoist_dist: 64, slotfill: false, ldsink: 0, ldahead32: 0, waitsink: false, regions: Vec::new(), region_of: Vec::new(), hzfill: false, sweave: None }
+        Options { reorder: true, alu_across_barrier: false, cfg_cleanup: true, max_vgprs: 240, verify: true, stats: false, ldshoist: false, hoist_dist: 64, slotfill: false, ldsink: 0, ldahead32: 0, waitsink: false, regions: Vec::new(), region_of: Vec::new(), hzfill: false, sweave: None, wmma_war: 0 }
     }
 }
 
@@ -104,6 +107,8 @@ impl Options {
                     "slotfill" => o.slotfill = true,
                     "wsink" => o.waitsink = true,
                     "hzfill" => o.hzfill = true,
+                    // the pressure limit sized to the target's whole VGPR file (gfx1250: 1024; the default 240 is the gfx950-era limit)
+                    "limitfile" => o.max_vgprs = crate::target::cur().regs.vgpr.count,
                     _ => {
                         if let Some(v) = t.strip_prefix("ldahead32=") {
                             if let Ok(n) = v.parse() {
@@ -122,6 +127,11 @@ impl Options {
                             if let Ok(n) = v.parse() {
                                 o.hoist_dist = n;
                                 o.ldshoist = true;
+                            }
+                        }
+                        if let Some(v) = t.strip_prefix("wmmawar=") {
+                            if let Ok(n) = v.parse() {
+                                o.wmma_war = n;
                             }
                         }
                         if let Some(v) = t.strip_prefix("limit=") {
@@ -158,6 +168,7 @@ pub(crate) fn schedule_blocks(m: &mut MFunction, o: &Options, stats: &mut Stats)
     if !o.reorder && !o.any_region(|r| r.reorder) {
         return Ok(());
     }
+    depgraph::WMMA_WAR.with(|c| c.set(o.wmma_war));
         let lv = liveness::compute(m);
         for bi in 0..m.blocks.len() {
             stats.blocks += 1;
