@@ -18,6 +18,98 @@ fn round_up(v: u32, m: u32) -> u32 {
 thread_local! {
     /// the verbatim instruction texts of the function being emitted (`RegHints::raw_texts`; `inst_lines` sees one instruction only)
     static RAW_TEXTS: std::cell::RefCell<Vec<String>> = const { std::cell::RefCell::new(Vec::new()) };
+    /// a released register assignment: per vreg (views included) the author's SGPR base and width (the cleared exact pins)
+    static RELEASED_PINS: std::cell::RefCell<std::collections::HashMap<u32, (u32, u32)>> = std::cell::RefCell::new(std::collections::HashMap::new());
+}
+
+/// A verbatim SCALAR instruction of an exact kernel whose register assignment is released: its words name the author's SGPRs; every SGPR
+/// field is re-encoded to the register the allocator gave the operand the author had there. A field naming an SGPR that is not one of the
+/// instruction's declared operands is an error (the words would read a register the compiler knows nothing about).
+fn reencode_raw_salu(text: &str, a: &Alloc, inst: &MInst) -> Result<String, String> {
+    let (words_part, comment) = match text.split_once("//") {
+        Some((w, c)) => (w.trim(), c.trim()),
+        None => (text.trim(), ""),
+    };
+    let ws = words_part.strip_prefix(".long").ok_or_else(|| format!("verbatim instruction `{text}`: not a .long"))?;
+    let mut words: Vec<u32> = ws.split(',').map(|x| u32::from_str_radix(x.trim().trim_start_matches("0x"), 16).map_err(|e| format!("`{text}`: {e}"))).collect::<Result<_, _>>()?;
+    // author SGPR -> allocated SGPR, for the declared operands (dst and sources)
+    let mut map: std::collections::HashMap<u32, u32> = std::collections::HashMap::new();
+    let mut ops: Vec<u32> = inst.srcs.iter().filter_map(|s| if let Src::Reg(r) = s { Some(*r) } else { None }).collect();
+    if let Some(d) = inst.dst {
+        ops.push(d);
+    }
+    RELEASED_PINS.with(|p| {
+        let p = p.borrow();
+        for r in &ops {
+            if let Some(&(base, w)) = p.get(r) {
+                let new = a.phys[*r as usize];
+                for k in 0..w {
+                    map.insert(base + k, new + k);
+                }
+            }
+        }
+    });
+    let w0 = words[0];
+    // the SGPR operand fields of the scalar formats: (shift, is a destination)
+    let fields: &[u32] = if w0 >> 23 == 0b1_0111_1101 {
+        &[0, 16] // SOP1: ssrc0, sdst
+    } else if w0 >> 23 == 0b1_0111_1110 {
+        &[0, 8] // SOPC: ssrc0, ssrc1
+    } else if w0 >> 23 == 0b1_0111_1111 {
+        &[] // SOPP: no register
+    } else if w0 >> 28 == 0b1011 {
+        &[16] // SOPK: sdst
+    } else if w0 >> 30 == 0b10 {
+        &[0, 8, 16] // SOP2: ssrc0, ssrc1, sdst
+    } else {
+        return Err(format!("verbatim instruction `{text}`: not a scalar format the released assignment can re-encode"));
+    };
+    for &sh in fields {
+        let f = (w0 >> sh) & if sh == 16 { 0x7f } else { 0xff };
+        if f < 106 {
+            let n = *map.get(&f).ok_or_else(|| format!("verbatim instruction `{text}`: its words read / write s{f}, which is none of its declared operands' registers (released assignment)"))?;
+            let mask = if sh == 16 { 0x7fu32 } else { 0xff } << sh;
+            words[0] = (words[0] & !mask) | ((n << sh) & mask);
+        }
+    }
+    let w: Vec<String> = words.iter().map(|x| format!("{x:#010x}")).collect();
+    // the disassembly comment names the NEW registers (tools read it: the replica emulator)
+    let mut out = String::new();
+    let cs: Vec<char> = comment.chars().collect();
+    let mut k = 0usize;
+    while k < cs.len() {
+        let boundary = k == 0 || !(cs[k - 1].is_ascii_alphanumeric() || cs[k - 1] == '_');
+        if cs[k] == 's' && boundary {
+            // s<N> or s[<a>:<b>]
+            if k + 1 < cs.len() && cs[k + 1].is_ascii_digit() {
+                let mut e = k + 1;
+                while e < cs.len() && cs[e].is_ascii_digit() {
+                    e += 1;
+                }
+                let n: u32 = cs[k + 1..e].iter().collect::<String>().parse().unwrap_or(u32::MAX);
+                if e >= cs.len() || !(cs[e].is_ascii_alphanumeric() || cs[e] == '_') {
+                    out.push_str(&format!("s{}", map.get(&n).copied().unwrap_or(n)));
+                    k = e;
+                    continue;
+                }
+            } else if k + 1 < cs.len() && cs[k + 1] == '[' {
+                if let Some(close) = cs[k..].iter().position(|c| *c == ']') {
+                    let inner: String = cs[k + 2..k + close].iter().collect();
+                    if let Some((x, y)) = inner.split_once(':') {
+                        if let (Ok(x), Ok(y)) = (x.trim().parse::<u32>(), y.trim().parse::<u32>()) {
+                            let nx = map.get(&x).copied().unwrap_or(x);
+                            out.push_str(&format!("s[{}:{}]", nx, nx + (y - x)));
+                            k += close + 1;
+                            continue;
+                        }
+                    }
+                }
+            }
+        }
+        out.push(cs[k]);
+        k += 1;
+    }
+    Ok(format!(".long {} // {out} (registers re-encoded)", w.join(", ")))
 }
 
 fn a_raw_text(k: i64) -> Result<String, String> {
@@ -160,6 +252,21 @@ pub fn emit_kd(m: &MFunction, a: &Alloc, kd: &[(String, i64)]) -> Result<String,
     let kdv = |k: &str| kd.iter().rev().find(|x| x.0 == k).map(|x| x.1);
     let t = &amdgpu_target::gfx1250::GFX1250;
     RAW_TEXTS.with(|r| *r.borrow_mut() = m.reg_hints.raw_texts.clone());
+    RELEASED_PINS.with(|p| {
+        let mut p = p.borrow_mut();
+        p.clear();
+        if !m.reg_hints.released_pins_s.is_empty() {
+            let pins: std::collections::HashMap<u32, u32> = m.reg_hints.released_pins_s.iter().copied().collect();
+            for r in 0..m.vregs.len() as u32 {
+                // the vreg, or a view of a pinned tuple
+                let (root, off) = { let mut t = r; let mut o = 0u32; for _ in 0..16 { match m.alias.get(&t) { Some(&(u, k)) => { o += k as u32; t = u; } None => break } } (t, o) };
+                if let Some(&b) = pins.get(&r).or(pins.get(&root).map(|x| x)) {
+                    let base = if pins.contains_key(&r) { b } else { b + off };
+                    p.insert(r, (base, m.vreg_class(r).dwords() as u32));
+                }
+            }
+        }
+    });
     if crate::regalloc::agpr_count(m, a) > 0 {
         return Err(format!("{}: gfx1250 has no AGPRs (the allocation used some)", m.name));
     }
@@ -892,6 +999,8 @@ pub fn inst_lines(a: &Alloc, inst: &MInst) -> Result<Vec<String>, String> {
             let x = a_raw_text(inst.imm)?;
             if x.is_empty() {
                 vec![]
+            } else if RELEASED_PINS.with(|p| !p.borrow().is_empty()) {
+                vec![reencode_raw_salu(&x, a, inst)?]
             } else {
                 vec![x]
             }

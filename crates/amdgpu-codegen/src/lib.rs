@@ -25,6 +25,8 @@ pub mod lower_cf;
 pub mod cfg_thread;
 pub mod coalesce;
 pub mod mir_check;
+pub mod roles;
+pub mod lanes;
 pub mod exact;
 pub mod pass;
 pub mod target;
@@ -296,7 +298,7 @@ fn lower_and_allocate_inner(f: &amdgpu_dsl::Function, extra: &[&str], inner_star
     let mut base = base;
     if exact_free && rel::released(rel::REGS) {
         base.reg_hints.pins_v.clear();
-        base.reg_hints.pins_s.clear();
+        if std::env::var("AMDC_KEEP_SPINS").is_err() { base.reg_hints.released_pins_s = std::mem::take(&mut base.reg_hints.pins_s); }
     }
     // (opt-in, gfx1250: `AMDC_COALESCE=1` coalesces the vector copies before scheduling / allocation; MI450 node paired: correct, neutral to
     // -1 % (tools/mi450/coalesce_ab.sh), so not the default)

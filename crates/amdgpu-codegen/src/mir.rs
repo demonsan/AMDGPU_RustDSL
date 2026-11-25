@@ -970,6 +970,9 @@ pub struct RegHints {
     pub pins_s: Vec<(VReg, u32)>,
     /// exact mode: the texts of the verbatim instructions (`MOp::RawInst`, by its `imm`)
     pub raw_texts: Vec<String>,
+    /// exact mode with the register assignment released: the author's SGPR placements (the cleared `pins_s`), so the emitter can re-encode
+    /// the register fields of a verbatim scalar instruction for the allocator's registers
+    pub released_pins_s: Vec<(VReg, u32)>,
     /// exact mode: (block label, the author's layout key) of the blocks a `Stmt::LayoutKey` started
     pub layout_keys: Vec<(u32, u32)>,
     /// exact mode: the blocks ending in the author's own branch (`Stmt::Goto`): their branch is emitted even to the next block, and they are

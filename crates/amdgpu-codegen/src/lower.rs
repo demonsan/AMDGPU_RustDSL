@@ -65,6 +65,11 @@ pub fn phi_coalesce() -> bool {
     opt_on("phicoalesce") || std::env::var("AMDC_PHI_COALESCE").map_or(false, |v| v == "1")
 }
 
+/// Lane tuples (`lanes.rs`) for this lowering: an exact kernel whose register assignment is released, or the `lanetuples` token.
+fn lane_tuples_on(exact: bool) -> bool {
+    std::env::var("AMDC_LANES_OFF").is_err() && (opt_on("lanetuples") || (exact && crate::exact::release::released(crate::exact::release::REGS)))
+}
+
 pub fn opt_on(name: &str) -> bool {
     if let Some(v) = OVERRIDE.with(|o| o.borrow().clone()) {
         return v.iter().any(|x| x == name);
@@ -717,6 +722,11 @@ struct Lowerer {
     /// the words of a skipped descriptor as they were AT ITS DEFINITION (a word read from a loop variable, or from a register a loop variable
     /// owns, is copied there: a `set_var` between the definition and the chain must not change the descriptor)
     tdmsel_words: HashMap<ValueId, Vec<Src>>,
+    /// lane tuples (`lanes.rs`): the plan and the tuple register of each group (u32::MAX until first needed)
+    lanes: crate::lanes::LanePlan,
+    lane_tuple: Vec<VReg>,
+    /// the tuples of the `frag_cat`s of loads (created by their first load) and how many parts were produced in them
+    cat_tuple: HashMap<ValueId, (VReg, usize)>,
 }
 
 impl Lowerer {
@@ -849,6 +859,9 @@ impl Lowerer {
             tdmsel_ok: HashSet::new(),
             tdmsel_skip: HashSet::new(),
             tdmsel_words: HashMap::new(),
+            lanes: crate::lanes::LanePlan::default(),
+            lane_tuple: Vec::new(),
+            cat_tuple: HashMap::new(),
         }
     }
 
@@ -989,8 +1002,9 @@ impl Lowerer {
     }
 
     fn retarget_def(&mut self, r: VReg, tuple: VReg, off: u8, cls: RClass) -> bool {
-        // exact mode: a value keeps the instruction and the registers the author gave it (pinned copies vanish instead)
-        if self.exact {
+        // exact mode: a value keeps the instruction and the registers the author gave it (pinned copies vanish instead) - unless the
+        // register assignment is released
+        if self.exact && !crate::exact::release::released(crate::exact::release::REGS) {
             return false;
         }
         if self.mir.alias.contains_key(&r) || self.mir.vreg_class(r) != cls || cls.dwords() == 0 {
@@ -1091,13 +1105,41 @@ impl Lowerer {
                 _ if self.uvars.contains(var) => RClass::S1,
                 _ => RClass::V1,
             };
-            let r = self.new_vreg(class);
+            let r = match self.lanes.lane.get(var).copied() {
+                Some((g, k)) if class == RClass::V1 => {
+                    let tup = self.lane_group_reg(g);
+                    self.alias_vreg(tup, k, RClass::V1)
+                }
+                _ => self.new_vreg(class),
+            };
             if self.vars.len() <= var.0 as usize {
                 self.vars.resize(var.0 as usize + 1, u32::MAX);
             }
             self.vars[var.0 as usize] = r;
             // an `Undef` initial value: the variable's registers are written before they are read (no instruction)
             if matches!(init[i], Opnd::Val(v) if matches!(self.defs.get(&v), Some(Op::Undef { .. }))) {
+                // ... except an exact kernel's variable the author placed on a LAUNCH register (the preloaded kernarg words, the workgroup
+                // ids, v0 = the work-item ids): its initial value IS that register's launch content. With the register assignment released
+                // the variable moves, so it starts as a copy of the launch register.
+                if self.exact && crate::exact::release::released(crate::exact::release::REGS) {
+                    let pin = self.reg_plan.iter().find_map(|mk| match mk {
+                        amdgpu_dsl::RegMark::PinS { r: amdgpu_dsl::RegRef::Var(x), base } if x == var => Some((true, *base)),
+                        amdgpu_dsl::RegMark::PinV { r: amdgpu_dsl::RegRef::Var(x), base } if x == var => Some((false, *base)),
+                        _ => None,
+                    });
+                    match pin {
+                        Some((true, base)) if base < 25 && class.is_scalar() => {
+                            for k in 0..class.dwords() as u8 {
+                                let d = if class.dwords() == 1 { r } else { self.sub_alias(r, k, RClass::S1) };
+                                self.push(MInst::new(MOp::SReadPhys).def(d).imm(base as i64 + k as i64));
+                            }
+                        }
+                        Some((false, 0)) if class == RClass::V1 => {
+                            self.push(MInst::new(MOp::VReadPhys).def(r).imm(0));
+                        }
+                        _ => {}
+                    }
+                }
                 continue;
             }
             if class == RClass::S1 {
@@ -1232,6 +1274,30 @@ impl Lowerer {
             self.push(MInst::new(MOp::SWaitLgkm).imm(0).auto());
             self.pending_smem.clear();
             self.pending_lds.clear();
+        }
+    }
+
+    /// The tuple register of lane group `g` (created on first use).
+    fn lane_group_reg(&mut self, g: usize) -> VReg {
+        if self.lane_tuple[g] == u32::MAX {
+            let cls = match self.lanes.groups[g].len() {
+                2 => RClass::V2,
+                4 => RClass::V4,
+                8 => RClass::V8,
+                _ => RClass::V16,
+            };
+            self.lane_tuple[g] = self.new_vreg(cls);
+        }
+        self.lane_tuple[g]
+    }
+
+    fn lane_class(w: u8) -> RClass {
+        match w {
+            1 => RClass::V1,
+            2 => RClass::V2,
+            4 => RClass::V4,
+            8 => RClass::V8,
+            _ => RClass::V16,
         }
     }
 
@@ -2433,6 +2499,14 @@ impl Lowerer {
     /// Lowers the region tree: every node is handed to `lower_stmt` in program order, the structure markers of loops / ifs / tile
     /// regions at their boundaries (the handlers keep the label / snapshot stacks), so the emitted code is that of the linear walk.
     fn run(&mut self, f: &Function) -> Result<(), String> {
+        // lane tuples: the replica with its register assignment released (`AMDC_EXACT_RELEASE=regs`), or the `lanetuples` token
+        if lane_tuples_on(self.exact) {
+            self.lanes = crate::lanes::plan(f, &self.uvars);
+            self.lane_tuple = vec![u32::MAX; self.lanes.groups.len()];
+            if std::env::var("AMDC_LANES_DEBUG").is_ok() {
+                eprintln!("lane tuples: {} groups ({} variables), {} views ({} in view_copy), {} scatters, {} load-cat loads", self.lanes.groups.len(), self.lanes.lane.len(), self.lanes.views.len(), self.lanes.views.keys().filter(|v| self.view_copy.contains(v)).count(), self.lanes.scatter.len(), self.lanes.load_cat.len());
+            }
+        }
         if opt_on("tdmsel") && !self.exact && crate::target::cur().name == "gfx1250" {
             let (uv, _) = amdgpu_dsl::uniform_values(f);
             let uni = |o: &Opnd| match o {
@@ -2740,6 +2814,47 @@ impl Lowerer {
                 Stmt::Let { dst, op } => {
                     self.cur_origin = *dst;
                     self.lower_op(*dst, op)?;
+                    if let Some(&(cat, off)) = self.lanes.load_cat.get(dst) {
+                        if let Some(&r) = self.val.get(dst) {
+                            let cls = self.mir.vreg_class(r);
+                            let total: u8 = match self.defs.get(&cat) {
+                                Some(Op::FragCat { dwords, .. }) => *dwords,
+                                _ => 0,
+                            };
+                            let tcls = match total {
+                                4 => RClass::V4,
+                                8 => RClass::V8,
+                                _ => RClass::V16,
+                            };
+                            let tup = match self.cat_tuple.get(&cat) {
+                                Some(&(t0, _)) => t0,
+                                None => {
+                                    let t0 = self.new_vreg(tcls);
+                                    self.cat_tuple.insert(cat, (t0, 0));
+                                    t0
+                                }
+                            };
+                            if self.retarget_def(r, tup, off, cls) {
+                                let a = self.alias_vreg(tup, off, cls);
+                                self.val.insert(*dst, a);
+                                if let Some(e) = self.cat_tuple.get_mut(&cat) {
+                                    e.1 += 1;
+                                }
+                            }
+                        }
+                    }
+                    if let Some(&(g, o)) = self.lanes.scatter.get(dst) {
+                        if let Some(&r) = self.val.get(dst) {
+                            let cls = self.mir.vreg_class(r);
+                            let tup = self.lane_group_reg(g);
+                            let ok = self.retarget_def(r, tup, o, cls);
+                            if std::env::var("AMDC_LANES_DEBUG").is_ok() && !ok { eprintln!("scatter v{} -> group {g} lane {o}: retarget refused (r{r} {:?}, exclusive {}, alias {}, def {:?})", dst, cls, self.vreg_exclusive(r), self.mir.alias.contains_key(&r), self.mir.blocks[self.cur].insts.iter().rev().find(|i| i.dst == Some(r)).map(|i| i.op)); }
+                            if ok {
+                                let v = if o == 0 && cls == self.mir.vreg_class(tup) { tup } else { self.alias_vreg(tup, o, cls) };
+                                self.val.insert(*dst, v);
+                            }
+                        }
+                    }
                     if self.view_copy.contains(dst) {
                         // SSA semantics for a view of a loop variable used after the variable is written: snapshot it now
                         let r = *self.val.get(dst).ok_or("view not lowered")?;
@@ -2853,6 +2968,12 @@ impl Lowerer {
                 Stmt::SetVar { var, value } => {
                     let dst = self.vars[var.0 as usize];
                     let class = self.mir.vreg_class(dst);
+                    // (lane tuples: the value was produced in the variable's own register - nothing to copy, nothing to wait for)
+                    if let Opnd::Val(v) = value {
+                        if !self.lane_tuple.is_empty() && self.val.get(v) == Some(&dst) {
+                            return Ok(());
+                        }
+                    }
                     // a pointer (S2) / descriptor (S4) variable: dword moves (none when the value is pinned at the variable's registers)
                     if matches!(class, RClass::S2 | RClass::S4) {
                         let src = match value {
@@ -3558,6 +3679,8 @@ impl Lowerer {
                         inst = inst.srcreg(r);
                     }
                     let mut imm = (cpol.th as i64 & 7) | ((cpol.scope as i64 & 3) << 3) | ((cpol.nv as i64) << 5);
+                    // (a released register assignment: the author's words name the author's registers - encode the typed form instead)
+                    let raw = if crate::exact::release::released(crate::exact::release::REGS) { &None } else { raw };
                     if let Some(w) = raw {
                         imm |= RAW_TDM;
                         for x in w {
@@ -4280,6 +4403,18 @@ impl Lowerer {
                     _ => RClass::V8,
                 };
                 let d = self.sub_alias(f, *start, cls);
+                self.val.insert(dst, d);
+            }
+            Op::FragCat { .. } if self.lanes.cat_parts.get(&dst).map_or(false, |&(rep, n)| self.cat_tuple.get(&rep).map_or(false, |&(_, k)| k == n)) => {
+                // every part was loaded straight into the shared tuple
+                let rep = self.lanes.cat_parts[&dst].0;
+                let (tup, _) = self.cat_tuple[&rep];
+                self.val.insert(dst, tup);
+            }
+            Op::FragCat { .. } if self.lanes.views.contains_key(&dst) => {
+                let (g, k0, w) = self.lanes.views[&dst];
+                let tup = self.lane_group_reg(g);
+                let d = if k0 == 0 && w as usize == self.lanes.groups[g].len() { tup } else { self.alias_vreg(tup, k0, Self::lane_class(w)) };
                 self.val.insert(dst, d);
             }
             Op::FragCat { parts, .. } => {

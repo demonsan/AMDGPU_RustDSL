@@ -49,7 +49,28 @@ fn s_reserved() -> usize {
 }
 
 pub fn allocate(m: &MFunction) -> Result<Alloc, String> {
+    if std::env::var("AMDC_ROLE_DEBUG").is_ok() {
+        let (peak, at, blk) = pressure_profile(m);
+        eprintln!("precise VGPR pressure: peak {peak} dwords at position {at} (block {blk})");
+    }
     let a = allocate_any(m)?;
+    // (diagnostics) AMDC_ALLOC_DUMP=<file>: every instruction with its IR statement / value and the allocated registers
+    if let Ok(path) = std::env::var("AMDC_ALLOC_DUMP") {
+        let name = |r: VReg| -> String {
+            let c = m.vreg_class(r);
+            let p = a.phys.get(r as usize).copied().unwrap_or(u32::MAX);
+            format!("r{r}:{}{p}{}", if c.is_scalar() { "s" } else { "v" }, if c.dwords() > 1 { format!("+{}", c.dwords()) } else { String::new() })
+        };
+        let mut out = String::new();
+        for (bi, b) in m.blocks.iter().enumerate() {
+            out.push_str(&format!("block {bi} (label {})\n", b.label));
+            for (ii, i) in b.insts.iter().enumerate() {
+                let srcs: Vec<String> = i.srcs.iter().map(|s| match s { Src::Reg(r) => name(*r), other => format!("{other:?}") }).collect();
+                out.push_str(&format!("  {bi}.{ii} stmt={} val={} {:?} dst={} srcs=[{}] imm={}\n", i.stmt as i64 - 1, i.origin as i64, i.op, i.dst.map(name).unwrap_or_default(), srcs.join(", "), i.imm));
+            }
+        }
+        let _ = std::fs::write(path, out);
+    }
     if m.reg_hints.active() {
         crate::regplan::check(m, &a)?;
     }
@@ -740,7 +761,20 @@ fn allocate_policy_once(m: &MFunction, policy: Policy) -> Result<Alloc, String> 
     sregs.sort_by_key(|x| (x.0, x.1));
     let mut sactive: Vec<(usize, VReg, RClass)> = Vec::new();
     let mut max_s = 0usize;
-    for (s, e, r, c) in sregs {
+    let mut s_err: Option<String> = None;
+    // an exact kernel released to the allocator reads launch-time SGPRs (the workgroup ids after the preloaded kernarg words) where its
+    // author did, possibly late: every physical SGPR an `SReadPhys` reads stays out of the allocator's hands
+    let s_floor = if role_split_enabled(m) || m.exact {
+        let hi = m.blocks.iter().flat_map(|b| b.insts.iter()).filter(|i| i.op == MOp::SReadPhys).map(|i| i.imm as usize + 1).max().unwrap_or(0);
+        hi.max(s_reserved())
+    } else {
+        s_reserved()
+    };
+    if std::env::var("AMDC_ROLE_DEBUG").is_ok() { eprintln!("sgpr: reserved {} floor {}", s_reserved(), s_floor); }
+    for k in s_reserved()..s_floor.min(used_s.len()) {
+        used_s[k] = true;
+    }
+    for &(s, e, r, c) in &sregs {
         sactive.retain(|(ae, ar, ac)| {
             if *ae < s {
                 free_phys(&mut used_v, &mut used_s, phys[*ar as usize], *ac);
@@ -749,16 +783,60 @@ fn allocate_policy_once(m: &MFunction, policy: Policy) -> Result<Alloc, String> 
                 true
             }
         });
-        let slot = find_slot(&used_s, c, false).ok_or_else(|| {
-            format!(
-                "out of SGPRs allocating r{r} ({c:?}, live {}..{})",
-                s, e
-            )
-        })?;
+        let Some(slot) = find_slot(&used_s, c, false) else {
+            s_err = Some(format!("out of SGPRs allocating r{r} ({c:?}, live {}..{})", s, e));
+            break;
+        };
         phys[r as usize] = slot as u32;
         mark_used(&mut used_s, slot, c);
         max_s = max_s.max(slot + c.dwords() as usize);
         sactive.push((e, r, c));
+    }
+    if let Some(err) = s_err {
+        // role-split kernels (the replica released to the allocator): the hull of an SGPR value spans the code of every wave role; pack by
+        // the precise (role-split) live segments instead, first fit, the wide tuples first
+        if !(role_split_enabled(m) || m.exact) {
+            return Err(err);
+        }
+        if std::env::var("AMDC_ROLE_DEBUG").is_ok() { eprintln!("sgpr: segment fallback after: {err}"); }
+        let ssegs: Vec<Vec<(usize, usize)>> = if std::env::var("AMDC_SGPR_PLAIN").is_ok() { let per = precise_slot_segments_on(m, &idx_of, &succs, None); let mut out: Vec<Vec<(usize, usize)>> = vec![Vec::new(); m.vregs.len()]; for (s, sg) in per.into_iter().enumerate() { if s / 16 < out.len() { out[s / 16].extend(sg); } } for sg in out.iter_mut() { merge_segs(sg); } out } else if segs.iter().any(|x| !x.is_empty()) { segs.clone() } else { precise_segments(m, &idx_of, &succs) };
+        let mut order: Vec<(usize, usize, VReg, RClass)> = sregs.clone();
+        order.sort_by_key(|x| (std::cmp::Reverse(x.3.dwords()), x.0, x.1));
+        let mut occ: Vec<Vec<(usize, usize)>> = vec![Vec::new(); SGPR_COUNT()];
+        // the launch SGPRs above the reserved ones hold their launch values until the last `SReadPhys` that copies them
+        for (bi, b) in m.blocks.iter().enumerate() {
+            for (ii, i) in b.insts.iter().enumerate() {
+                if i.op == MOp::SReadPhys && (i.imm as usize) >= s_reserved() && (i.imm as usize) < SGPR_COUNT() {
+                    let at = idx_of[bi][ii];
+                    let o = &mut occ[i.imm as usize];
+                    match o.first_mut() {
+                        Some(x) => x.1 = x.1.max(at),
+                        None => o.push((0, at)),
+                    }
+                }
+            }
+        }
+        let overl = |a: &[(usize, usize)], b: &[(usize, usize)]| a.iter().any(|(x0, x1)| b.iter().any(|(y0, y1)| x0 <= y1 && y0 <= x1));
+        max_s = 0;
+        for (s, e, r, c) in order {
+            let w = c.dwords() as usize;
+            let my: Vec<(usize, usize)> = if ssegs[r as usize].is_empty() { vec![(s, e)] } else { ssegs[r as usize].clone() };
+            let mut i = s_reserved();
+            let slot = loop {
+                if i + w > SGPR_COUNT() {
+                    return Err(format!("{err}; and the segment packing: out of SGPRs allocating r{r} ({c:?})"));
+                }
+                if i % w == 0 && (0..w).all(|k| !overl(&occ[i + k], &my)) {
+                    break i;
+                }
+                i += 1;
+            };
+            for k in 0..w {
+                occ[slot + k].extend(my.iter().copied());
+            }
+            phys[r as usize] = slot as u32;
+            max_s = max_s.max(slot + w);
+        }
     }
 
     // AGPRs: a separate register file (one unified 512-register budget with the arch VGPRs). Explicit pins first, then first fit
@@ -1126,8 +1204,42 @@ fn merge_segs(segs: &mut Vec<(usize, usize)>) {
     *segs = merged;
 }
 
-/// Per register slot (canonical tuple * 16 + dword): the instruction-position segments in which that dword is live (merged).
+/// Role-split liveness (`roles::role_cfg`) for an exact kernel (the vendor replica released to the allocator) or with
+/// AMDC_ROLE_LIVENESS=1: the waves branch on their wave index, so a value of one role's code is not live inside another role's code.
+fn role_split_enabled(m: &MFunction) -> bool {
+    std::env::var("AMDC_ROLE_OFF").is_err() && (m.exact || std::env::var("AMDC_ROLE_LIVENESS").map_or(false, |v| v == "1"))
+}
+
+/// Per register slot (canonical tuple * 16 + dword): the instruction-position segments in which that dword is live (merged). With role-split
+/// liveness: the union over the wave roles of the segments of each role's own CFG (its feasible edges, its reachable blocks) - two values
+/// that are live at one position only in different roles' paths do not interfere there.
 fn precise_slot_segments(m: &MFunction, idx_of: &[Vec<usize>], succs: &[Vec<usize>]) -> Vec<Vec<(usize, usize)>> {
+    if role_split_enabled(m) {
+        if let Some(rc) = crate::roles::role_cfg(m, succs) {
+            if std::env::var("AMDC_ROLE_DEBUG").is_ok() {
+                eprintln!("role liveness: {} roles, {} branches decided, reachable blocks per role {:?}", rc.roles, rc.decided, rc.reach.iter().map(|r| r.iter().filter(|x| **x).count()).collect::<Vec<_>>());
+            }
+            let mut acc: Vec<Vec<(usize, usize)>> = Vec::new();
+            for r in 0..rc.roles {
+                let segs = precise_slot_segments_on(m, idx_of, &rc.succs[r], Some(&rc.reach[r]));
+                if acc.is_empty() {
+                    acc = segs;
+                } else {
+                    for (a, s) in acc.iter_mut().zip(segs) {
+                        a.extend(s);
+                    }
+                }
+            }
+            for segs in acc.iter_mut() {
+                merge_segs(segs);
+            }
+            return acc;
+        }
+    }
+    precise_slot_segments_on(m, idx_of, succs, None)
+}
+
+fn precise_slot_segments_on(m: &MFunction, idx_of: &[Vec<usize>], succs: &[Vec<usize>], reach: Option<&Vec<bool>>) -> Vec<Vec<(usize, usize)>> {
     use crate::sched::effects::{effects, Slot, SCC, VCC};
     let n = m.vregs.len();
     let nb = m.blocks.len();
@@ -1221,7 +1333,7 @@ fn precise_slot_segments(m: &MFunction, idx_of: &[Vec<usize>], succs: &[Vec<usiz
     let mut open: Vec<usize> = vec![usize::MAX; nslots];
     let mut touched: Vec<Slot> = Vec::new();
     for (bi, b) in m.blocks.iter().enumerate() {
-        if b.insts.is_empty() {
+        if b.insts.is_empty() || reach.map_or(false, |r| !r[bi]) {
             continue;
         }
         let first = idx_of[bi][0];
@@ -1480,6 +1592,13 @@ pub fn check_reaching(m: &MFunction, a: &Alloc) -> Vec<String> {
                 .collect()
         })
         .collect();
+    let role_succs: Vec<Vec<Vec<usize>>> = match role_split_enabled(m).then(|| crate::roles::role_cfg(m, &succs)).flatten() {
+        Some(rc) => rc.succs,
+        None => vec![succs.clone()],
+    };
+    let mut report: Vec<String> = Vec::new();
+    for rsuccs in &role_succs {
+    let before = report.len();
     let mut in_st: Vec<Option<St>> = vec![None; nb];
     in_st[0] = Some(vec![Vec::new(); np]);
     // worklist over the blocks whose entry state changed (the least fixed point is the same as the round-robin sweep's; a block is re-run only when its entry grew)
@@ -1501,7 +1620,7 @@ pub fn check_reaching(m: &MFunction, a: &Alloc) -> Vec<String> {
             st[pi].clear();
             st[pi].push((last, h));
         }
-        for &s in &succs[b] {
+        for &s in &rsuccs[b] {
             let mut changed = false;
             match &mut in_st[s] {
                 None => {
@@ -1534,7 +1653,6 @@ pub fn check_reaching(m: &MFunction, a: &Alloc) -> Vec<String> {
             }
         }
     }
-    let mut report = Vec::new();
     // where each slot is written (diagnostics: names the instructions behind a reported writer)
     let mut wloc: HashMap<Slot, Vec<(usize, usize, MOp)>> = HashMap::new();
     for (b, blk) in m.blocks.iter().enumerate() {
@@ -1579,6 +1697,11 @@ pub fn check_reaching(m: &MFunction, a: &Alloc) -> Vec<String> {
                 }
             }
         }
+    }
+    // (the same finding from several roles once)
+    let mut seen_r: std::collections::HashSet<String> = report[..before].iter().cloned().collect();
+    let tail: Vec<String> = report.drain(before..).filter(|x| seen_r.insert(x.clone())).collect();
+    report.extend(tail);
     }
     if let Ok(path) = std::env::var("AMDC_RA_DEBUG_FILE") {
         let _ = std::fs::write(path, report.join("\n"));
