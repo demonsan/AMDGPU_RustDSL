@@ -261,6 +261,11 @@ pub struct TdmF4Body {
 }
 
 impl TdmF4Body {
+    /// tensor operations a wave issues per stage: 1 with `op1` (the role's wave 0 the operand tile, wave 1 the scale tile), else 2 (operand + scale) in the role split, 4 without roles
+    pub fn ops_per_stage(&self) -> u8 {
+        if self.op1 && self.roles && !self.noscale { 1 } else if self.roles { 2 } else { 4 }
+    }
+
     fn lock_stamp(&mut self, b: &mut FnBuilder) {
         if self.stamps && self.steady {
             if let Some(t2) = self.st_t2.take() {
@@ -698,11 +703,11 @@ impl TdmF4Body {
                 let w: u8 = match (kind, j) {
                     (0, 0) => 1,
                     (0, 1) | (0, 2) => 0,
-                    (2, 3) => 2,
+                    (2, 3) => this.ops_per_stage(),
                     (4, 1) => 2,
                     (6, 0) | (5, 0) => 0,   // vlite: drain everything of this tile before the carried stage is issued (the tile protocol: only the carried stages and the epilogue stores may be outstanding at the end of the body)
                     (4, 2) | (4, 3) => 0,
-                    _ => 4,
+                    _ => 2 * this.ops_per_stage(),
                 };
                 if kind == 0 && j == 0 {
                     b.begin_if(Opnd::Val(this.first_tile.expect("first tile")));
@@ -1009,7 +1014,7 @@ impl PipeBody for TdmF4Body {
 
     fn stage_complete_keep(&mut self, b: &mut FnBuilder, _role: Role, _slot: &SlotIdx, keep: u8) {
         // tile 0 done, the `keep` later stages (this wave's tensor loads per stage each) still in flight
-        let per_stage = if self.roles { 2 } else { 4 };
+        let per_stage = self.ops_per_stage();
         b.wait_tensor(per_stage * keep);
         if self.xpipe {
             // the cluster rendezvous of stage 0 (every workgroup's copy has landed): the fragments of window 0 are read from it
@@ -1047,7 +1052,7 @@ impl PipeBody for TdmF4Body {
         // (the stamps of the lock path: the tensor wait = window end -> data landed; the barrier phase = from there to the next stage, i.e. the workgroup and the cluster barriers)
         if self.sh.cx * self.sh.cy > 1 && self.sh.lock && self.sh.split && self.steady {
             // the signal went out in the window (every wave had read its fragments); our tensor wait, every wave done (the workgroup barrier), then the cluster wait
-            b.wait_tensor(if self.sh.relax { (if self.roles { 2 } else { 4 }) * (self.depth - 2) } else { 0 });   // (relax: the stages after the next one stay in flight)
+            b.wait_tensor(if self.sh.relax { self.ops_per_stage() * (self.depth - 2) } else { 0 });   // (relax: the stages after the next one stay in flight)
             b.wait_lds(0);
             self.lock_stamp(b);
             b.barrier();
@@ -1056,7 +1061,7 @@ impl PipeBody for TdmF4Body {
         }
         if self.defer && self.steady && self.sh.lock {
             // relaxed: the stage of the next window has landed (the one just issued stays in flight); every wave done (the workgroup barrier); one wave signals the cluster barrier, the wait is in the next window
-            let per_stage = if self.roles { 2 } else { 4 };
+            let per_stage = self.ops_per_stage();
             b.wait_tensor(per_stage * (self.depth - 2));
             b.wait_lds(0);
             self.lock_stamp(b);
@@ -1087,7 +1092,7 @@ impl PipeBody for TdmF4Body {
         }
         if self.sh.cx * self.sh.cy > 1 && self.sh.lock {
             // our own tensor wait, every wave of the workgroup done (reads of the previous tile included: the barrier), then one wave signals the cluster barrier and all wait
-            b.wait_tensor(if self.sh.relax && self.steady { (if self.roles { 2 } else { 4 }) * (self.depth - 2) } else { 0 });   // (relax: the stages after the next one stay in flight)
+            b.wait_tensor(if self.sh.relax && self.steady { self.ops_per_stage() * (self.depth - 2) } else { 0 });   // (relax: the stages after the next one stay in flight)
             b.wait_lds(0);
             self.lock_stamp(b);
             b.barrier();
@@ -1099,7 +1104,7 @@ impl PipeBody for TdmF4Body {
         }
         // the four loads of a stage (A, B and the two scale tiles) are the only operations a stage leaves outstanding: with `relax` the loads of the stage just issued may stay in flight
         // `depth - 2` stages (the next tiles' 4 loads each) stay in flight; the wait completes the one the next window reads
-        let per_stage = if self.roles { 2 } else { 4 };   // tensor loads this wave issues per stage
+        let per_stage = self.ops_per_stage();   // tensor loads this wave issues per stage
         b.wait_tensor(if self.sh.relax && self.steady { per_stage * (self.depth - 2) } else { 0 });
         if self.stamps && self.steady {
             if let Some(t2) = self.st_t2.take() {
@@ -1467,7 +1472,7 @@ impl PipeBody for TdmF4Body {
                 // window 0: the stage 1 rendezvous the steady windows find done (a stage-1 landing wait, the workgroup barrier, the cluster signal and wait)
                 b.begin_if(first);
                 // (stages 1 .. slots - 2 of the tile are in flight behind stage 0: stage 1 has landed when at most slots - 3 stages remain)
-                b.wait_tensor((if self.roles { 2 } else { 4 }) * (self.depth - 3));
+                b.wait_tensor(self.ops_per_stage() * (self.depth - 3));
                 b.wait_lds(0);
                 b.barrier();
                 b.begin_if(Opnd::Val(self.leader));
@@ -1497,6 +1502,7 @@ impl PipeBody for TdmF4Body {
             };
             let xnowmma = self.xnowmma;
             let xnoload = self.xnoload;
+            let ops_stage = self.ops_per_stage();
             let wm = |b: &mut FnBuilder, i: i32, j: i32| {
                 if xnowmma {
                     return;
@@ -1507,7 +1513,7 @@ impl PipeBody for TdmF4Body {
             };
             // the workgroup barrier is SPLIT and hidden under the first WMMA group (8 WMMAs on the current set): our landing wait of stage t + 2 (the later stages stay in flight), every wave has completed its
             // reads of this window's fragments (`wait_lds`), the arrival; the first group of WMMAs; then the wait
-            b.wait_tensor((if roles { 2 } else { 4 }) * (depth - 3));
+            b.wait_tensor(ops_stage * (depth - 3));
             b.wait_lds(0);
             b.barrier_signal(-1);
             // the next window's fragments read stage t + 1 (confirmed by the previous generation): issued before the first WMMA group (they need neither barrier), group 0 hides the workgroup barrier
