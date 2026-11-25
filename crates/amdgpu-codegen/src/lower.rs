@@ -961,6 +961,10 @@ impl Lowerer {
                     self.mir.reg_hints.separate.push(g);
                 }
                 RegMark::Cap { region, vgprs, agprs } => self.mir.reg_hints.caps.push((region.clone(), *vgprs, *agprs)),
+                RegMark::Window { r, group } => match res(self, r) {
+                    Some(x) => self.mir.reg_hints.windows.push((x, *group)),
+                    None => unresolved.push(format!("{r:?}")),
+                },
                 RegMark::Ring { name, bufs } => {
                     let g = group(self, bufs, &mut unresolved);
                     self.mir.reg_hints.rings.push((name.clone(), g));
@@ -2514,6 +2518,10 @@ impl Lowerer {
     /// Lowers the region tree: every node is handed to `lower_stmt` in program order, the structure markers of loops / ifs / tile
     /// regions at their boundaries (the handlers keep the label / snapshot stacks), so the emitted code is that of the linear walk.
     fn run(&mut self, f: &Function) -> Result<(), String> {
+        // `wmmahold=N` (allocator rule for mode 2, regalloc.rs)
+        if let Some(n) = current_opts().iter().find_map(|t| t.strip_prefix("wmmahold=").and_then(|v| v.parse::<u32>().ok())) {
+            self.mir.reg_hints.wmma_hold = n;
+        }
         // lane tuples: the replica with its register assignment released (`AMDC_EXACT_RELEASE=regs`), or the `lanetuples` token
         if lane_tuples_on(self.exact) {
             self.lanes = crate::lanes::plan(f, &self.uvars);

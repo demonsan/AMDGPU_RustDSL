@@ -1776,6 +1776,10 @@ pub enum RegMark {
     Cap { region: String, vgprs: Option<u32>, agprs: Option<u32> },
     /// The `bufs.len()` register buffers of one fragment (double / triple buffering): pairwise separate, placement reported.
     Ring { name: String, bufs: Vec<RegRef> },
+    /// HARD (gfx1250): the tuple of `r` sits in VGPR group (256-register window) `group` = v[256 g .. 256 g + 255] - a loop-carried
+    /// fragment set kept in its own window has a reuse distance of a whole sub-step (the vendor's A0 / A1 / B0 / B1 windows) and its
+    /// instructions keep their `s_set_vgpr_msb` field. Honoured by the allocator (an error when it cannot be), checked after allocation.
+    Window { r: RegRef, group: u8 },
 }
 
 /// A node of the structured kernel body (region IR): straight-line statements and nested regions. Loops, ifs and tile / buffer
@@ -2817,6 +2821,12 @@ impl FnBuilder {
     #[track_caller]
     pub fn reg_share(&mut self, rs: &[RegRef]) {
         self.f.reg_plan.push(RegMark::Share(rs.to_vec()));
+    }
+    /// HARD (gfx1250): keep `r` (its whole tuple) in VGPR group `group` (0..3: the 256-register windows v[256 g ..]); see `RegMark::Window`.
+    #[track_caller]
+    pub fn reg_group(&mut self, r: RegRef, group: u8) {
+        assert!(group < 4, "reg_group: group {group} (0..3)");
+        self.f.reg_plan.push(RegMark::Window { r, group });
     }
     /// HARD: the members never share physical registers.
     #[track_caller]

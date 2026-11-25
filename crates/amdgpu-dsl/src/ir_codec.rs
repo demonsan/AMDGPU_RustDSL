@@ -1145,6 +1145,7 @@ impl FromIr for RegMark {
             "Separate" => { v.expect_tuple("Separate", 1)?; Ok(RegMark::Separate(FromIr::from_ir(v.item(0)?)?)) }
             "Cap" => { v.expect_struct("Cap")?; Ok(RegMark::Cap { region: FromIr::from_ir(v.field("region")?)?, vgprs: FromIr::from_ir(v.field("vgprs")?)?, agprs: FromIr::from_ir(v.field("agprs")?)? }) }
             "Ring" => { v.expect_struct("Ring")?; Ok(RegMark::Ring { name: FromIr::from_ir(v.field("name")?)?, bufs: FromIr::from_ir(v.field("bufs")?)? }) }
+            "Window" => { v.expect_struct("Window")?; Ok(RegMark::Window { r: FromIr::from_ir(v.field("r")?)?, group: FromIr::from_ir(v.field("group")?)? }) }
             other => Err(v.err(format!("unknown RegMark variant `{other}`"))),
         }
     }
@@ -1158,6 +1159,7 @@ impl IrIds for RegMark {
             RegMark::Separate(x0) => { IrIds::ids(&mut (*x0), fv, fr); }
             RegMark::Cap { region, vgprs, agprs } => { IrIds::ids(&mut (*region), fv, fr); IrIds::ids(&mut (*vgprs), fv, fr); IrIds::ids(&mut (*agprs), fv, fr); }
             RegMark::Ring { name, bufs } => { IrIds::ids(&mut (*name), fv, fr); IrIds::ids(&mut (*bufs), fv, fr); }
+            RegMark::Window { r, group } => { IrIds::ids(&mut (*r), fv, fr); IrIds::ids(&mut (*group), fv, fr); }
         }
     }
 }

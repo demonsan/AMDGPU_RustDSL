@@ -54,6 +54,14 @@ pub fn allocate(m: &MFunction) -> Result<Alloc, String> {
         eprintln!("precise VGPR pressure: peak {peak} dwords at position {at} (block {blk})");
     }
     let a = allocate_any(m)?;
+    // register groups (`RegMark::Window`): every member in its 256-register window
+    for &(r, g) in &m.reg_hints.windows {
+        let p = a.phys.get(r as usize).copied().unwrap_or(u32::MAX);
+        let w = m.vreg_class(r).dwords() as u32;
+        if p == u32::MAX || p / 256 != g as u32 || (p + w - 1) / 256 != g as u32 {
+            return Err(format!("register group: r{r} ({:?}) at v{p} is not in group {g} (v{}..v{})", m.vreg_class(r), 256 * g as u32, 256 * g as u32 + 255));
+        }
+    }
     // (diagnostics) AMDC_ALLOC_DUMP=<file>: every instruction with its IR statement / value and the allocated registers
     if let Ok(path) = std::env::var("AMDC_ALLOC_DUMP") {
         let name = |r: VReg| -> String {
@@ -93,8 +101,9 @@ fn allocate_any(m: &MFunction) -> Result<Alloc, String> {
 }
 
 fn allocate_any_default(m: &MFunction) -> Result<Alloc, String> {
-    // (the author's windows as hints live in the two-phase packing)
-    if !m.reg_hints.released_pins_v.is_empty() && std::env::var("AMDC_REL_WINDOWS").map_or(false, |v| v == "1" || v == "2") {
+    // (the author's windows as hints, the register groups and the matrix-source hold live in the two-phase packing)
+    let hold = m.reg_hints.wmma_hold > 0 || std::env::var("AMDC_WMMA_HOLD").is_ok();
+    if (!m.reg_hints.released_pins_v.is_empty() && std::env::var("AMDC_REL_WINDOWS").map_or(false, |v| v == "1" || v == "2")) || !m.reg_hints.windows.is_empty() || hold {
         return allocate_two_phase(m).and_then(|a| checked(m, a, "two-phase"));
     }
     if std::env::var("AMDC_RA_TRY_ALL").is_ok() {
@@ -407,6 +416,32 @@ fn allocate_policy_once(m: &MFunction, policy: Policy) -> Result<Alloc, String> 
     // tracked per register DWORD (the scheduler's effects model: lane writes, partial writers, in-place operands), so a
     // fragment built lane by lane stays live between its lane writes.
     let mut segs: Vec<Vec<(usize, usize)>> = if matches!(policy, Policy::TwoPhase) { precise_segments(m, &idx_of, &succs) } else { vec![Vec::new(); n] };
+    // (`wmmahold=N` / AMDC_WMMA_HOLD=N, mode 2) a matrix op's source registers stay occupied until N matrix ops of its block have issued after
+    // it: a load written into them sooner would need an `s_wait_alu va_vdst` drain of the matrix pipe
+    let hold_n: usize = std::env::var("AMDC_WMMA_HOLD").ok().and_then(|v| v.parse().ok()).unwrap_or(m.reg_hints.wmma_hold as usize);
+    if hold_n > 0 && matches!(policy, Policy::TwoPhase) {
+        let is_mm = |op: MOp| matches!(op, MOp::VWmmaScaleF32_32x16x128F4 | MOp::VWmmaScaleF32_32x16x128F4Z);
+        for (bi, b) in m.blocks.iter().enumerate() {
+            let mm: Vec<usize> = b.insts.iter().enumerate().filter(|(_, i)| is_mm(i.op)).map(|(k, _)| k).collect();
+            for (j, &ii) in mm.iter().enumerate() {
+                let at = idx_of[bi][ii];
+                let end_ii = mm.get(j + hold_n).copied().unwrap_or(b.insts.len().saturating_sub(1));
+                let end = idx_of[bi].get(end_ii).copied().unwrap_or(at);
+                for s in &b.insts[ii].srcs {
+                    if let Src::Reg(r) = s {
+                        let mut t0 = *r;
+                        while let Some(&(u, _)) = m.alias.get(&t0) {
+                            t0 = u;
+                        }
+                        if m.vreg_class(t0).is_vector() && !segs[t0 as usize].is_empty() {
+                            segs[t0 as usize].push((at, end));
+                            merge_segs(&mut segs[t0 as usize]);
+                        }
+                    }
+                }
+            }
+        }
+    }
     // (AMDC_WMMA_SRC_HOLD=K, mode 2) a matrix op reads its sources after issue: its source registers stay occupied K positions after the
     // read, so the allocator does not hand them to a value written right after (a load into a register an in-flight WMMA still reads
     // needs an s_wait_alu va_vdst in the relaxed mode)
@@ -539,6 +574,19 @@ fn allocate_policy_once(m: &MFunction, policy: Policy) -> Result<Alloc, String> 
         // (released exact kernel, AMDC_REL_WINDOWS=1) the author's VGPR window of each value as a placement hint: a value first searches
         // the window its author used, so consecutive instructions keep the author's s_set_vgpr_msb fields
         let rel_mode = std::env::var("AMDC_REL_WINDOWS").ok().and_then(|v| v.parse::<u32>().ok()).unwrap_or(0);
+        // the register groups by tuple root
+        let group_of: HashMap<VReg, u8> = m
+            .reg_hints
+            .windows
+            .iter()
+            .map(|&(r, g)| {
+                let mut t = r;
+                while let Some(&(u, _)) = m.alias.get(&t) {
+                    t = u;
+                }
+                (t, g)
+            })
+            .collect();
         // (the values LDS loads write: their tuple roots)
         let lds_defs: std::collections::HashSet<VReg> = m
             .blocks
@@ -598,6 +646,21 @@ fn allocate_policy_once(m: &MFunction, policy: Policy) -> Result<Alloc, String> 
             let lo = if width == 1 { V_RESERVED() } else { width };
             let forbid = plan.forbidden(r, s, e, &start, &end, &phys, m);
             let mut found = None;
+            // a register group (`RegMark::Window`, HARD): only inside its window
+            if let Some(&g) = group_of.get(&r) {
+                let (a0, a1) = ((256 * g as usize).max(lo), (256 * g as usize + 256).min(vgpr_count()));
+                let mut i = a0.div_ceil(width) * width;
+                while i + width <= a1 {
+                    if (0..width).all(|k| !forbid[i + k] && occ[i + k].iter().all(|(os, oe)| my_dw[k].iter().all(|(ms, me)| *oe < *ms || *me < *os))) {
+                        found = Some(i);
+                        break;
+                    }
+                    i += width;
+                }
+                if found.is_none() {
+                    return Err(format!("register group: r{r} ({c:?}, live {s}..{e}) does not fit in group {g} (v{}..v{})", 256 * g as usize, 256 * g as usize + 255));
+                }
+            }
             // the author's register, then the author's window first (hints), within the file limits
             if let Some(&b) = base_hint.get(&r) {
                 let topb = if low_only.contains(&r) { 256 } else { vgpr_count() };

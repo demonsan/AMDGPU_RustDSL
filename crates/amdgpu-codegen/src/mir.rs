@@ -970,6 +970,11 @@ pub struct RegHints {
     pub pins_s: Vec<(VReg, u32)>,
     /// exact mode: the texts of the verbatim instructions (`MOp::RawInst`, by its `imm`)
     pub raw_texts: Vec<String>,
+    /// `RegMark::Window`: (canonical vreg, VGPR group 0..3) - the tuple must sit in v[256 g .. 256 g + 255]
+    pub windows: Vec<(VReg, u8)>,
+    /// `wmmahold=N` (lowering token, relaxed mode 2): a matrix op's source registers stay unavailable to other values until N matrix ops
+    /// of the same block have issued after it (a load written into them sooner costs an `s_wait_alu va_vdst` drain). 0 = off
+    pub wmma_hold: u32,
     /// exact mode with the register assignment released: the author's SGPR placements (the cleared `pins_s`), so the emitter can re-encode
     /// the register fields of a verbatim scalar instruction for the allocator's registers
     pub released_pins_s: Vec<(VReg, u32)>,
