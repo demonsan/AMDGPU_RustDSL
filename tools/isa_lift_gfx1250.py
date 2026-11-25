@@ -154,7 +154,8 @@ def parse(path):
                 i += 2
                 continue
         if op == 'v_wmma_ld_scale_paired_b32' and i + 1 < len(recs) and recs[i + 1]['op'] == 'raw':
-            args, mods = decode_vop3px2(r, recs[i + 1], msb)
+            # the MSB state at this record by CFG dataflow (isa_parse_gfx1250.msb_states), not the layout-order one
+            args, mods = decode_vop3px2(r, recs[i + 1], r.get('msb_in', msb))
             op = 'v_wmma_scale_f32_32x16x128_f4'
             words += recs[i + 1]['words']
             i += 1
