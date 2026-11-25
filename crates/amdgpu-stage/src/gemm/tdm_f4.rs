@@ -151,6 +151,8 @@ pub struct TdmF4Body {
     /// 3-slot cluster lock (prototype): the next stage is issued in the MIDDLE of the window (after the first sub-step's WMMAs), after the cluster barrier wait; the window-end `stage_complete` only waits for the
     /// landed stage (relaxed), meets the workgroup and signals the cluster barrier (no wait): the skew of the 16 workgroups is absorbed by half a window instead of stalling every iteration
     pub defer: bool,
+    /// `jit<L>` (R-DS-SPREAD): the fragments of sub-step 0 of a window are loaded just in time, in the order the WMMAs consume them, L WMMAs ahead (no 40-load burst before WMMA 0): -1 = off
+    pub jit0: i32,
     pub pending: Option<(amdgpu_dsl::I32, SlotIdx, Role)>,
     /// per STATIC ring slot, the lane's fragment base addresses (slot base + lane offset) of the A, B, A-scale and B-scale rings, computed once before the loops: the window's `ds_load`s then address
     /// `base + immediate` with no VALU address arithmetic inside the WMMA loop (a VALU -> LDS address dependency costs an `s_wait_alu va_vdst` drain in expert scheduling mode 2)
@@ -1511,9 +1513,13 @@ impl PipeBody for TdmF4Body {
                 fb: (nfa + nsa_..nfa + nsa_ + nfb).map(|k| Opnd::Var(xv[k])).collect(),
                 sb: (nfa + nsa_ + nfb..xv.len()).map(|k| Opnd::Var(xv[k])).collect(),
             }
+        } else if self.jit0 >= 0 && self.sp3 && self.spread && !self.ahead2 && !self.nopf && !self.hoist && !noscale_c && wsc_v.is_none() {
+            // placeholders: every fragment is replaced by its loads before the first WMMA that reads it (the JIT loop below)
+            Frags { fa: vec![Opnd::I32(0); sh.tm as usize], sa: vec![Opnd::I32(0); sh.tm as usize], fb: vec![Opnd::I32(0); sh.tn as usize], sb: vec![Opnd::I32(0); if row1_c { (sh.tn / 2) as usize } else { sh.tn as usize }] }
         } else {
             load(b, 0)
         };
+        let jit_on = self.jit0 >= 0 && self.sp3 && self.spread && !self.ahead2 && !self.nopf && !self.hoist && !noscale_c && wsc_v.is_none() && !xbub;
         let mut scw_pre: Vec<(Vec<Opnd>, Vec<Opnd>)> = vec![(Vec::new(), Vec::new()); sh.ks as usize];
         if scw_c {
             for js in 1..sh.ks {
@@ -1609,7 +1615,43 @@ impl PipeBody for TdmF4Body {
             }
             let nw_total = order.len();
             let mut sp3_next = 0usize;
+            // jit: the items of sub-step 0 sorted by their first use in this order
+            let mut jit_items: Vec<(usize, u8, It)> = Vec::new();
+            let mut jit_next = 0usize;
+            let mut jit_pd = Pend { pa: vec![Vec::new(); sh.tm as usize], psa: Vec::new(), pb: vec![Vec::new(); sh.tn as usize], psb: Vec::new() };
+            if s == 0 && jit_on {
+                for it in items_for(0) {
+                    let (fu, rank) = match it {
+                        It::A(i, _, _) => (order.iter().position(|&(oi, _)| oi == i).unwrap_or(0), 0u8),
+                        It::Sa(i) => (order.iter().position(|&(oi, _)| oi == i).unwrap_or(0), 1u8),
+                        It::B(j, _) => (order.iter().position(|&(_, oj)| oj == j).unwrap_or(0), 2u8),
+                        It::Sb(p) => (order.iter().position(|&(_, oj)| if row1_c { oj / 2 == p } else { oj == p }).unwrap_or(0), 3u8),
+                    };
+                    jit_items.push((fu, rank, it));
+                }
+                jit_items.sort_by_key(|&(fu, rank, _)| (fu, rank));
+            }
+            let jit_look = self.jit0.max(0) as usize;
             for (wi, (i, j)) in order.into_iter().enumerate() {
+                while s == 0 && jit_on && jit_next < jit_items.len() && jit_items[jit_next].0 <= wi + jit_look {
+                    let it = jit_items[jit_next].2;
+                    emit_item(b, 0, it, &mut jit_pd);
+                    match it {
+                        It::A(ia, _, _) => {
+                            if jit_pd.pa[ia as usize].len() == 4 {
+                                cur.fa[ia as usize] = Opnd::Val(b.frag_cat(&jit_pd.pa[ia as usize]));
+                            }
+                        }
+                        It::B(jb, _) => {
+                            if jit_pd.pb[jb as usize].len() == 2 {
+                                cur.fb[jb as usize] = Opnd::Val(b.frag_cat(&jit_pd.pb[jb as usize]));
+                            }
+                        }
+                        It::Sa(ia) => cur.sa[ia as usize] = *jit_pd.psa.last().expect("sa"),
+                        It::Sb(pb_) => cur.sb[pb_ as usize] = *jit_pd.psb.last().expect("sb"),
+                    }
+                    jit_next += 1;
+                }
                 let acc = self.acc[(i * sh.tn + j) as usize];
                 let d = b.wmma_scaled(WmmaKind::ScaleF4_32x16x128, cur.fa[i as usize], cur.fb[j as usize], Some(Opnd::Var(acc)), WmmaScale { sa: cur.sa[i as usize], sb: cur.sb[if row1_c { (j / 2) as usize } else { j as usize }], b_row1: row1_c && j % 2 == 1 });
                 b.set_var(acc, Opnd::Val(d));
