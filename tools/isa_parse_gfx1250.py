@@ -209,6 +209,67 @@ def _targets(out):
     return tg
 
 
+def msb_states(out):
+    """The `s_set_vgpr_msb` state in force at each record, by dataflow over the CFG (not layout order): a block starts at the entry,
+    at a branch target and after a terminator; its entry state is the common exit state of its predecessors (fall-through and branch
+    sources), 0 at the kernel entry. Predecessors that disagree are an error if the block reads VGPRs before its own s_set_vgpr_msb.
+    Returns the per-record state list."""
+    tg = _targets(out)
+    starts = {0}
+    for i, r in enumerate(out):
+        if r['addr'] in tg:
+            starts.add(i)
+        if r['op'].startswith(('s_branch', 's_cbranch', 's_endpgm', 's_setpc')) and i + 1 < len(out):
+            starts.add(i + 1)
+    starts = sorted(starts)
+    bend = {s: (starts[k + 1] if k + 1 < len(starts) else len(out)) for k, s in enumerate(starts)}
+    at = {out[s]['addr']: s for s in starts}
+    succ = {}
+    for s in starts:
+        last = out[bend[s] - 1]
+        op = last['op']
+        nx = [bend[s]] if bend[s] < len(out) else []
+        if op.startswith('s_branch'):
+            k = last['words'][0] & 0xffff; k = k - 0x10000 if k >= 0x8000 else k
+            succ[s] = [at[last['addr'] + 4 + 4 * k]]
+        elif op.startswith('s_cbranch'):
+            k = last['words'][0] & 0xffff; k = k - 0x10000 if k >= 0x8000 else k
+            succ[s] = [at[last['addr'] + 4 + 4 * k]] + nx
+        elif op.startswith(('s_endpgm', 's_setpc')):
+            succ[s] = []
+        else:
+            succ[s] = nx
+    def exit_state(s, e):
+        for i in range(s, bend[s]):
+            if out[i]['op'] == 's_set_vgpr_msb':
+                e = out[i]['words'][0] & 0xff
+        return e
+    entry = {0: {0}}
+    work = [0]
+    while work:
+        s = work.pop()
+        ins = entry[s]
+        x = exit_state(s, next(iter(ins))) if len(ins) == 1 else None
+        outs = {x} if x is not None else ({exit_state(s, e) for e in ins})
+        for t in succ[s]:
+            old = entry.get(t, set())
+            new = old | outs
+            if new != old:
+                entry[t] = new; work.append(t)
+    st = [0] * len(out)
+    for s in starts:
+        ins = entry.get(s, {0})
+        cur = next(iter(ins)) if len(ins) == 1 else None
+        for i in range(s, bend[s]):
+            r = out[i]
+            if r['op'] == 's_set_vgpr_msb':
+                cur = r['words'][0] & 0xff
+            elif cur is None and not r.get('raw') and any(_vbase(a) is not None for a in r.get('args', [])):
+                raise SystemExit(f"{r['addr']:#x} {r['op']}: predecessors disagree on the s_set_vgpr_msb state {sorted(ins)} at this block")
+            st[i] = cur if cur is not None else 0
+    return st
+
+
 def fix_msb(out):
     """objdump tracks `s_set_vgpr_msb` in layout order but forgets it at a branch target: from a label to the next s_set_vgpr_msb it
     prints the ENCODED registers only. Rebuild their physical registers: the MSB state in layout order, and for each (mnemonic, operand
@@ -238,12 +299,17 @@ def fix_msb(out):
             if bank:
                 cand_ann[key] = cand_ann.get(key, {0, 1, 2, 3}) & fit
             zero[key] = zero.get(key, True) and bank == 0
-    s, tracked, fixed = 0, True, 0
-    for r in out:
+    # the state in force at each record follows the CFG (a block entered by a branch starts with its predecessors' state, not with the
+    # last s_set_vgpr_msb in layout order)
+    st = msb_states(out)
+    tracked, fixed = True, 0
+    for i, r in enumerate(out):
+        s = st[i]
+        r['msb_in'] = s
         if r['addr'] in tg:
             tracked = False
         if r['op'] == 's_set_vgpr_msb':
-            s, tracked = r['words'][0] & 0xff, True
+            tracked = True
             continue
         if s == 0 or r.get('raw') or 'enc_args' not in r:
             continue

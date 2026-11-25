@@ -23,7 +23,7 @@ for raw in open(path).read().split('\n'):
     s = code.strip()
     if s.startswith('.long'):
         words = [int(w, 0) for w in s[5:].split(',')]
-        c = com.strip().replace('(verbatim words)', '').strip()
+        c = re.sub(r'\((verbatim words|registers re-encoded)\)', '', com).strip()
         mn = c.split()[0] if c else ''
         if mn.startswith('tensor_'):
             w2 = words[2] if len(words) > 2 else 0
@@ -176,7 +176,7 @@ def run(wx, wy, wave):
                         f = f32(x[0]); r = 0 if f != f or f <= 0 else min(int(f), MASK)
                     elif mn == 'v_rcp_iflag_f32': f = f32(x[0]); r = u32f(1.0 / f if f else float('inf'))
                     elif mn == 'v_mul_f32_e32': r = u32f(f32(x[0]) * f32(x[1]))
-                    elif mn == 'v_cndmask_b32_e32': r = x[1] if (st['vcc'] & 1) else x[0]
+                    elif mn.startswith('v_cndmask_b32'): r = x[1] if ((rd(ops[3]) if len(ops) > 3 else st['vcc']) & 1) else x[0]
                 except (TypeError, OverflowError):
                     r = None
             v[int(d.group(1)) + 256 * ((msb[0] >> 6) & 3)] = r
