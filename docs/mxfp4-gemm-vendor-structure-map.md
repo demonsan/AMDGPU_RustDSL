@@ -194,3 +194,27 @@ Ruled out (each measured paired on one node, bit-exact, short legs; effect on nJ
 | one tensor operation per wave per stage (window and 4-slot loop) | worse (above) |
 
 Established: (1) the number of stages in flight is a very large cycle lever (replica: depth 3 / 2 / 1 = 247 k / 324 k / 384 k cycles at zero data), the shipped window sits at about depth 1.4 and the 4-slot loop, which has the vendor's depth, still needs 29 % more cycles than the vendor; (2) matrix-core data power is a separate term (all-zero data: -27 % time for the vendor, -19 % for the shipped kernel); (3) the instruction stream, register copies, waits, barriers, ring placement and the tensor-operation structure of the shipped kernels are within a few percent of the vendor's or worse when changed toward it, so the remaining difference is in what feeds the matrix core (the lane-to-LDS read pattern and the global layout of the operands), not in what the loop issues.
+
+### 10.10 The gap is the steady K loop: K scaling at zero data, register-window rename, lane-linear reads in the window kernel (MI450 node, docker, 2026-11-25)
+
+All-zero fp4 data (accounting only; the clock is ~1 GHz for every kernel, so time = cycles), 16384^2 x K, paired in one run:
+
+| kernel | K = 4096 (us) | K = 8192 | K = 16384 | slope per 4096 of K (us / k cycles) | intercept (us) |
+|---|---|---|---|---|---|
+| vendor BpreShuffle | 144.6 | 249.7 | 480.3 | 112 / 111 | 33 |
+| vendor ABpreShuffle | 135.6 | 225.7 | 427.6 | 97 / 94 | 38 |
+| 4-slot loop, tiled operands (`vfour`) | 172.5 | 304.5 | 565.2 | 131 / 135 | 42 |
+| shipped window kernel | 159.6 | 315.0 | 594.9 | 145 / 157 | 15 |
+
+The per-tile prologue + epilogue of the shipped kernel is twice as cheap as the vendor's; the whole difference is the steady loop: 41 % (vs BpreShuffle) to 67 % (vs ABpreShuffle) more cycles per K step at the same grid (16 x 16 workgroups, clusters 4 x 4), bytes and WMMA count.
+
+Further features moved toward the vendor, bit-exact, no effect on the loop:
+
+| experiment | result |
+|---|---|
+| replica with its registers renamed so that the A fragment set shares the window of the accumulators it feeds (msb switches 68 -> 117; control: msb re-planning only) | +0.2 % (control +0.1 %); zero data 246 us in all three |
+| window kernel with lane-linear (tile16) fragment reads (`pre3`, host BPRESHUF = 4, no row pad) | zero-data cycles +3 .. +8 %, random data +24 .. 25 % vs the vendor (shipped +19 %): slightly worse |
+| kernel descriptor: instruction prefetch size 255 (the vendor's rsrc3 = 0xff0; the shipped kernel has none), FP32 denormal mode 0 (the vendor's rsrc1) | +0.3 .. +1.1 % |
+| launch geometry | identical (grid 16 x 16, cluster 4 x 4, persistent) |
+
+What this leaves: no single instruction-stream, layout, structure or descriptor feature of the vendor's loop reproduces its cycle count when moved into ours, and none of them slows the vendor's loop when moved toward ours; the remaining difference is in the combination that the vendor's own instruction text realises (instruction order within the WMMA stream, register assignment and waits as decided by its compiler).
