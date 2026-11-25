@@ -151,6 +151,13 @@ pub struct TdmF4Body {
     /// 3-slot cluster lock (prototype): the next stage is issued in the MIDDLE of the window (after the first sub-step's WMMAs), after the cluster barrier wait; the window-end `stage_complete` only waits for the
     /// landed stage (relaxed), meets the workgroup and signals the cluster barrier (no wait): the skew of the 16 workgroups is absorbed by half a window instead of stalling every iteration
     pub defer: bool,
+    /// `op1`: ONE tensor operation per wave per stage (the vendor's arrangement): in a role arm the wave with `wsel == 0` loads the WHOLE operand tile, the other wave the WHOLE scale tile
+    /// (`tensor_load_by_wave`; with the `tdmsel` lowering token a select of the differing descriptor words and one load, no branch). The four full-tile group-1 descriptors and the per-wave origin
+    /// NEGATED offsets (wave slice rows x pitch) that turn a wave's origin into the role's tile origin.
+    pub op1: bool,
+    pub wsel: Opnd,
+    pub org_off: [ValueId; 4],
+    pub g1f: [Option<ValueId>; 4],
     /// `tdmq<N>` (R-TDM-QUIET): the steady window's stage (the TDM issue) goes out after WMMA N of sub-step 0 (a DS-quiet slot) instead of at the window start, next to the fragment burst: -1 = off
     pub tdmq: i32,
     pub pending_q: Option<(amdgpu_dsl::I32, SlotIdx, Role)>,
@@ -289,6 +296,7 @@ impl TdmF4Body {
             (true, Role::B) => (false, true),
             _ => (true, true),
         };
+        let op1_active = self.op1 && self.roles && !self.noscale && self.g1f.iter().all(|g| g.is_some());
         let key0 = &(if let Some((r, kk)) = self.krot {
             let kv = b.bind_i32(key0.clone());
             let s = b.add_i32(Opnd::Val(kv), Opnd::Val(r));
@@ -319,6 +327,34 @@ impl TdmF4Body {
             }
         };
         let wl = self.wl;
+        if op1_active {
+            // one tensor operation per wave: the wave of the role with `wsel == 0` the operand tile, the other the scale tile; whole tiles (the wave's origin minus its slice offset)
+            assert!(self.th_data == self.th_scale, "op1: one cache policy per stage");
+            let mut cp1 = amdgpu_dsl::TdmCpol::default();
+            cp1.th = self.th_data;
+            let (r_t, r_s, p_t, p_s, o_t, o_s, k_t, k_s, i_t, i_s) = if do_a {
+                (&ra, &rsa, self.pa, self.psa, self.a_org, self.sa_org, kb_a, ks, 0usize, 2usize)
+            } else {
+                (&rb, &rsb, self.pb, self.psb, self.b_org, self.sb_org, kb_b, ks, 1usize, 3usize)
+            };
+            let ot = b.add_i32(o_t, k_t);
+            let lt = lds(b, r_t);
+            let g0t = tdm_group0(b, p_t, ot, lt);
+            let os = b.add_i32(o_s, k_s);
+            let ls = lds(b, r_s);
+            let g0s = tdm_group0(b, p_s, os, ls);
+            let arms = [
+                amdgpu_dsl::TdmArm { tile: r_t.sh.name.clone(), slot: r_t.idx.slot, version: r_t.idx.gen, g0: Opnd::Val(g0t), g1: Opnd::Val(self.g1f[i_t].expect("g1")) },
+                amdgpu_dsl::TdmArm { tile: r_s.sh.name.clone(), slot: r_s.idx.slot, version: r_s.idx.gen, g0: Opnd::Val(g0s), g1: Opnd::Val(self.g1f[i_s].expect("g1")) },
+            ];
+            b.tensor_load_by_wave(self.wsel, &arms, cp1);
+            if let Some(t0) = stamp_t0 {
+                let t1 = cyc(b);
+                let d = b.bind_i32(ev(t1) - ev(t0));
+                add_to(b, self.stamp_vars[0], d);
+            }
+            return;
+        }
         let g0a = if do_a {
             let oa = b.add_i32(self.a_org, kb_a);
             let la = lds(b, &ra);

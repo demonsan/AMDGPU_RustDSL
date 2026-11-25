@@ -1263,9 +1263,12 @@ pub fn gemm_tdm_stage_f4_ring(name: &str, sh: F4Shape, coop: bool, grouped: bool
     let leader = b.bind_cond(ev(wid).eq(0));
     let rowa_w = b.mul_i32(wsl, Opnd::I32(rpa));
     let rowb_w = b.mul_i32(wsl, Opnd::I32(rpb));
+    // `_op1`: one tensor operation per wave: the origins are the role's WHOLE tile origins (no per-wave slice row offset)
+    let op1 = name.contains("_op1");
+    let (rowa_o, rowb_o) = if op1 { (b.c_i32(0), b.c_i32(0)) } else { (rowa_w, rowb_w) };
     let (org_a, org_b) = if ring.swap { (col0, row0) } else { (row0, col0) };   // the global row origin of the A / B operand tile
-    let row0w = b.add_i32(org_a, rowa_w);
-    let col0w = b.add_i32(org_b, rowb_w);
+    let row0w = b.add_i32(org_a, rowa_o);
+    let col0w = b.add_i32(org_b, rowb_o);
     let a_org = b.mul_i32(row0w, pitch);
     let b_org = b.mul_i32(col0w, pitch);
     let sa_org = b.mul_i32(row0w, ks);
@@ -1483,24 +1486,24 @@ pub fn gemm_tdm_stage_f4_ring(name: &str, sh: F4Shape, coop: bool, grouped: bool
         let col0n = coln.map(|c| b.mul_i32(c, Opnd::I32(tile_n)));
         if ring.swap {
             // swap: the B ring holds the A matrix (the tile row varies), the A ring keeps the tile column's B-matrix rows
-            let row0wn = b.add_i32(row0n, rowb_w);
+            let row0wn = b.add_i32(row0n, rowb_o);
             let b_n = b.mul_i32(row0wn, pitch);
             let sb_n = b.mul_i32(row0wn, ks);
             let (a_n, sa_n) = match col0n {
                 Some(c0) => {
-                    let c0w = b.add_i32(c0, rowa_w);
+                    let c0w = b.add_i32(c0, rowa_o);
                     (b.mul_i32(c0w, pitch), b.mul_i32(c0w, ks))
                 }
                 None => (a_org, sa_org),
             };
             Some([a_n, b_n, sa_n, sb_n])
         } else {
-            let row0wn = b.add_i32(row0n, rowa_w);
+            let row0wn = b.add_i32(row0n, rowa_o);
             let a_n = b.mul_i32(row0wn, pitch);
             let sa_n = b.mul_i32(row0wn, ks);
             let (b_n, sb_n) = match col0n {
                 Some(c0) => {
-                    let c0w = b.add_i32(c0, rowb_w);
+                    let c0w = b.add_i32(c0, rowb_o);
                     (b.mul_i32(c0w, pitch), b.mul_i32(c0w, ks))
                 }
                 None => (b_org, sb_org),
@@ -1538,8 +1541,32 @@ pub fn gemm_tdm_stage_f4_ring(name: &str, sh: F4Shape, coop: bool, grouped: bool
     }
 
     let ovl_ctx = ovl_vars.as_ref().map(|(hp, ptrs, prev)| amdgpu_stage::gemm::tdm_f4::Ovl { ptrs: ptrs.clone(), hp: *hp, prev: prev.clone(), groups: ring.ovl as i32 / 2, burst: ring.ovl_burst });
+    // `_op1`: one tensor operation per wave per stage: the whole operand tile on the role's wave 0, the whole scale tile on its wave 1 (full-tile group-1 descriptors; origins = the wave's origin minus its slice offset)
+    let g1f: [Option<ValueId>; 4] = if op1 {
+        assert!(ring.roles && !ring.pre3 && !ring.b_rowmajor && splitk == 0 && !hreq_a && !hreq_b, "op1: the role-split, row-major-ring, non-split-K kernels");
+        let (ga, gb_) = (
+            g1(&mut b, pa, a_org, 1, Opnd::I32(64 * sh.ks), rpa * 2, Opnd::Val(pitch), (64 * sh.ks) as u16, mask_row, rpad),
+            g1(&mut b, pb, b_org, 1, Opnd::I32(64 * sh.ks), rpb * 2, Opnd::Val(pitch), (64 * sh.ks) as u16, mask_col, rpad),
+        );
+        let (gsa, gsb) = if ring.scale_shuf {
+            let k4 = b.let_(Op::LshrI32(Opnd::Val(kk), Opnd::I32(2)));
+            (
+                g1(&mut b, psa, sa_org, 4, Opnd::I32(32 * sh.ks), rpa * 2 / 32, Opnd::Val(k4), (32 * sh.ks) as u16, mask_row, None),
+                g1(&mut b, psb, sb_org, 4, Opnd::I32(32 * sh.ks), rpb * 2 / 32, Opnd::Val(k4), (32 * sh.ks) as u16, mask_col, None),
+            )
+        } else {
+            (
+                g1(&mut b, psa, sa_org, 4, Opnd::I32(sh.ks), rpa * 2, Opnd::Val(k128), sh.ks as u16, mask_row, None),
+                g1(&mut b, psb, sb_org, 4, Opnd::I32(sh.ks), rpb * 2, Opnd::Val(k128), sh.ks as u16, mask_col, None),
+            )
+        };
+        [Some(ga), Some(gb_), Some(gsa), Some(gsb)]
+    } else {
+        [None; 4]
+    };
+    let org_off: [ValueId; 4] = [rowa_w; 4];   // (unused: the origins are already whole-tile)
     let mut emit = |b: &mut FnBuilder, role: Role| {
-        let mut body = TdmF4Body { sh, a: ra.clone(), b: rb.clone(), sa: rsa.clone(), sb: rsb.clone(), pa, pb, psa, psb, a_org, b_org, sa_org, sb_org, g1a, g1a_h, g1b_h, g1b, g1sa, g1sb, abase, bbase, sabase, sbbase, wl, acc: Vec::new(), steady: false, leader, depth: 3, roles: ring.roles, stamps: ring.stamps, nopf: ring.nopf, hoist: ring.hoist, nowin: ring.nowin, ahead2: ring.ahead2, defer: name.contains("_defer"), pending: None, dov: name.contains("_dov"), pre3: ring.pre3, pre3b: ring.pre3 && !ring.b_rowmajor, row1: ring.row1, xpipe: name.contains("_xpipe"), xbub: name.contains("_xbub"), spread: name.contains("_spread"), spread_ord: name.contains("_spreadord"), vloop: name.contains("_vloop"), vipf: name.contains("_vipf"), vnocarry2: name.contains("_vnocarry2"), sp3: name.contains("_sp3"), vfour: name.contains("_vfour"), vburst: name.contains("_vburst"), skew: name.contains("_skew"), tdmq: name.find("_tdmq").map(|p| name[p + 5..].chars().take_while(|c| c.is_ascii_digit()).collect::<String>().parse::<i32>().unwrap_or(16)).unwrap_or(-1), pending_q: None, jit0: name.find("_jit").map(|p| name[p + 4..].chars().take_while(|c| c.is_ascii_digit()).collect::<String>().parse::<i32>().unwrap_or(6)).unwrap_or(-1), scw: name.contains("_scw"), scf: name.contains("_scf"), abl_l: name.contains("_abll"), role_b: false, vlite: name.contains("_vlite"), rcarry: ring.rcarry, xnocopy: name.contains("_xnocopy"), xnowmma: name.contains("_xnowmma"), xnoload: name.contains("_xnoload"), xpair: name.contains("_xpipe2"), xpar: 2, xnext: Vec::new(), xvars: Vec::new(), noscale: name.contains("_noscale"), wsc: name.contains("_wsc"), krot: None, th_data: name_th(name).0, th_scale: name_th(name).1, wmma_order: if name.contains("_ord1") { 1 } else if name.contains("_ord2") { 2 } else if name.contains("_ord3") { 3 } else { 0 }, dov_stores: if name.contains("_bf16") { 128 / (if name.contains("_cw128") { 128 } else if name.contains("_cw64") { 64 } else { 32 }) } else { sh.tm }, first_win: None, slot_bases: Vec::new(), ovl: ovl_ctx.clone(), pc_c: pc, perm: ring.perm(), stamp_vars: Vec::new(), st_t1: None, st_t2: None, carry: ring.carry, first_tile: first_cond, next_orgs: carry_next, next_live: next_live_c, row_pad, scale_shuf: ring.scale_shuf };
+        let mut body = TdmF4Body { sh, a: ra.clone(), b: rb.clone(), sa: rsa.clone(), sb: rsb.clone(), pa, pb, psa, psb, a_org, b_org, sa_org, sb_org, g1a, g1a_h, g1b_h, g1b, g1sa, g1sb, abase, bbase, sabase, sbbase, wl, acc: Vec::new(), steady: false, leader, depth: 3, roles: ring.roles, stamps: ring.stamps, nopf: ring.nopf, hoist: ring.hoist, nowin: ring.nowin, ahead2: ring.ahead2, defer: name.contains("_defer"), op1, wsel: Opnd::Val(wsl), org_off, g1f, pending: None, dov: name.contains("_dov"), pre3: ring.pre3, pre3b: ring.pre3 && !ring.b_rowmajor, row1: ring.row1, xpipe: name.contains("_xpipe"), xbub: name.contains("_xbub"), spread: name.contains("_spread"), spread_ord: name.contains("_spreadord"), vloop: name.contains("_vloop"), vipf: name.contains("_vipf"), vnocarry2: name.contains("_vnocarry2"), sp3: name.contains("_sp3"), vfour: name.contains("_vfour"), vburst: name.contains("_vburst"), skew: name.contains("_skew"), tdmq: name.find("_tdmq").map(|p| name[p + 5..].chars().take_while(|c| c.is_ascii_digit()).collect::<String>().parse::<i32>().unwrap_or(16)).unwrap_or(-1), pending_q: None, jit0: name.find("_jit").map(|p| name[p + 4..].chars().take_while(|c| c.is_ascii_digit()).collect::<String>().parse::<i32>().unwrap_or(6)).unwrap_or(-1), scw: name.contains("_scw"), scf: name.contains("_scf"), abl_l: name.contains("_abll"), role_b: false, vlite: name.contains("_vlite"), rcarry: ring.rcarry, xnocopy: name.contains("_xnocopy"), xnowmma: name.contains("_xnowmma"), xnoload: name.contains("_xnoload"), xpair: name.contains("_xpipe2"), xpar: 2, xnext: Vec::new(), xvars: Vec::new(), noscale: name.contains("_noscale"), wsc: name.contains("_wsc"), krot: None, th_data: name_th(name).0, th_scale: name_th(name).1, wmma_order: if name.contains("_ord1") { 1 } else if name.contains("_ord2") { 2 } else if name.contains("_ord3") { 3 } else { 0 }, dov_stores: if name.contains("_bf16") { 128 / (if name.contains("_cw128") { 128 } else if name.contains("_cw64") { 64 } else { 32 }) } else { sh.tm }, first_win: None, slot_bases: Vec::new(), ovl: ovl_ctx.clone(), pc_c: pc, perm: ring.perm(), stamp_vars: Vec::new(), st_t1: None, st_t2: None, carry: ring.carry, first_tile: first_cond, next_orgs: carry_next, next_live: next_live_c, row_pad, scale_shuf: ring.scale_shuf };
         if name.contains("_krot") && clustered {
             // per-cluster K start: cid = (3 x cluster column + cluster row) & 3, rot = cid x (K / 2048) x 512 K elements (a whole number of 512-K slots below K)
             let (cxid, cyid) = cl_ids.expect("cluster ids");
@@ -2746,6 +2773,9 @@ for q in 0..8i32 {
     }
     if name.contains("_msbg") {
         f.lower_opts.push("msbgroup".to_string());   // group instructions by VGPR window: fewer s_set_vgpr_msb switches (gfx1250 msbgroup pass)
+    }
+    if name.contains("_op1") && !name.contains("_op1b") {
+        f.lower_opts.push("tdmsel".to_string());   // one tensor load per wave: the arm select is an if-conversion (s_cselect of the differing words), no branch
     }
     if name.contains("_mode2") {
         f.lower_opts.push("mode2".to_string());   // the relaxed scheduling mode 2 with the compiler's verified s_wait_alu waits (GV-1250-MODE2-WAIT)
