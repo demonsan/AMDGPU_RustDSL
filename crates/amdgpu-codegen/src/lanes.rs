@@ -162,8 +162,11 @@ pub fn plan(f: &Function, uvars: &HashSet<VarId>) -> LanePlan {
                 }
             };
             // every reader of the load is one of these frag_cats (each reads it once: the parts are distinct)
+            // (other readers: lane reads of the load - views of the same registers)
             let rs = readers.get(v).cloned().unwrap_or_default();
-            if items.iter().any(|(x, _)| x == v) || rs.iter().any(|&r| !matches!(&st[r], Stmt::Let { dst, .. } if cats.contains(dst))) || rs.len() != cats.len() {
+            let is_cat = |r: usize| matches!(&st[r], Stmt::Let { dst, .. } if cats.contains(dst));
+            let is_lane = |r: usize| matches!(&st[r], Stmt::Let { op: Op::Frag4Lane { frag: Opnd::Val(f0), .. } | Op::Frag2Lane { frag: Opnd::Val(f0), .. }, .. } if f0 == v);
+            if items.iter().any(|(x, _)| x == v) || rs.iter().any(|&r| !is_cat(r) && !is_lane(r)) || rs.iter().filter(|&&r| is_cat(r)).count() != cats.len() {
                 ok = false;
                 break;
             }

@@ -32,21 +32,26 @@ fn reencode_raw_salu(text: &str, a: &Alloc, inst: &MInst) -> Result<String, Stri
     };
     let ws = words_part.strip_prefix(".long").ok_or_else(|| format!("verbatim instruction `{text}`: not a .long"))?;
     let mut words: Vec<u32> = ws.split(',').map(|x| u32::from_str_radix(x.trim().trim_start_matches("0x"), 16).map_err(|e| format!("`{text}`: {e}"))).collect::<Result<_, _>>()?;
-    // author SGPR -> allocated SGPR, for the declared operands (dst and sources)
-    let mut map: std::collections::HashMap<u32, u32> = std::collections::HashMap::new();
-    let mut ops: Vec<u32> = inst.srcs.iter().filter_map(|s| if let Src::Reg(r) = s { Some(*r) } else { None }).collect();
-    if let Some(d) = inst.dst {
-        ops.push(d);
-    }
+    // author SGPR -> allocated SGPR, separately for the destination and the sources (an in-place author form - `s_max_i32 s26, s26, 0`,
+    // `s_cselect_b64 s[34:35], s[34:35], ..` - names one author register for two values the allocator may place apart)
+    let mut smap: std::collections::HashMap<u32, u32> = std::collections::HashMap::new();
+    let mut dmap: std::collections::HashMap<u32, u32> = std::collections::HashMap::new();
+    let srcs: Vec<u32> = inst.srcs.iter().filter_map(|s| if let Src::Reg(r) = s { Some(*r) } else { None }).collect();
     RELEASED_PINS.with(|p| {
         let p = p.borrow();
-        for r in &ops {
-            if let Some(&(base, w)) = p.get(r) {
-                let new = a.phys[*r as usize];
+        let mut add = |m: &mut std::collections::HashMap<u32, u32>, r: u32| {
+            if let Some(&(base, w)) = p.get(&r) {
+                let new = a.phys[r as usize];
                 for k in 0..w {
-                    map.insert(base + k, new + k);
+                    m.insert(base + k, new + k);
                 }
             }
+        };
+        for r in &srcs {
+            add(&mut smap, *r);
+        }
+        if let Some(d) = inst.dst {
+            add(&mut dmap, d);
         }
     });
     let w0 = words[0];
@@ -64,8 +69,12 @@ fn reencode_raw_salu(text: &str, a: &Alloc, inst: &MInst) -> Result<String, Stri
     } else {
         return Err(format!("verbatim instruction `{text}`: not a scalar format the released assignment can re-encode"));
     };
+    let has_dst = fields.contains(&16);
     for &sh in fields {
         let f = (w0 >> sh) & if sh == 16 { 0x7f } else { 0xff };
+        // (a destination field whose IR result is not a register - the instruction's value is its SCC, e.g. a borrow - stays on the
+        // author's choice: the register of the source the author named there, which dies here)
+        let map = if sh == 16 { if dmap.contains_key(&f) { &dmap } else { &smap } } else { &smap };
         if f < 106 {
             let n = *map.get(&f).ok_or_else(|| format!("verbatim instruction `{text}`: its words read / write s{f}, which is none of its declared operands' registers (released assignment)"))?;
             let mask = if sh == 16 { 0x7fu32 } else { 0xff } << sh;
@@ -77,7 +86,9 @@ fn reencode_raw_salu(text: &str, a: &Alloc, inst: &MInst) -> Result<String, Stri
     let mut out = String::new();
     let cs: Vec<char> = comment.chars().collect();
     let mut k = 0usize;
+    let mut nth_reg = 0usize;
     while k < cs.len() {
+        let pick = |n: u32| -> Option<u32> { if has_dst && nth_reg == 0 { dmap.get(&n).or(smap.get(&n)).copied() } else { smap.get(&n).copied() } };
         let boundary = k == 0 || !(cs[k - 1].is_ascii_alphanumeric() || cs[k - 1] == '_');
         if cs[k] == 's' && boundary {
             // s<N> or s[<a>:<b>]
@@ -88,7 +99,8 @@ fn reencode_raw_salu(text: &str, a: &Alloc, inst: &MInst) -> Result<String, Stri
                 }
                 let n: u32 = cs[k + 1..e].iter().collect::<String>().parse().unwrap_or(u32::MAX);
                 if e >= cs.len() || !(cs[e].is_ascii_alphanumeric() || cs[e] == '_') {
-                    out.push_str(&format!("s{}", map.get(&n).copied().unwrap_or(n)));
+                    out.push_str(&format!("s{}", pick(n).unwrap_or(n)));
+                    nth_reg += 1;
                     k = e;
                     continue;
                 }
@@ -97,8 +109,9 @@ fn reencode_raw_salu(text: &str, a: &Alloc, inst: &MInst) -> Result<String, Stri
                     let inner: String = cs[k + 2..k + close].iter().collect();
                     if let Some((x, y)) = inner.split_once(':') {
                         if let (Ok(x), Ok(y)) = (x.trim().parse::<u32>(), y.trim().parse::<u32>()) {
-                            let nx = map.get(&x).copied().unwrap_or(x);
+                            let nx = pick(x).unwrap_or(x);
                             out.push_str(&format!("s[{}:{}]", nx, nx + (y - x)));
+                            nth_reg += 1;
                             k += close + 1;
                             continue;
                         }
