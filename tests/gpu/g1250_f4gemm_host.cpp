@@ -103,8 +103,8 @@ int main(int argc, char** argv) {
     // data: A [M][K/2], B [N][K/2] packed fp4 (low nibble = even k); scales [rows][K/32] E8M0 near 2^0
     std::mt19937 rng(envi("SEED", 1));
     std::vector<uint8_t> A((size_t)M * K / 2), B((size_t)N * K / 2), SA((size_t)M * (K / 32)), SB((size_t)N * (K / 32));
-    for (auto& x : A) x = rng() & 0xFF;
-    for (auto& x : B) x = rng() & 0xFF;
+    for (auto& x : A) x = getenv("DATA_ZERO") ? 0 : (rng() & 0xFF);   // DATA_ZERO: energy accounting only (all fp4 bytes 0)
+    for (auto& x : B) x = getenv("DATA_ZERO") ? 0 : (rng() & 0xFF);
     for (auto& x : SA) x = 124 + rng() % 7;
     for (auto& x : SB) x = 124 + rng() % 7;
     // B preshuffle: 16 x 16 byte tiles transposed per tile ([tileN, tileK, n, k])

@@ -90,10 +90,11 @@ int main(int argc, char** argv) {
     std::mt19937 rng(getenv("SEED") ? atoi(getenv("SEED")) : 1);
     const size_t KB = K / 2, KS = K / 32;
     std::vector<uint8_t> A((size_t)M * KB), B((size_t)N * KB), SA((size_t)M * KS), SB((size_t)N * KS);
-    for (auto& x : A) x = (uint8_t)(rng() & 0xff);
-    for (auto& x : B) x = (uint8_t)(rng() & 0xff);
-    for (auto& x : SA) x = (uint8_t)(125 + rng() % 5);   // 2^-2 .. 2^2
-    for (auto& x : SB) x = (uint8_t)(125 + rng() % 5);
+    for (auto& x : A) x = getenv("DATA_ZERO") ? 0 : (uint8_t)(rng() & 0xff);
+    for (auto& x : B) x = getenv("DATA_ZERO") ? 0 : (uint8_t)(rng() & 0xff);
+    const int sc_lo = getenv("SCALE_LO") ? atoi(getenv("SCALE_LO")) : 125, sc_n = getenv("SCALE_N") ? atoi(getenv("SCALE_N")) : 5;   // E8M0 scale range (default 125 .. 129 = 2^-2 .. 2^2)
+    for (auto& x : SA) x = (uint8_t)(sc_lo + rng() % sc_n);
+    for (auto& x : SB) x = (uint8_t)(sc_lo + rng() % sc_n);
     // ONLY_K=lo,hi: zero every A element outside the K range [lo, hi) (a bisect aid: the output is nonzero only when the K tiles of that range reach the WMMA correctly)
     if (const char* ok = getenv("ONLY_K")) {
         int lo = 0, hi = K;
