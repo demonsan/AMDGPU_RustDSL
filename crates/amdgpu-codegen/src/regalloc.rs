@@ -163,6 +163,15 @@ fn low_window_values(m: &MFunction) -> std::collections::HashSet<VReg> {
                     s.insert(root(*r));
                 }
             }
+            // (experiment, AMDC_DS_STORE_LOW=1: DS-store address and data in v0..v255. Not needed: the shipped gfx1250 GEMMs store with
+            // address and data in different windows and are bit-exact, so the hardware applies separate MSBs as LLVM's table says)
+            if std::env::var("AMDC_DS_STORE_LOW").is_ok() && { let mn = crate::op_attrs::attrs(i.op).mnemonic; mn.starts_with("ds_store") || mn.starts_with("ds_write") } {
+                for r in i.srcs.iter().filter_map(|x| if let Src::Reg(r) = x { Some(*r) } else { None }) {
+                    if m.vreg_class(r).is_vector() {
+                        s.insert(root(r));
+                    }
+                }
+            }
             // DPP instructions (`v_mov_b32_dpp`, the cross-lane exchanges of a packing epilogue): the MSB table has no DPP forms, so their
             // registers stay in v0..v255 (no window switch needed)
             if crate::op_attrs::attrs(i.op).mnemonic.ends_with("_dpp") {

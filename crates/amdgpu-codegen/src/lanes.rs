@@ -162,8 +162,11 @@ pub fn plan(f: &Function, uvars: &HashSet<VarId>) -> LanePlan {
                 }
             };
             // every reader of the load is one of these frag_cats (each reads it once: the parts are distinct)
+            // (other readers: lane reads of the load - views of the same registers)
             let rs = readers.get(v).cloned().unwrap_or_default();
-            if items.iter().any(|(x, _)| x == v) || rs.iter().any(|&r| !matches!(&st[r], Stmt::Let { dst, .. } if cats.contains(dst))) || rs.len() != cats.len() {
+            let is_cat = |r: usize| matches!(&st[r], Stmt::Let { dst, .. } if cats.contains(dst));
+            let is_lane = |r: usize| matches!(&st[r], Stmt::Let { op: Op::Frag4Lane { frag: Opnd::Val(f0), .. } | Op::Frag2Lane { frag: Opnd::Val(f0), .. }, .. } if f0 == v);
+            if items.iter().any(|(x, _)| x == v) || rs.iter().any(|&r| !is_cat(r) && !is_lane(r)) || rs.iter().filter(|&&r| is_cat(r)).count() != cats.len() {
                 ok = false;
                 break;
             }
@@ -220,6 +223,10 @@ pub fn plan(f: &Function, uvars: &HashSet<VarId>) -> LanePlan {
         let mut last = xi;
         let mut ok = true;
         for &r in rs {
+            if w == 4 && matches!(&st[r], Stmt::Let { op: Op::FragCat { .. }, .. }) {
+                // read whole by a fragment assembly: handled below (the assembly becomes a view of the group when it can)
+                continue;
+            }
             let lv = match &st[r] {
                 Stmt::Let { dst, op: Op::Frag16Lane { frag: Opnd::Val(f0), index } } if *f0 == x && w == 16 => (*dst, *index),
                 Stmt::Let { dst, op: Op::Frag4Lane { frag: Opnd::Val(f0), index } } if *f0 == x && w == 4 => (*dst, *index),
@@ -281,8 +288,12 @@ pub fn plan(f: &Function, uvars: &HashSet<VarId>) -> LanePlan {
         }
         if !clash {
             p.scatter.insert(x, (g, o as u8));
-            // the accumulator chain behind x: `x = wmma(.., c = y)`, y a matrix op read only by x (in the same straight-line run): y is produced
-            // in the same lanes (the chain accumulates in place) when nothing else touches those lanes between y and x
+            // the accumulator chain behind x (matrix ops only): `x = wmma(.., c = y)`, y a matrix op read only by x (in the same
+            // straight-line run): y is produced in the same lanes
+            if w != 16 {
+                continue;
+            }
+            // (in the same lanes (the chain accumulates in place) when nothing else touches those lanes between y and x
             let mut cur = x;
             let mut cur_at = xi;
             loop {
@@ -300,6 +311,40 @@ pub fn plan(f: &Function, uvars: &HashSet<VarId>) -> LanePlan {
                 cur_at = yi;
             }
             let _ = cur;
+        }
+    }
+    // 5. fragment assemblies of loads scattered into consecutive lanes of one group: a view of the group, when nothing but those loads'
+    // own scatters writes the lanes between the assembly and its last reader (else: the loads still land in the group, the assembly copies)
+    let cats: Vec<ValueId> = p.cat_parts.keys().copied().collect();
+    for c in cats {
+        let Some(&ci) = def_at.get(&c) else { continue };
+        let Stmt::Let { op: Op::FragCat { parts, .. }, .. } = &st[ci] else { continue };
+        let ps: Vec<ValueId> = parts.iter().filter_map(|o| if let Opnd::Val(v) = o { Some(*v) } else { None }).collect();
+        let lanes: Vec<Option<(usize, u8)>> = ps.iter().map(|v| p.scatter.get(v).copied()).collect();
+        let ok_shape = lanes.iter().all(|l| l.is_some()) && {
+            let (g, o0) = lanes[0].unwrap();
+            lanes.iter().enumerate().all(|(j, l)| *l == Some((g, o0 + 4 * j as u8)))
+        };
+        let rs = readers.get(&c).cloned().unwrap_or_default();
+        let Some(&last) = rs.iter().max() else { continue };
+        if ok_shape && rs.iter().all(|&r| r > ci) && straight(ci, last) {
+            let (g, k0) = lanes[0].unwrap();
+            let w = 4 * ps.len() as u8;
+            let own_scatter = |j: usize| matches!(&st[j], Stmt::SetVar { value: Opnd::Val(v), .. } if matches!(def_at.get(v).map(|&d| &st[d]), Some(Stmt::Let { op: Op::Frag4Lane { frag: Opnd::Val(f0), .. }, .. }) if ps.contains(f0)));
+            if !(ci + 1..last).any(|j| !own_scatter(j) && lanes_of(&written_vars(&st[j]), g, k0, k0 + w)) {
+                p.views.insert(c, (g, k0, w));
+            }
+        }
+    }
+    // a load scattered into a group writes the group, not a shared assembly tuple
+    let scattered: Vec<ValueId> = p.load_cat.keys().copied().filter(|v| p.scatter.contains_key(v)).collect();
+    for v in scattered {
+        if let Some((rep_cat, _)) = p.load_cat.remove(&v) {
+            // its assemblies lose the shared tuple (they are views, or copy)
+            let cs: Vec<ValueId> = p.cat_parts.iter().filter(|(_, (r, _))| *r == rep_cat).map(|(c, _)| *c).collect();
+            for c in cs {
+                p.cat_parts.remove(&c);
+            }
         }
     }
     p
