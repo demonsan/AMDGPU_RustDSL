@@ -973,6 +973,9 @@ pub struct RegHints {
     /// exact mode with the register assignment released: the author's SGPR placements (the cleared `pins_s`), so the emitter can re-encode
     /// the register fields of a verbatim scalar instruction for the allocator's registers
     pub released_pins_s: Vec<(VReg, u32)>,
+    /// the same for the VGPR placements (the cleared `pins_v`): the allocator may take the author's VGPR WINDOW of a value as a hint
+    /// (`AMDC_REL_WINDOWS=1`)
+    pub released_pins_v: Vec<(VReg, u32)>,
     /// exact mode: (block label, the author's layout key) of the blocks a `Stmt::LayoutKey` started
     pub layout_keys: Vec<(u32, u32)>,
     /// exact mode: the blocks ending in the author's own branch (`Stmt::Goto`): their branch is emitted even to the next block, and they are

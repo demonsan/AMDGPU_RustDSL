@@ -93,6 +93,10 @@ fn allocate_any(m: &MFunction) -> Result<Alloc, String> {
 }
 
 fn allocate_any_default(m: &MFunction) -> Result<Alloc, String> {
+    // (the author's windows as hints live in the two-phase packing)
+    if !m.reg_hints.released_pins_v.is_empty() && std::env::var("AMDC_REL_WINDOWS").map_or(false, |v| v == "1") {
+        return allocate_two_phase(m).and_then(|a| checked(m, a, "two-phase"));
+    }
     if std::env::var("AMDC_RA_TRY_ALL").is_ok() {
         let show = |r: &Result<Alloc, String>| r.as_ref().map(|a| a.max_v.to_string()).unwrap_or_else(|e| e.chars().take(120).collect());
         eprintln!("RA-TRY {}: scan {} | scan-top {} | two-phase {}", m.name, show(&allocate_with(m, false)), show(&allocate_with(m, true)), show(&allocate_two_phase(m).and_then(|a| checked(m, a, "two-phase"))));
@@ -506,6 +510,29 @@ fn allocate_policy_once(m: &MFunction, policy: Policy) -> Result<Alloc, String> 
             // the values that must sit below v256 (the WMMA scale operands) before the tuples, which would otherwise fill the low window
             order.sort_by_key(|x| (plan.pin(x.2).is_none(), !low_only.contains(&x.2), std::cmp::Reverse(x.3.dwords()), std::cmp::Reverse(seg_len(x.2)), x.0));
         }
+        // (released exact kernel, AMDC_REL_WINDOWS=1) the author's VGPR window of each value as a placement hint: a value first searches
+        // the window its author used, so consecutive instructions keep the author's s_set_vgpr_msb fields
+        let win_hint: HashMap<VReg, usize> = if std::env::var("AMDC_REL_WINDOWS").map_or(false, |v| v == "1") {
+            let mut votes: HashMap<VReg, HashMap<usize, usize>> = HashMap::new();
+            for &(r, base) in &m.reg_hints.released_pins_v {
+                let (mut t, mut off) = (r, 0u32);
+                for _ in 0..16 {
+                    match m.alias.get(&t) {
+                        Some(&(u, k)) => {
+                            off += k as u32;
+                            t = u;
+                        }
+                        None => break,
+                    }
+                }
+                if base >= off {
+                    *votes.entry(t).or_default().entry(((base - off) / 256) as usize).or_default() += 1;
+                }
+            }
+            votes.into_iter().map(|(t, v)| (t, v.into_iter().max_by_key(|x| x.1).map(|x| x.0).unwrap_or(0))).collect()
+        } else {
+            HashMap::new()
+        };
         for (s, e, r, c) in order {
             let my: Vec<(usize, usize)> = if segs[r as usize].is_empty() { vec![(s, e)] } else { segs[r as usize].clone() };
             let width = c.dwords() as usize;
@@ -519,12 +546,24 @@ fn allocate_policy_once(m: &MFunction, policy: Policy) -> Result<Alloc, String> 
             let lo = if width == 1 { V_RESERVED() } else { width };
             let forbid = plan.forbidden(r, s, e, &start, &end, &phys, m);
             let mut found = None;
+            // the author's window first (hint), within the file limits
+            if let Some(&w) = win_hint.get(&r) {
+                let (a0, a1) = ((256 * w).max(lo), (256 * w + 256).min(if low_only.contains(&r) { 256 } else { vgpr_count() }));
+                let mut i = a0.div_ceil(width) * width;
+                while i + width <= a1 {
+                    if plan.pin(r).is_none() && (0..width).all(|k| !forbid[i + k] && occ[i + k].iter().all(|(os, oe)| my_dw[k].iter().all(|(ms, me)| *oe < *ms || *me < *os))) {
+                        found = Some(i);
+                        break;
+                    }
+                    i += width;
+                }
+            }
             // gfx1250: v0..v255-only values search below 256; under the retry, wide tuples search above v255 first
             let top = if low_only.contains(&r) { 256.min(vgpr_count()) } else { vgpr_count() };
             let high = wide_high && acc.contains(&r) && !low_only.contains(&r);
             let mut i = if high { 256 } else { lo };
             let mut wrapped = !high;
-            loop {
+            while found.is_none() {
                 if i + width > top {
                     if wrapped {
                         break;
