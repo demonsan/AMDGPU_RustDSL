@@ -1,0 +1,3 @@
+# payload wrapper: register-window rename mutants
+export ENERGY_AB_CONF=tools/mi450/energy_ab_vr.conf
+exec bash "$SRC/tools/mi450/energy_ab.sh"
