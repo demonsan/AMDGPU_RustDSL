@@ -278,3 +278,63 @@ fn a_role_wave_issuing_its_partners_operand_is_rejected() {
         assert!(e.contains("GV-TILE") || e.contains("GV-1250-TDM-DESC"), "{e}");
     }
 }
+/// Multicast arms in a 4-workgroup cluster: every arm a row multicast (mask `3 << (2 y)`, the workgroups with the same y) whose request
+/// must be the same in the whole row. `per_x_arm`: arm 2's request depends on the workgroup's x - the partners named by its mask would
+/// issue different requests for wave 2's operand (the rendezvous never completes).
+fn mcast_kernel(per_x_arm: Option<usize>, token: bool) -> Function {
+    let mut b = FnBuilder::new("tdm_by_wave_mcast", 32 * WAVES as u32);
+    b.arg("src", DType::Ptr, 0, 8);
+    b.arg_tensor("src", Ext::c(1 << 20));
+    b.lds(4 * 2048);
+    for k in 0..WAVES {
+        b.lds_tile(&format!("t{k}"), (k * 2048) as i64, 2048);
+    }
+    if token {
+        b.lower_opts(&["tdmsel"]);
+    }
+    let ps = b.let_(Op::KernargPtr { offset: 0 });
+    let tid = b.let_(Op::WorkitemId);
+    let w5 = b.let_(Op::LshrI32(Opnd::Val(tid), Opnd::I32(5)));
+    let wid = b.let_(Op::ReadFirstLane(Opnd::Val(w5)));
+    let t6 = b.let_(Op::ReadTtmp { idx: 6 });
+    let wx = b.let_(Op::AndI32(Opnd::Val(t6), Opnd::I32(15)));
+    let t4 = b.let_(Op::LshrI32(Opnd::Val(t6), Opnd::I32(4)));
+    let wy = b.let_(Op::AndI32(Opnd::Val(t4), Opnd::I32(15)));
+    let sh = b.let_(Op::MulI32(Opnd::Val(wy), Opnd::I32(2)));
+    let bits = b.let_(Op::ShlI32(Opnd::I32(3), Opnd::Val(sh)));
+    let mask = b.let_(Op::AndI32(Opnd::Val(bits), Opnd::I32(0xffff)));
+    let tile = TensorTile { data_size: 4, tensor_dim: [Opnd::I32(512), Opnd::I32(1)], stride0: Opnd::I32(512), tile: [512, 1], pad: None, wg_mask: 0 };
+    let mut arms: Vec<TdmArm> = Vec::new();
+    for k in 0..WAVES {
+        // the row's own tile k (a function of y and the arm), or - the mutation - a per-x tile for one arm
+        let axis = if per_x_arm == Some(k as usize) { wx } else { wy };
+        let r = b.let_(Op::ShlI32(Opnd::Val(axis), Opnd::I32(13)));
+        let off = b.let_(Op::AddI32(Opnd::Val(r), Opnd::I32(k * 2048)));
+        let (g0, g1) = b.tensor_desc_2d_m(&tile, Opnd::Val(ps), Opnd::Val(off), Opnd::I32(k * 2048), Some(Opnd::Val(mask)));
+        arms.push(TdmArm { tile: format!("t{k}"), slot: Opnd::I32(0), version: Opnd::I32(0), g0: Opnd::Val(g0), g1: Opnd::Val(g1) });
+    }
+    b.tensor_load_by_wave(Opnd::Val(wid), &arms, TdmCpol::default());
+    b.wait_tensor(0);
+    b.barrier();
+    let mut f = b.finish();
+    f.kd.push(("cluster_dims".into(), 4));
+    f
+}
+
+#[test]
+fn row_multicast_arms_with_the_rows_own_requests_compile() {
+    for token in [false, true] {
+        amdgpu_codegen::compile_target(&mcast_kernel(None, token), "gfx1250").unwrap_or_else(|e| panic!("tdmsel {token}: {e}"));
+    }
+}
+
+#[test]
+fn an_arm_whose_multicast_request_differs_across_partners_is_rejected() {
+    for token in [false, true] {
+        let e = amdgpu_codegen::compile_target(&mcast_kernel(Some(2), token), "gfx1250").err().expect("compiled");
+        assert!(e.contains("GV-1250-MCAST-REQ"), "{e}");
+    }
+    // the rule names the arm: the finding is about wave 2's load only
+    let v = amdgpu_codegen::gpu_verify_1250::verify_ir(&mcast_kernel(Some(2), false));
+    assert_eq!(v.iter().filter(|x| x.rule == "GV-1250-MCAST-REQ").count(), 1, "{v:?}");
+}
