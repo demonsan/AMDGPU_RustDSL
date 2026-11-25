@@ -57,6 +57,14 @@ pub fn lower_with_extra(f: &Function, extra: &[&str]) -> Result<MFunction, Strin
     with_opts(&refs, || lower(f))
 }
 
+/// `phicoalesce` (opt-in: the lowering token, or AMDC_PHI_COALESCE=1 for A/B runs): `set_var(var, x)` of a V1 / V2 / V16 variable where
+/// `x` is a single-use load (or a `frag_cat` of loads) of the current block writes the variable's registers in place (the copy at the
+/// loop back edge disappears) when nothing reads or writes the variable after the first of those loads - the existing in-place reload
+/// check, extended from V4 / V8 fragments.
+pub fn phi_coalesce() -> bool {
+    opt_on("phicoalesce") || std::env::var("AMDC_PHI_COALESCE").map_or(false, |v| v == "1")
+}
+
 pub fn opt_on(name: &str) -> bool {
     if let Some(v) = OVERRIDE.with(|o| o.borrow().clone()) {
         return v.iter().any(|x| x == name);
@@ -1246,6 +1254,10 @@ impl Lowerer {
             Some(Op::LoadLdsB128x2 { .. }) => (RClass::V8, 2usize),
             // global / buffer loads, and in-place concatenations of loads (`frag_cat` / `cat_frag4`: the loads already write the halves)
             Some(Op::FragCat { .. }) | Some(Op::LoadGlobalB128 { .. }) | Some(Op::BufferLoadN { .. }) | Some(Op::LoadGlobalN { .. }) => {
+                return self.try_coalesce_load_reload(v, dst);
+            }
+            // (`phicoalesce`: a single scalar-width LDS read, e.g. a scale dword)
+            Some(Op::LoadLdsB32 { .. }) | Some(Op::LoadLdsB64 { .. }) | Some(Op::LoadLdsN { .. }) if phi_coalesce() => {
                 return self.try_coalesce_load_reload(v, dst);
             }
             _ => return false,
@@ -2655,7 +2667,10 @@ impl Lowerer {
                     }
                     // in-place reload: set_var(var, load_lds(..)) where the load is the value's only use and nothing reads the variable after the load
                     // was issued - the ds_read writes the variable's own registers (no copy, no second fragment; the AGPR pipelining pattern)
-                    if matches!(class, RClass::V4 | RClass::V8) {
+                    // (`phicoalesce`, opt-in token or AMDC_PHI_COALESCE=1: also a V1 / V2 / V16 variable, e.g. the loop-carried fragment sets of the
+                    // vendor-shaped loop, loaded at the last step of a back edge by `frag_cat`s of LDS reads: the reads write the variable's registers,
+                    // no copy at the back edge; the same check: nothing reads or writes the variable after the first of those reads)
+                    if matches!(class, RClass::V4 | RClass::V8) || (phi_coalesce() && matches!(class, RClass::V1 | RClass::V2 | RClass::V16)) {
                         if let Opnd::Val(v) = value {
                             if self.use_counts.get(v).copied() == Some(1) && self.try_coalesce_lds_reload(*v, dst) {
                                 return Ok(());
