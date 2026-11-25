@@ -50,6 +50,9 @@ the public ROCm profilers (`rocprofv3`, `rocprof-compute`) inside the pinned con
   **60 s of pass time in any 15-minute window**; a pass that ends with a non-zero status (kill, hang, error) leaves an anomaly marker that
   refuses every later pass until a person has checked the node and removed it.
 - Only per-dispatch counter passes and kernel traces; no streaming / thread-trace modes from these scripts.
+- A node configured `"nopmc": true` in the local node file (`tools/mi450/nodes.example.json` documents the field) allows no PMC at all:
+  `mi450-exec.ps1` exports `MX_NOPMC=1` and refuses payloads that call a counter tool directly or override it; `pmc_run.sh` (counter
+  passes and `list`), `rpc_run.sh profile` and `pmc_guard.sh` refuse. Kernel traces (no counters) stay allowed, under the same limits.
 - Sustained energy runs (`tools/mi450/energy_ab.sh`) are capped the same way: at most 2 s per run, at most 2 rounds, at least 10 s
   cool-down between legs, about 60 s of GPU-busy time per payload.
 - On some nodes the driver script refuses device-metric queries (`amd-smi` / `rocm-smi` metric calls) inside payloads (only a bounded

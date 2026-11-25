@@ -16,6 +16,7 @@
                                          },
                                  "lock":  "\u003cGPU lock command, {gpu} = the GPU index; empty for none\u003e",
                                  "nosmi":  false,
+                                 "nopmc":  false,
                                  "docker":  false,
                                  "image":  "\u003cdocker image with ROCm + amdclang++\u003e",
                                  "mount":  "\u003chost directory mounted at the same path in the container\u003e",

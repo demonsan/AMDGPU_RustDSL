@@ -37,9 +37,11 @@ esac
 [ "$WHAT" = list ] || [ -n "$APP" ] || { echo "pmc_run: no application"; exit 2; }
 # PMC passes run only as SHORT runs (high-power kernels can trigger system-instability hangs, especially with PMC): a pass timeout of at
 # most 30 s, a cool-down between passes, a small GPU-busy budget, stop after any anomaly (tools/mi450/pmc_guard.sh)
+# a `nopmc` node (MX_NOPMC=1): no counter pass and no counter listing; kernel traces (no counters) stay allowed
+if [ "${MX_NOPMC:-0}" = 1 ] && [ "$WHAT" != trace ]; then echo "pmc_run: REFUSED - PMC is not allowed on this node (node configuration: nopmc)"; exit 3; fi
 if [ "$WHAT" != list ]; then
   [ "$PASS_TIMEOUT" -gt 30 ] && { echo "pmc_run: PASS_TIMEOUT=$PASS_TIMEOUT capped to 30 s (short PMC runs only)"; PASS_TIMEOUT=30; }
-  bash "$(dirname "$0")/pmc_guard.sh" check "$PMC_ROOT" || { echo "pmc_run: (pass not run)"; exit 3; }
+  PMC_KIND=$([ "$WHAT" = trace ] && echo trace || echo counters) bash "$(dirname "$0")/pmc_guard.sh" check "$PMC_ROOT" || { echo "pmc_run: (pass not run)"; exit 3; }
 fi
 T_START=$(date +%s)
 echo "pmc_run: tag=$TAG gpu=$GPU pass=$(basename "$P") what='$WHAT'"

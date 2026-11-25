@@ -40,6 +40,7 @@ case "$WHAT" in
   *) echo "rpc_run: unknown mode '$WHAT'"; exit 2 ;;
 esac
 [ "$#" -ge 1 ] || { echo "rpc_run: no application"; exit 2; }
+[ "${MX_NOPMC:-0}" = 1 ] && { echo "rpc_run: REFUSED - PMC is not allowed on this node (node configuration: nopmc)"; exit 3; }
 # profiles run only as SHORT runs (high-power kernels can trigger system-instability hangs, especially with PMC): the whole profile (all its
 # passes) within 60 s, a cool-down, a small GPU-busy budget, stop after any anomaly (tools/mi450/pmc_guard.sh); select a block / set
 # (RPC_OPTS="-b ..") to keep the pass count small

@@ -117,6 +117,12 @@ if ($PayloadFile) { $Payload = Get-Content -Raw -LiteralPath $PayloadFile }
 # payload - only `timeout <s> amd-smi list` - and a GPU payload names its GPU (-GpuIdx: no amd-smi idle-GPU probe). The bootstrap also
 # shadows amd-smi / rocm-smi with refusing functions, so scripts the payload calls are covered too.
 $smiShadow = ''
+# nodes with `nopmc`: no counters at all - a payload that runs a counter tool directly or overrides MX_NOPMC is refused (pmc_run.sh /
+# rpc_run.sh / pmc_guard.sh refuse through MX_NOPMC=1 exported below)
+if ($cfg.nopmc) {
+    $badp = ($Payload -split "`n") | Where-Object { $_ -notmatch '^\s*#' -and ($_ -match '--pmc\b|rocprof-compute|rocprofv2|rocprof\s|\bMX_NOPMC\s*=') }
+    if ($badp) { Write-Error "$Node`: REFUSED - PMC is not allowed on this node (nopmc): $($badp | Select-Object -First 1)"; exit 3 }
+}
 if ($cfg.nosmi) {
     # (a timed `amd-smi list` may sit anywhere on a line and feed pipes / redirects: it is removed before the test)
     $bad = ($Payload -split "`n") | Where-Object { $_ -notmatch '^\s*#' -and $_ -notmatch '^sampler\(\) \{' -and (($_ -replace 'timeout\s+(-s\s+\w+\s+)?\d+\s+amd-smi\s+list\b', '') -match '\b(amd-smi|rocm-smi|amdsmi)\b') }
@@ -157,6 +163,7 @@ export CARGO_HOME=`$BASE/cargo RUSTUP_HOME=`$BASE/rustup
 export PATH=`$CARGO_HOME/bin:/opt/rocm/bin:`$PATH
 export GPU_TIMEOUT=$GpuTimeoutSec
 export MX_LOCK_CMD='$lockTpl'
+export MX_NOPMC=$(if ($cfg.nopmc) { 1 } else { 0 })
 $($cfg.extra)
 IDLE_GPU=''
 if [ $noGpuFlag = 0 ]; then

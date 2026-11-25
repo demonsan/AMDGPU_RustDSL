@@ -17,6 +17,11 @@ COOL=10; BUDGET=60; WINDOW=900
 now=$(date +%s)
 case "$MODE" in
   check)
+    # a node configured `nopmc` (local node configuration -> MX_NOPMC=1 from mi450-exec.ps1): no counter pass / profile at all
+    if [ "${MX_NOPMC:-0}" = 1 ] && [ "${PMC_KIND:-counters}" != trace ]; then
+      echo "REFUSED - PMC is not allowed on this node (node configuration: nopmc)"
+      exit 3
+    fi
     if [ -f "$ANOM" ]; then
       echo "REFUSED - an earlier PMC pass ended abnormally ($(head -1 "$ANOM")): stop after any anomaly; a person checks the node and removes $ANOM"
       exit 3
