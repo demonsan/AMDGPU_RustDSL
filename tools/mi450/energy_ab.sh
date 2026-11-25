@@ -39,10 +39,11 @@ H="-x hip -O2 -w --offload-arch=gfx1250 --rocm-path=/opt/rocm -std=c++17 -Itests
 [ -x $O/own_host_d ] && [ $O/own_host_d -nt tests/gpu/g1250_f4own_host.cpp ] || mxbuild /opt/rocm/bin/amdclang++ $H tests/gpu/g1250_f4own_host.cpp -o $O/own_host_d || { echo "HOST-BUILD-FAIL own"; exit 6; }
 [ -x $O/vendor_host_d ] && [ $O/vendor_host_d -nt tests/gpu/g1250_f4gemm_host.cpp ] || mxbuild /opt/rocm/bin/amdclang++ $H tests/gpu/g1250_f4gemm_host.cpp -o $O/vendor_host_d || { echo "HOST-BUILD-FAIL vendor"; exit 6; }
 VD=$BASE/vendor/gfx1250/f4gemm
-declare -A CO KN MODE KIND
+declare -A CO KN MODE KIND REN
 LABELS=()
 for e in "${KERNELS[@]}"; do
-  IFS='|' read -r label kind name mode eenv <<< "$e"
+  IFS='|' read -r label kind name mode eenv renv <<< "$e"
+  REN[$label]=${renv:-}   # extra environment of the host run (own kernels), e.g. SCALE_LO=124 SCALE_N=7
   LABELS+=("$label"); KIND[$label]=$kind
   case $kind in
     own) KN[$label]=$name; MODE[$label]=${mode:-1}; CO[$label]=$O/en/$label.co
@@ -61,8 +62,8 @@ BUSY=$(awk -v n=$NLEG -v s=$SECONDS_RUN 'BEGIN{printf "%d", n * (s + 0.5)}')   #
 [ "$BUSY" -le 60 ] || { echo "energy_ab: REFUSED - $NLEG legs x ${SECONDS_RUN} s = ~${BUSY} s of GPU-busy time (the standing limit is ~60 s per payload): fewer shapes / kernels / rounds"; exit 3; }
 G=$IDLE_GPU
 echo "GPU $G $(hostname) $(date +%H:%M:%S); shapes: $SHAPES; ${SECONDS_RUN}s x $ROUNDS rounds$([ $NOSMI = 1 ] && echo '; TIMING ONLY (no smi on this node: no power / clock / nJ)')"
-own_run() { l=$1; it=$2; gpurun timeout 90 env PROBE_WATCHDOG_S=30 CLUSTER=4,4 SCALE_SHUF=1 OUT_BF16=1 BPRESHUF=${MODE[$l]} CHECK_ROWS=0 SKIPCHECK=1 $O/own_host_d ${CO[$l]} ${KN[$l]} $M $N $K $it 256 256 128 2>&1; }
-vend_run() { l=$1; gpurun timeout 90 env PROBE_WATCHDOG_S=30 SAMPLES=1 MIN_SAMPLE_MS=$((SECONDS_RUN * 1000)) WARMUP=20 $O/vendor_host_d ${CO[$l]} ${KN[$l]} $M $N $K 1 20 60000 2>&1; }
+own_run() { l=$1; it=$2; gpurun timeout 90 env PROBE_WATCHDOG_S=30 CLUSTER=4,4 SCALE_SHUF=1 OUT_BF16=1 BPRESHUF=${MODE[$l]} CHECK_ROWS=0 SKIPCHECK=1 ${REN[$l]:-} $O/own_host_d ${CO[$l]} ${KN[$l]} $M $N $K $it 256 256 128 2>&1; }
+vend_run() { l=$1; gpurun timeout 90 env PROBE_WATCHDOG_S=30 SAMPLES=1 MIN_SAMPLE_MS=$((SECONDS_RUN * 1000)) WARMUP=20 ${REN[$l]:-} $O/vendor_host_d ${CO[$l]} ${KN[$l]} $M $N $K 1 20 60000 2>&1; }
 us_of() { grep -E '^\{"host"' | sed -nE 's/.*"us":([0-9.]+).*/\1/p' | head -1; }
 # (nosmi-guarded: the sampler only runs when NOSMI = 0; mi450-exec's payload scan accepts this line)
 sampler() { out=$1; while :; do t=$(date +%s.%N); amd-smi metric -g $G --power --clock 2>/dev/null | awk -v t=$t '/SOCKET_POWER/ {p=$2} /CLK:/ && !/MIN_CLK|MAX_CLK/ {c+=$2; n++} END {printf "%s %s %.0f\n", t, p, (n ? c/n : 0)}' >> $out; done; }
