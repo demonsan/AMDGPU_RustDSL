@@ -61,14 +61,15 @@ BUSY=$(awk -v n=$NLEG -v s=$SECONDS_RUN 'BEGIN{printf "%d", n * (s + 0.5)}')   #
 [ "$BUSY" -le 60 ] || { echo "energy_ab: REFUSED - $NLEG legs x ${SECONDS_RUN} s = ~${BUSY} s of GPU-busy time (the standing limit is ~60 s per payload): fewer shapes / kernels / rounds"; exit 3; }
 G=$IDLE_GPU
 echo "GPU $G $(hostname) $(date +%H:%M:%S); shapes: $SHAPES; ${SECONDS_RUN}s x $ROUNDS rounds$([ $NOSMI = 1 ] && echo '; TIMING ONLY (no smi on this node: no power / clock / nJ)')"
-own_run() { l=$1; it=$2; gpurun timeout 300 env PROBE_WATCHDOG_S=60 CLUSTER=4,4 SCALE_SHUF=1 OUT_BF16=1 BPRESHUF=${MODE[$l]} CHECK_ROWS=0 SKIPCHECK=1 $O/own_host_d ${CO[$l]} ${KN[$l]} $M $N $K $it 256 256 128 2>&1; }
-vend_run() { l=$1; gpurun timeout 300 env PROBE_WATCHDOG_S=60 SAMPLES=1 MIN_SAMPLE_MS=$((SECONDS_RUN * 1000)) WARMUP=20 $O/vendor_host_d ${CO[$l]} ${KN[$l]} $M $N $K 1 20 60000 2>&1; }
+own_run() { l=$1; it=$2; gpurun timeout 90 env PROBE_WATCHDOG_S=30 CLUSTER=4,4 SCALE_SHUF=1 OUT_BF16=1 BPRESHUF=${MODE[$l]} CHECK_ROWS=0 SKIPCHECK=1 $O/own_host_d ${CO[$l]} ${KN[$l]} $M $N $K $it 256 256 128 2>&1; }
+vend_run() { l=$1; gpurun timeout 90 env PROBE_WATCHDOG_S=30 SAMPLES=1 MIN_SAMPLE_MS=$((SECONDS_RUN * 1000)) WARMUP=20 $O/vendor_host_d ${CO[$l]} ${KN[$l]} $M $N $K 1 20 60000 2>&1; }
 us_of() { grep -E '^\{"host"' | sed -nE 's/.*"us":([0-9.]+).*/\1/p' | head -1; }
 # (nosmi-guarded: the sampler only runs when NOSMI = 0; mi450-exec's payload scan accepts this line)
 sampler() { out=$1; while :; do t=$(date +%s.%N); amd-smi metric -g $G --power --clock 2>/dev/null | awk -v t=$t '/SOCKET_POWER/ {p=$2} /CLK:/ && !/MIN_CLK|MAX_CLK/ {c+=$2; n++} END {printf "%s %s %.0f\n", t, p, (n ? c/n : 0)}' >> $out; done; }
 measure() { l=$1; tag=$2; f=$W/pw_${l}_${tag}.txt; : > $f
+  echo "[leg $l $tag $(date +%H:%M:%S)]"   # progress line: a stalled leg is located by the last one printed
   sleep $COOL   # the cool-down between legs (standing limit)
-  if [ "${KIND[$l]}" = own ]; then us0=$(own_run $l 20 | us_of); it=$(awk -v s=$SECONDS_RUN -v u=${us0:-1000} 'BEGIN{v=int(s*1e6/u); if (v<50) v=50; if (v>400000) v=400000; print v}'); fi
+  if [ "${KIND[$l]}" = own ]; then us0=$(own_run $l 20 | us_of); it=$(awk -v s=$SECONDS_RUN -v u=${us0:-1000} -v cap=${ITERS_CAP:-20000} 'BEGIN{v=int(s*1e6/u); if (v<50) v=50; if (v>cap) v=cap; print v}'); fi
   if [ $NOSMI = 1 ]; then
     if [ "${KIND[$l]}" = own ]; then out=$(own_run $l $it); else out=$(vend_run $l); fi
     us=$(echo "$out" | us_of)
