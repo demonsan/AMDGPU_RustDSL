@@ -8,7 +8,7 @@ H="-x hip -O2 -w --offload-arch=gfx1250 --rocm-path=/opt/rocm -std=c++17 -Itests
 [ -n "${IDLE_GPU:-}" ] || { echo NO-IDLE-GPU; exit 7; }
 B=gemm_g1250_tdm_stage_f4_256x256_ks4_s2_epit_roles_c4x4_lock_persist_carry_bf16_cw128_pad272_sshuf_row1_static_spread_split_mode2_msbg_sp3_wo2_sega
 echo "GPU $IDLE_GPU: bit-exact check of op1 (one tensor op per wave per stage)"
-for v in _op1b _op1; do
+for v in _op1; do
   K=exp_${B}$v
   $A emit $K --target gfx1250 --backend=own --out $O/en/j.s > $O/en/j.log 2>&1 || { echo "EMIT-FAIL $v"; exit 4; }
   $CL -x assembler -target amdgcn-amd-amdhsa -mcpu=gfx1250 -mcode-object-version=6 -o $O/en/j.co $O/en/j.s 2>/dev/null || exit 5

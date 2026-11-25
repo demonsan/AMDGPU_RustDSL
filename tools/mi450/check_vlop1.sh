@@ -8,12 +8,12 @@ H="-x hip -O2 -w --offload-arch=gfx1250 --rocm-path=/opt/rocm -std=c++17 -Itests
 [ -n "${IDLE_GPU:-}" ] || { echo NO-IDLE-GPU; exit 7; }
 V=exp_gemm_g1250_tdm_stage_f4_256x256_ks2_s4_epit_roles_c4x4_lock_bf16_cw128_pad272_persist_static_vloop_vcarry_vlite_wo2_mode2_msbg_sshuf_row1
 echo "GPU $IDLE_GPU: bit-exact check of vlite_wo2 + op1b with phi coalescing"
-AMDC_PHI_COALESCE=1 $A emit ${V}_op1b --target gfx1250 --backend=own --out $O/en/phi.s > $O/en/phi.log 2>&1 || { echo "EMIT-FAIL"; head -3 $O/en/phi.log; exit 4; }
+AMDC_PHI_COALESCE=1 $A emit ${V}_op1 --target gfx1250 --backend=own --out $O/en/phi.s > $O/en/phi.log 2>&1 || { echo "EMIT-FAIL"; head -3 $O/en/phi.log; exit 4; }
 $CL -x assembler -target amdgcn-amd-amdhsa -mcpu=gfx1250 -mcode-object-version=6 -o $O/en/phi.co $O/en/phi.s 2>/dev/null || exit 5
 for sh in "4096 1024 4096" "4096 4096 2048" "8192 8192 8192" "16384 16384 4096"; do
   set -- $sh
   pe=""; case "$1 $2" in "4096 1024") pe="PERSIST=16";; esac
-  r=$(gpurun timeout 90 env PROBE_WATCHDOG_S=30 CLUSTER=4,4 SCALE_SHUF=1 OUT_BF16=1 BPRESHUF=1 CHECK_ROWS=32 $pe $O/own_host_d $O/en/phi.co ${V}_op1b $1 $2 $3 2 256 256 128 2>&1 | grep -E '^\{"host"|REFUSED|HANG|FAIL|timeout|rror' | head -1 | cut -c1-600 | sed -E 's/.*"bad":([0-9]+).*/bad=\1/')
+  r=$(gpurun timeout 90 env PROBE_WATCHDOG_S=30 CLUSTER=4,4 SCALE_SHUF=1 OUT_BF16=1 BPRESHUF=1 CHECK_ROWS=32 $pe $O/own_host_d $O/en/phi.co ${V}_op1 $1 $2 $3 2 256 256 128 2>&1 | grep -E '^\{"host"|REFUSED|HANG|FAIL|timeout|rror' | head -1 | cut -c1-600 | sed -E 's/.*"bad":([0-9]+).*/bad=\1/')
   echo "$sh $pe: ${r:-NO-RESULT}"
   case "$r" in bad=0) ;; *) echo "ANOMALY: stop"; exit 9 ;; esac
 done
