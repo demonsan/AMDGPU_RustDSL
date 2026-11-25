@@ -714,6 +714,9 @@ struct Lowerer {
     /// those chains read (their words are selected directly: the tuples themselves are never built)
     tdmsel_ok: HashSet<ValueId>,
     tdmsel_skip: HashSet<ValueId>,
+    /// the words of a skipped descriptor as they were AT ITS DEFINITION (a word read from a loop variable, or from a register a loop variable
+    /// owns, is copied there: a `set_var` between the definition and the chain must not change the descriptor)
+    tdmsel_words: HashMap<ValueId, Vec<Src>>,
 }
 
 impl Lowerer {
@@ -845,6 +848,7 @@ impl Lowerer {
             lazy: HashMap::new(),
             tdmsel_ok: HashSet::new(),
             tdmsel_skip: HashSet::new(),
+            tdmsel_words: HashMap::new(),
         }
     }
 
@@ -2594,6 +2598,26 @@ impl Lowerer {
         Some((s, arms, cp?))
     }
 
+    /// The words of a skipped descriptor at its definition point: constants and SSA values as they are; a word read from a loop variable, or
+    /// from a register a loop variable owns, copied into a fresh SGPR now (the variable may be rewritten before the chain).
+    fn tdmsel_snapshot(&mut self, dst: ValueId, words: &[Opnd]) -> Result<(), String> {
+        let mut out = Vec::with_capacity(words.len());
+        for w in words {
+            let mut s = self.s_operand(*w)?;
+            if let Src::Reg(r) = s {
+                if matches!(w, Opnd::Var(_)) || self.var_backed(r) {
+                    self.touch(&[Src::Reg(r)]);
+                    let c = self.new_vreg(RClass::S1);
+                    self.push(MInst::new(MOp::SMovB32).def(c).srcreg(r));
+                    s = Src::Reg(c);
+                }
+            }
+            out.push(s);
+        }
+        self.tdmsel_words.insert(dst, out);
+        Ok(())
+    }
+
     /// The if-converted chain: per descriptor group, the words that differ between the arms are selected (`s_cmp_eq_u32 sel, k` +
     /// `s_cselect_b32` per such word, k from the second-to-last arm down to 0, starting from the last arm's word); the words common to every
     /// arm are moved once; then one `tensor_load_to_lds`. Every wave issues exactly the arm `if sel == 0 .. else` would have run.
@@ -2601,30 +2625,23 @@ impl Lowerer {
         tdm_target()?;
         let (sel, arms, cpol) = ch;
         let n = arms.len();
-        // the words of a group: from its `RsrcCat` / `SgprCat8` definition, else the dwords of the tuple register
+        // the words of a group: a skipped descriptor's words as snapshotted at its definition, else the dwords of the built tuple register (never
+        // the definition's operands re-read here: a loop variable among them may have been rewritten since)
         let words_of = |this: &mut Self, g: Opnd, cls: RClass| -> Result<Vec<Src>, String> {
-            let def_words: Option<Vec<Opnd>> = match g {
-                Opnd::Val(v) => match this.defs.get(&v) {
-                    Some(Op::RsrcCat { words }) if cls == RClass::S4 => Some(words.to_vec()),
-                    Some(Op::SgprCat8 { words }) if cls == RClass::S8 => Some(words.to_vec()),
-                    _ => None,
-                },
-                _ => None,
-            };
-            match def_words {
-                Some(ws) => ws.into_iter().map(|w| this.s_operand(w)).collect(),
-                None => {
-                    let r = match g {
-                        Opnd::Val(v) => *this.val.get(&v).ok_or_else(|| format!("value v{v} not lowered"))?,
-                        Opnd::Var(w) => *this.vars.get(w.0 as usize).ok_or("variable not lowered")?,
-                        _ => return Err("tensor descriptor groups are SGPR tuples".into()),
-                    };
-                    if this.mir.vreg_class(r) != cls {
-                        return Err(format!("tensor descriptor group: {:?} expected, {:?} given", cls, this.mir.vreg_class(r)));
-                    }
-                    Ok((0..cls.dwords() as u8).map(|i| Src::Reg(this.sub_alias(r, i, RClass::S1))).collect())
+            if let Opnd::Val(v) = g {
+                if let Some(ws) = this.tdmsel_words.get(&v) {
+                    return Ok(ws.clone());
                 }
             }
+            let r = match g {
+                Opnd::Val(v) => *this.val.get(&v).ok_or_else(|| format!("value v{v} not lowered"))?,
+                Opnd::Var(w) => *this.vars.get(w.0 as usize).ok_or("variable not lowered")?,
+                _ => return Err("tensor descriptor groups are SGPR tuples".into()),
+            };
+            if this.mir.vreg_class(r) != cls {
+                return Err(format!("tensor descriptor group: {:?} expected, {:?} given", cls, this.mir.vreg_class(r)));
+            }
+            Ok((0..cls.dwords() as u8).map(|i| Src::Reg(this.sub_alias(r, i, RClass::S1))).collect())
         };
         let mut groups: Vec<VReg> = Vec::new();
         let ssel = self.s_operand(sel)?;
@@ -4909,7 +4926,14 @@ impl Lowerer {
                 self.val.insert(dst, d);
             }
             // (`tdmsel`: a per-arm descriptor read only by an if-converted chain is never built: its words are selected directly)
-            Op::RsrcCat { .. } | Op::SgprCat8 { .. } if self.tdmsel_skip.contains(&dst) => {}
+            Op::RsrcCat { words: [a, b, c, d] } if self.tdmsel_skip.contains(&dst) => {
+                let ws = [*a, *b, *c, *d];
+                self.tdmsel_snapshot(dst, &ws)?;
+            }
+            Op::SgprCat8 { words } if self.tdmsel_skip.contains(&dst) => {
+                let ws = *words;
+                self.tdmsel_snapshot(dst, &ws)?;
+            }
             Op::RsrcCat { words } => {
                 let d = self.new_vreg(RClass::S4);
                 self.sgpr_words(d, words)?;

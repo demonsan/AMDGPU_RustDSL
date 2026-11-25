@@ -278,3 +278,133 @@ fn a_role_wave_issuing_its_partners_operand_is_rejected() {
         assert!(e.contains("GV-TILE") || e.contains("GV-1250-TDM-DESC"), "{e}");
     }
 }
+/// Multicast arms in a 4-workgroup cluster: every arm a row multicast (mask `3 << (2 y)`, the workgroups with the same y) whose request
+/// must be the same in the whole row. `per_x_arm`: arm 2's request depends on the workgroup's x - the partners named by its mask would
+/// issue different requests for wave 2's operand (the rendezvous never completes).
+fn mcast_kernel(per_x_arm: Option<usize>, token: bool) -> Function {
+    let mut b = FnBuilder::new("tdm_by_wave_mcast", 32 * WAVES as u32);
+    b.arg("src", DType::Ptr, 0, 8);
+    b.arg_tensor("src", Ext::c(1 << 20));
+    b.lds(4 * 2048);
+    for k in 0..WAVES {
+        b.lds_tile(&format!("t{k}"), (k * 2048) as i64, 2048);
+    }
+    if token {
+        b.lower_opts(&["tdmsel"]);
+    }
+    let ps = b.let_(Op::KernargPtr { offset: 0 });
+    let tid = b.let_(Op::WorkitemId);
+    let w5 = b.let_(Op::LshrI32(Opnd::Val(tid), Opnd::I32(5)));
+    let wid = b.let_(Op::ReadFirstLane(Opnd::Val(w5)));
+    let t6 = b.let_(Op::ReadTtmp { idx: 6 });
+    let wx = b.let_(Op::AndI32(Opnd::Val(t6), Opnd::I32(15)));
+    let t4 = b.let_(Op::LshrI32(Opnd::Val(t6), Opnd::I32(4)));
+    let wy = b.let_(Op::AndI32(Opnd::Val(t4), Opnd::I32(15)));
+    let sh = b.let_(Op::MulI32(Opnd::Val(wy), Opnd::I32(2)));
+    let bits = b.let_(Op::ShlI32(Opnd::I32(3), Opnd::Val(sh)));
+    let mask = b.let_(Op::AndI32(Opnd::Val(bits), Opnd::I32(0xffff)));
+    let tile = TensorTile { data_size: 4, tensor_dim: [Opnd::I32(512), Opnd::I32(1)], stride0: Opnd::I32(512), tile: [512, 1], pad: None, wg_mask: 0 };
+    let mut arms: Vec<TdmArm> = Vec::new();
+    for k in 0..WAVES {
+        // the row's own tile k (a function of y and the arm), or - the mutation - a per-x tile for one arm
+        let axis = if per_x_arm == Some(k as usize) { wx } else { wy };
+        let r = b.let_(Op::ShlI32(Opnd::Val(axis), Opnd::I32(13)));
+        let off = b.let_(Op::AddI32(Opnd::Val(r), Opnd::I32(k * 2048)));
+        let (g0, g1) = b.tensor_desc_2d_m(&tile, Opnd::Val(ps), Opnd::Val(off), Opnd::I32(k * 2048), Some(Opnd::Val(mask)));
+        arms.push(TdmArm { tile: format!("t{k}"), slot: Opnd::I32(0), version: Opnd::I32(0), g0: Opnd::Val(g0), g1: Opnd::Val(g1) });
+    }
+    b.tensor_load_by_wave(Opnd::Val(wid), &arms, TdmCpol::default());
+    b.wait_tensor(0);
+    b.barrier();
+    let mut f = b.finish();
+    f.kd.push(("cluster_dims".into(), 4));
+    f
+}
+
+#[test]
+fn row_multicast_arms_with_the_rows_own_requests_compile() {
+    for token in [false, true] {
+        amdgpu_codegen::compile_target(&mcast_kernel(None, token), "gfx1250").unwrap_or_else(|e| panic!("tdmsel {token}: {e}"));
+    }
+}
+
+#[test]
+fn an_arm_whose_multicast_request_differs_across_partners_is_rejected() {
+    for token in [false, true] {
+        let e = amdgpu_codegen::compile_target(&mcast_kernel(Some(2), token), "gfx1250").err().expect("compiled");
+        assert!(e.contains("GV-1250-MCAST-REQ"), "{e}");
+    }
+    // the rule names the arm: the finding is about wave 2's load only
+    let v = amdgpu_codegen::gpu_verify_1250::verify_ir(&mcast_kernel(Some(2), false));
+    assert_eq!(v.iter().filter(|x| x.rule == "GV-1250-MCAST-REQ").count(), 1, "{v:?}");
+}
+
+/// The `_op1` miscompile (2026-11-25): descriptors used by TWO chains (so their tuples are built) whose group-1 word 0 is a computed value
+/// (`constant fields + mask`, a single-use word the tuple build writes straight into the tuple slot). The select lowering re-read that
+/// word's original register - which nothing writes any more - and the hardware read whatever the allocator put there (a launch input):
+/// strict-clean IR, wrong results. Fixed (a built tuple is read from its own registers; a skipped one from words snapshotted at its
+/// definition) and caught independently by the MIR check (MIR-UNDEF-READ: a read of a register nothing writes).
+fn shared_desc_kernel(token: bool) -> Function {
+    let mut b = FnBuilder::new("tdm_by_wave_shared", 32 * WAVES as u32);
+    b.arg("src", DType::Ptr, 0, 8);
+    b.arg("dst", DType::Ptr, 8, 8);
+    b.arg("m", DType::I32, 16, 4);
+    b.arg_tensor("src", Ext::c(4 * 512));
+    b.arg_tensor("dst", Ext::c(1 << 16));
+    b.lds(4096);
+    for k in 0..WAVES {
+        b.lds_tile(&format!("t{k}"), (k * 512) as i64, 512);
+    }
+    if token {
+        b.lower_opts(&["tdmsel"]);
+    }
+    let ps = b.let_(Op::KernargPtr { offset: 0 });
+    let pd = b.let_(Op::KernargPtr { offset: 8 });
+    let km = b.let_(Op::KernargI32 { offset: 16 });
+    // a computed mask that is provably zero (no cluster): the word is `constant fields + mask`, a computed value
+    let mask = b.let_(Op::AndI32(Opnd::Val(km), Opnd::I32(0)));
+    let tid = b.let_(Op::WorkitemId);
+    let w5 = b.let_(Op::LshrI32(Opnd::Val(tid), Opnd::I32(5)));
+    let wid = b.let_(Op::ReadFirstLane(Opnd::Val(w5)));
+    let lane = b.let_(Op::AndI32(Opnd::Val(tid), Opnd::I32(31)));
+    let l4 = b.let_(Op::ShlI32(Opnd::Val(lane), Opnd::I32(2)));
+    let mut descs = Vec::new();
+    for k in 0..WAVES {
+        // tile k and the scales: two shapes, so group 1 differs between the arms (data size, dims, stride)
+        let tile = if k % 2 == 0 {
+            TensorTile { data_size: 4, tensor_dim: [Opnd::I32(16), Opnd::I32(8)], stride0: Opnd::I32(16), tile: [16, 8], pad: None, wg_mask: 0 }
+        } else {
+            TensorTile { data_size: 2, tensor_dim: [Opnd::I32(32), Opnd::I32(8)], stride0: Opnd::I32(32), tile: [32, 8], pad: None, wg_mask: 0 }
+        };
+        let (g0, g1) = b.tensor_desc_2d_m(&tile, Opnd::Val(ps), Opnd::I32(k * 512), Opnd::I32(k * 512), Some(Opnd::Val(mask)));
+        descs.push((g0, g1));
+    }
+    for round in 0..2i32 {
+        let arms: Vec<TdmArm> = descs.iter().enumerate().map(|(k, &(g0, g1))| TdmArm { tile: format!("t{k}"), slot: Opnd::I32(0), version: Opnd::I32(round), g0: Opnd::Val(g0), g1: Opnd::Val(g1) }).collect();
+        b.tensor_load_by_wave(Opnd::Val(wid), &arms, TdmCpol::default());
+        b.wait_tensor(0);
+        b.barrier();
+        for k in 0..WAVES {
+            let a = b.let_(Op::AddI32(Opnd::Val(l4), Opnd::I32(k * 512)));
+            b.tile_consume(&format!("t{k}"), Opnd::I32(0), Opnd::I32(round));
+            let v = b.let_(Op::LoadLdsB32 { addr: Opnd::Val(a) });
+            b.tile_end();
+            let o = b.let_(Op::ShlI32(Opnd::Val(tid), Opnd::I32(5)));
+            let o2 = b.let_(Op::AddI32(Opnd::Val(o), Opnd::I32(round * 16 + k * 4)));
+            let p = b.let_(Op::PtrAdd { base: Opnd::Val(pd), byte_off: Opnd::Val(o2) });
+            b.store_global(p, 0, v, amdgpu_dsl::MemTy::B32, false);
+        }
+        b.wait_lds(0);
+        b.barrier();
+    }
+    b.finish()
+}
+
+#[test]
+fn shared_descriptors_with_a_computed_word_select_their_own_registers() {
+    for token in [false, true] {
+        let asm = amdgpu_codegen::compile_target(&shared_desc_kernel(token), "gfx1250").unwrap_or_else(|e| panic!("tdmsel {token}: {e}")).asm;
+        let loads = count(&asm, "tensor_load_to_lds");
+        assert_eq!(loads, if token { 2 } else { 2 * WAVES as usize }, "{asm}");
+    }
+}

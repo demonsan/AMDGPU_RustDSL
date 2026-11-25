@@ -24,6 +24,7 @@ pub mod bweave;
 pub mod lower_cf;
 pub mod cfg_thread;
 pub mod coalesce;
+pub mod mir_check;
 pub mod exact;
 pub mod pass;
 pub mod target;
@@ -253,6 +254,13 @@ fn lower_and_allocate_inner(f: &amdgpu_dsl::Function, extra: &[&str], inner_star
         timing::time("assign-agpr", || agpr::assign(&mut b))?;
         b
     };
+    // independent check of the lowering: no read of a register nothing writes (a lowering bug the IR-level rules cannot see)
+    if std::env::var("AMDC_NO_MIR_CHECK").map_or(true, |v| v != "1") {
+        let u = mir_check::undefined_reads(&base);
+        if !u.is_empty() {
+            return Err(format!("MIR-UNDEF-READ ({} register(s)): {}", u.len(), u.iter().take(4).cloned().collect::<Vec<_>>().join("; ")));
+        }
+    }
     // exact authored mode: no scheduling, no allocation, no inserted waits / nops; the author's code is verified (docs/exact-mode.md)
     // (the replica ladder: a released register assignment / order goes through the compiler's own back half: pins dropped, the
     // allocator, the scheduler when the order is released; the result is verified like any compiled kernel)
