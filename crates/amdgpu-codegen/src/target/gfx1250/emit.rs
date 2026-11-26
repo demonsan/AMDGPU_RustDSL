@@ -596,7 +596,11 @@ pub fn emit_kd(m: &MFunction, a: &Alloc, kd: &[(String, i64)]) -> Result<String,
     // author's bits). Measured (MI450 node, 2026-11-21, paired): the persistent-cluster GEMM 8192^3 -0.4 % us in 3 of 3 short-run pairs, neutral
     // under sustained load at the power cap (2.5 kW, ~1.52 GHz either way); the MLA has no adjacent WMMA pair.
     if !m.exact && kdv("wmma_reuse").unwrap_or(1) != 0 && std::env::var("AMDC_NO_WMMA_REUSE").is_err() {
-        out = wmma_reuse(&out);
+        // `wide` (kd `wmma_reuse` = 2 or AMDC_WMMA_REUSE=wide; opt-in, the A/B power experiment): every pair the vendor flags - the next
+        // matrix instruction of the same opcode reading the same absolute A / B registers with only LDS loads (not of those registers),
+        // `s_set_vgpr_msb` and scalar instructions between (super::reuse)
+        let wide = kdv("wmma_reuse") == Some(2) || std::env::var("AMDC_WMMA_REUSE").map_or(false, |v| v == "wide");
+        out = if wide { super::reuse::apply(&out, true) } else { wmma_reuse(&out) };
     }
     // the packed lookup-table converts: a safe instruction must issue right after each (public LLVM fixVPermPk16Hazard): a `v_nop` unless
     // the next instruction in program order is one (G5 GV-1250-PERMPK16 checks the result)

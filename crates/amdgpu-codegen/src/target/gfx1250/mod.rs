@@ -18,6 +18,7 @@ pub mod emit;
 pub mod hazards;
 pub mod matorder;
 pub mod msb;
+pub mod reuse;
 pub mod waits;
 
 thread_local! {

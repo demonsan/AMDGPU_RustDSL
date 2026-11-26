@@ -62,6 +62,7 @@ pub const RULES: &[Rule] = &[
     Rule { id: "GV-1250-MODE2-WAIT", layer: Layer::Asm, what: "in the relaxed scheduling mode 2 every dependency the hardware leaves to the program is waited for on every path of the final text: a non-VALU instruction touching a VGPR an outstanding VALU writes (or writing one it reads) after `s_wait_alu` va_vdst, an instruction overwriting a VGPR an outstanding vector-memory / LDS operation reads after vm_vsrc (or the operation's counter wait) - with the per-class completion order" },
     Rule { id: "GV-1250-PREFETCH-BOUNDS", layer: Layer::Asm, what: "every instruction-prefetch window (s_prefetch_inst: base + offset, (soffset + length) & 31 + 1 lines of 128 bytes) lies provably inside the kernel's code (a window past the end of the code faults): the base a s_get_pc_i64 of the same block, the soffset a constant move of the same block" },
     Rule { id: "GV-1250-PERMPK16", layer: Layer::Asm, what: "a packed lookup-table convert (v_perm_pk16_*) only with its mitigation (public LLVM fixVPermPk16Hazard / isVPermPk16SafeInstr): the kernel entry prologue (s_mov_b64 s[n:n+1], 0; v_nop; global_prefetch_b8 v0, s[n:n+1] before any other vector memory), the very next instruction a safe VALU (or v_nop), EXEC never written in the kernel (so it is non-zero at the instruction), and both table sources VGPRs or both SGPRs" },
+    Rule { id: "GV-1250-WMMA-REUSE", layer: Layer::Asm, what: "a matrix_a_reuse / matrix_b_reuse bit only when the next matrix instruction is the same opcode reading the same absolute A / B registers, with no VALU, control flow, vector-memory access or LDS load of those registers between (CDNA5 ISA 7.12; target::gfx1250::reuse)" },
     Rule { id: "GV-1250-PERMLANE-CMPX", layer: Layer::Asm, what: "a lane permute does not directly follow a v_cmpx" },
     Rule { id: "GV-1250-DVGPR", layer: Layer::Asm, what: "no dynamic VGPR allocation" },
     Rule { id: "GV-1250-PRIV", layer: Layer::Asm, what: "privileged state is not written from a kernel" },
@@ -3192,6 +3193,9 @@ pub fn verify_asm(asm: &str) -> Vec<Violation> {
     wait_range(&insts, &mut v);
     vopd_rule(&insts, &mut v);
     br_scc_rule(&insts, &labels, &mut v);
+    for (_, msg) in crate::target::gfx1250::reuse::check(asm) {
+        viol(&mut v, "GV-1250-WMMA-REUSE", msg);
+    }
     // clauses: the N + 1 instructions after `s_clause N`, all of one memory type
     let mut remaining = 0usize;
     let mut ctype: Option<&'static str> = None;
