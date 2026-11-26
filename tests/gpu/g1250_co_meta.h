@@ -154,7 +154,7 @@ static inline void g1250_check_out_type(const char* path, const char* kname, boo
         return;
     }
     if ((m.out_type == 2) != host_bf16) {
-        fprintf(stderr, "LAUNCH-REFUSED: kernel %s writes a %s C matrix, the host passes a %s one (OUT_BF16=%s)\n", kname, m.out_type == 2 ? "bf16" : "f32", host_bf16 ? "bf16" : "f32", m.out_type == 2 ? "1" : "unset");
+        fprintf(stderr, "LAUNCH-REFUSED: kernel %s writes a %s C matrix, the host passes a %s one (OUT_BF16 is %s; %s)\n", kname, m.out_type == 2 ? "bf16" : "f32", host_bf16 ? "bf16" : "f32", host_bf16 ? "set" : "unset or 0", m.out_type == 2 ? "set OUT_BF16=1 to match" : "unset OUT_BF16 (or set it to 0) to match");
         _exit(2);
     }
 }
