@@ -19,6 +19,11 @@ enum Mut {
     AccessBeforePrologue,
     /// the carried stage with the prologue's version (no generation advance)
     SameVersion,
+    /// a LATER tile's landing wait too weak: `if first { wait_tensor(0) } else { wait_tensor(2) }` - the later tile's queue is [carried
+    /// slot-0 stage, slot-1 stage]: 2 leaves the carried stage in flight while the tile reads slot 0 (the first-tile path is right)
+    LaterWaitTooWeak,
+    /// the same with the exact later-tile count (1: the carried stage is the older of the two): accepted
+    LaterWaitExact,
 }
 
 fn kernel(m: Mut) -> Function {
@@ -64,7 +69,16 @@ fn kernel(m: Mut) -> Function {
     b.end_if();
     // the K pipeline (one window per slot): stage slot 1, consume slot 0 then slot 1
     stage(&mut b, 1, 0);
-    b.wait_tensor(0);
+    match m {
+        Mut::LaterWaitTooWeak | Mut::LaterWaitExact => {
+            b.begin_if(Opnd::Val(first));
+            b.wait_tensor(0);
+            b.else_();
+            b.wait_tensor(if m == Mut::LaterWaitTooWeak { 2 } else { 1 });
+            b.end_if();
+        }
+        _ => b.wait_tensor(0),
+    }
     b.barrier();
     let mut acc = b.c_i32(0);
     for (s, addr) in [(0, a), (1, a1)] {
@@ -165,4 +179,20 @@ fn a_carried_stage_without_a_generation_advance_is_rejected() {
     let e = errs(&kernel(Mut::SameVersion));
     println!("{e}");
     assert!(e.contains("GV-TILE-CARRY"), "{e}");
+}
+
+/// The later-tile path (prologue `if` not taken) is checked too: a dry run of a later tile requires every carried tensor operation to be
+/// retired in order by a counted wait and published by a barrier before the later tile reads its slot. The first tile alone (the only path
+/// simulated before) passes this mutant.
+#[test]
+fn a_later_tile_wait_that_leaves_the_carried_stage_in_flight_is_rejected() {
+    let e = errs(&kernel(Mut::LaterWaitTooWeak));
+    println!("{e}");
+    assert!(e.contains("GV-TILE-CARRY") && e.contains("LATER tile"), "{e}");
+}
+
+#[test]
+fn the_exact_later_tile_wait_is_accepted() {
+    let e = errs(&kernel(Mut::LaterWaitExact));
+    assert!(e.is_empty(), "{e}");
 }

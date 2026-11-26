@@ -86,6 +86,9 @@ struct Ev {
     plain: bool,
     /// the carry form of the persistent tile loop: this produce event is the NEXT tile's first stage (live until the body ends)
     carried: bool,
+    /// the carry form: the event belongs to the second simulated tile (a LATER tile: the prologue `if`s not taken, the carried stages and the
+    /// previous tile's tail stores in flight at its start)
+    iter2: bool,
     /// per wave w of the workgroup (its lanes 32w .. 32w + 31): the LDS bytes [lo, hi) the event's accesses would touch if w issued them
     /// (their union); empty before the first access. Which waves run the event is not known here, so a check over every w is conservative
     bytes: Vec<(i64, i64)>,
@@ -282,6 +285,8 @@ struct Sim<'a> {
     untagged: &'a mut BTreeSet<usize>,
     steps: usize,
     break_taken: bool,
+    /// simulating the second (later) tile of a carry-form persistent tile loop
+    in_iter2: bool,
     decisions: Vec<bool>,
     dpos: usize,
     taken: Vec<(usize, bool, bool)>,
@@ -818,6 +823,102 @@ impl<'a> Sim<'a> {
         }
     }
 
+    /// The carry form, a LATER tile: the first-tile simulation takes the prologue `if`s, so the later tiles' own waits (the `else` arms of
+    /// the same `if first`, a count for the carried stages plus the previous tile's tail stores) were never executed - a too-weak later-tile
+    /// wait passed (sched's v4 prologue review: 3k + 2 -> 3k + 3 accepted). A dry run of the body as a later tile (the loop variables as
+    /// the first tile left them), then rolled back: every carried tensor operation of this wave must be retired by a counted wait of the
+    /// later tile (in-order: n operations younger than it - those issued after it in the previous tile, the tail stores included, plus the
+    /// later tile's own before the wait) and that retirement published by a barrier before the later tile's first read of its slot.
+    fn later_tile_carry_check(&mut self, first_ev: usize, begin: usize, close: usize) {
+        let n1 = self.items.len();
+        let e1 = self.evs.len();
+        let carried: Vec<Ev> = self.evs[first_ev..e1].iter().filter(|e| e.carried && e.tensor).cloned().collect();
+        if carried.is_empty() {
+            return;
+        }
+        // snapshot
+        let (ord, sig, open) = (self.ord, self.sig, self.open);
+        let (vals, vars) = (self.vals.clone(), self.vars.clone());
+        let (dlen, ulen) = (self.diags.len(), self.untagged.clone());
+        let (dpos, taken, occ, memo, ld) = (self.dpos, self.taken.clone(), self.occ.clone(), self.cond_memo.clone(), self.loop_decisions);
+        let (steps, brk, nd) = (self.steps, self.break_taken, self.decisions.len());
+        self.in_iter2 = true;
+        self.exec(begin + 1, close);
+        self.close();
+        self.in_iter2 = false;
+        let n2 = self.items.len();
+        let mut found: Vec<String> = Vec::new();
+        for c in &carried {
+            // in order: retired by the first counted wait (in its own tile after it, or in the later tile) with at least `count` younger
+            // operations issued (those retired already are younger too: in-order completion)
+            let mut younger_prev = 0usize;
+            let mut retire: Option<usize> = None;
+            for k in c.last + 1..n1 {
+                match self.items[k] {
+                    Item::Tensor => younger_prev += 1,
+                    Item::WaitTensor { count, .. } if younger_prev >= count as usize => {
+                        retire = Some(k);
+                        break;
+                    }
+                    _ => {}
+                }
+            }
+            let mut issued = 0usize;
+            for k in if retire.is_some() { n2..n2 } else { n1..n2 } {
+                match self.items[k] {
+                    Item::Tensor => issued += 1,
+                    Item::WaitTensor { count, .. } if younger_prev + issued >= count as usize => {
+                        retire = Some(k);
+                        break;
+                    }
+                    _ => {}
+                }
+            }
+            let publish = retire.and_then(|r| self.items[r + 1..n2].iter().find_map(|it| if let Item::Barrier { ord } = it { Some(ord + 1) } else { None }));
+            let read = self.evs[e1..].iter().filter(|e| !e.produce && e.tile == c.tile && e.slot == c.slot).min_by_key(|e| e.start);
+            if let Some(r) = read {
+                let ok = matches!((retire, publish), (Some(rt), Some(pb)) if rt < r.start && r.ord >= pb);
+                if !ok {
+                    let name = &self.f.contract.tiles[c.tile].name;
+                    found.push(format!(
+                        "stmt {}: the carried stage `{name}`[{}] (stmt {}) is read by the LATER tile (stmt {}, phase {}) {}",
+                        begin,
+                        c.slot,
+                        c.stmt,
+                        r.stmt,
+                        r.ord,
+                        match (retire, publish) {
+                            (None, _) => "but no counted s_wait_tensorcnt of the later tile retires it (in order: too few younger tensor operations - the carried stages after it, the previous tile's tail stores and the later tile's own - for the count)".to_string(),
+                            (Some(_), None) => "but no barrier publishes its retirement".to_string(),
+                            (Some(_), Some(pb)) => format!("before the phase {pb} that publishes its retirement"),
+                        }
+                    ));
+                }
+            }
+        }
+        // roll back the dry run
+        self.items.truncate(n1);
+        self.evs.truncate(e1);
+        self.ord = ord;
+        self.sig = sig;
+        self.open = open;
+        self.vals = vals;
+        self.vars = vars;
+        self.diags.truncate(dlen);
+        *self.untagged = ulen;
+        self.dpos = dpos;
+        self.taken = taken;
+        self.occ = occ;
+        self.cond_memo = memo;
+        self.loop_decisions = ld;
+        self.steps = steps;
+        self.break_taken = brk;
+        self.decisions.truncate(nd);
+        for m in found {
+            self.diag("GV-TILE-CARRY", Severity::Error, begin, m);
+        }
+    }
+
     /// Launch fact `g5:persistent_tile_overlap_stores`: the tensor operations outstanding at the end of the tile body (after its last
     /// `wait_tensor(0)`, the carried stage excepted) may stay in flight into the next tile when ALL of them are STORES. They complete in order
     /// with the wave's later tensor operations, so the next tile's first counted `s_wait_tensorcnt n` with at least n tensor operations issued
@@ -923,7 +1024,7 @@ impl<'a> Sim<'a> {
                     self.open = None;
                     return;
                 }
-                let ev = Ev { produce, tile: ti, slot: s, ver: v, ord: self.ord, stmt: i, start: self.items.len(), last: self.items.len(), dma: false, ds: false, tensor: false, asyncld: false, atomic: false, plain: false, carried: false, n_acc: 0, global, coherent: true, outer: self.outer, bytes: Vec::new(), bytes_unknown: false };
+                let ev = Ev { produce, tile: ti, slot: s, ver: v, ord: self.ord, stmt: i, start: self.items.len(), last: self.items.len(), dma: false, ds: false, tensor: false, asyncld: false, atomic: false, plain: false, carried: false, iter2: self.in_iter2, n_acc: 0, global, coherent: true, outer: self.outer, bytes: Vec::new(), bytes_unknown: false };
                 self.evs.push(ev);
                 let idx = self.evs.len() - 1;
                 self.items.push(Item::Open);
@@ -1122,6 +1223,11 @@ impl<'a> Sim<'a> {
                     self.close();
                     if self.f.kd.iter().any(|(k, v)| k == "g5:persistent_tile_carry" && *v != 0) {
                         self.carry_at_end(first, first_ev, i, close);
+                        // a SECOND tile, simulated for real: the loop variables as the first tile left them (the prologue `if`s not taken), the
+                        // carried stages and the first tile's tail stores in flight. Its reads of the carried stages must find them retired by ITS
+                        // counted waits and published - the later-tile path the first-tile simulation never executes (a later-tile prologue wait
+                        // that does not land a carried stage used to pass)
+                        self.later_tile_carry_check(first_ev, i, close);
                     } else {
                         self.quiescent_at_end(first, i);
                     }
@@ -1882,7 +1988,7 @@ fn role_split(f: &Function, div: &HashSet<usize>) -> Option<Vec<i64>> {
         let mut diags = Vec::new();
         let mut untagged = BTreeSet::new();
         let mut unsupported = Vec::new();
-        let mut sim = Sim { f, role: 0, n: 1, div, vals: HashMap::default(), vars: HashMap::default(), items: Vec::new(), evs: Vec::new(), ord: 0, sig: 0, open: None, outer: -1, diags: &mut diags, untagged: &mut untagged, steps: 0, break_taken: false, decisions: Vec::new(), dpos: 0, taken: Vec::new(), loop_depth: 0, in_role: false, unsupported: &mut unsupported, brk_ord: 0, exit_body: false, loop_ifs: false, loop_decisions: 0, occ: HashMap::default(), cond_memo: HashMap::default(), lane_tid: Some(tid), role_sig: Vec::new(), tail_stores: Vec::new(), tail_publish: Vec::new(), first_only: Vec::new(), defs: defs_index(f), lanes: std::cell::Cell::new(None), taint: taint_index(f) };
+        let mut sim = Sim { f, role: 0, n: 1, div, vals: HashMap::default(), vars: HashMap::default(), items: Vec::new(), evs: Vec::new(), ord: 0, sig: 0, open: None, outer: -1, diags: &mut diags, untagged: &mut untagged, steps: 0, break_taken: false, in_iter2: false, decisions: Vec::new(), dpos: 0, taken: Vec::new(), loop_depth: 0, in_role: false, unsupported: &mut unsupported, brk_ord: 0, exit_body: false, loop_ifs: false, loop_decisions: 0, occ: HashMap::default(), cond_memo: HashMap::default(), lane_tid: Some(tid), role_sig: Vec::new(), tail_stores: Vec::new(), tail_publish: Vec::new(), first_only: Vec::new(), defs: defs_index(f), lanes: std::cell::Cell::new(None), taint: taint_index(f) };
         sim.exec(0, f.stmts().len());
         let mut s = sim.role_sig.clone();
         s.sort();
@@ -1917,7 +2023,7 @@ fn enumerate_traces_at(f: &Function, role: usize, n: usize, div: &HashSet<usize>
             diags.push(("GV-TILE-UNSUPPORTED", Severity::Error, 0, format!("more than 256 control-flow paths through the wave-uniform runtime ifs of role {role}: the tile protocol is not simulated for all of them")));
             break;
         }
-        let mut sim = Sim { f, role, n, div, vals: HashMap::default(), vars: HashMap::default(), items: Vec::new(), evs: Vec::new(), ord: 0, sig: 0, open: None, outer: -1, diags, untagged, steps: 0, break_taken: false, decisions: prefix.clone(), dpos: 0, taken: Vec::new(), loop_depth: 0, in_role: false, unsupported: &mut unsupported, brk_ord: 0, exit_body: false, loop_ifs: f.kd.iter().any(|(k, v)| k == "g5:loop_ifs_explored" && *v != 0), loop_decisions: 0, occ: HashMap::default(), cond_memo: HashMap::default(), lane_tid, role_sig: Vec::new(), tail_stores: Vec::new(), tail_publish: Vec::new(), first_only: Vec::new(), defs: defs_index(f), lanes: std::cell::Cell::new(None), taint: taint_index(f) };
+        let mut sim = Sim { f, role, n, div, vals: HashMap::default(), vars: HashMap::default(), items: Vec::new(), evs: Vec::new(), ord: 0, sig: 0, open: None, outer: -1, diags, untagged, steps: 0, break_taken: false, in_iter2: false, decisions: prefix.clone(), dpos: 0, taken: Vec::new(), loop_depth: 0, in_role: false, unsupported: &mut unsupported, brk_ord: 0, exit_body: false, loop_ifs: f.kd.iter().any(|(k, v)| k == "g5:loop_ifs_explored" && *v != 0), loop_decisions: 0, occ: HashMap::default(), cond_memo: HashMap::default(), lane_tid, role_sig: Vec::new(), tail_stores: Vec::new(), tail_publish: Vec::new(), first_only: Vec::new(), defs: defs_index(f), lanes: std::cell::Cell::new(None), taint: taint_index(f) };
         sim.exec(0, f.stmts().len());
         if sim.steps > 2_000_000 {
             sim.diags.push(("GV-TILE-UNSUPPORTED", Severity::Error, 0, "the tile simulation exceeded its step budget (2M statements): it is incomplete, so the protocol is NOT certified".to_string()));
@@ -2327,7 +2433,8 @@ fn check_pair(f: &Function, traces: &[&Trace], n: usize, diags: &mut Vec<(&'stat
     for (ci, c) in infos.iter().enumerate().filter(|(_, x)| x.ev.carried) {
         let rc = range(&c.ev);
         for (xi, x) in infos.iter().enumerate() {
-            if xi == ci || x.ev.global || x.ev.carried {
+            // (the second simulated tile READS the carried stage by design: its accesses are checked by the simulation itself)
+            if xi == ci || x.ev.global || x.ev.carried || x.ev.iter2 {
                 continue;
             }
             let same = x.ev.tile == c.ev.tile && x.ev.slot == c.ev.slot;
@@ -2843,7 +2950,7 @@ mod plan_ring_tests {
     use crate::sched::waits::RingModel;
 
     fn ev(produce: bool, dma: bool, stmt: usize, slot: i64) -> Ev {
-        Ev { produce, tile: 0, slot, ver: 0, ord: 3, stmt, start: 0, last: 0, dma, ds: !dma, tensor: false, asyncld: false, atomic: false, plain: false, carried: false, n_acc: 1, global: false, coherent: true, outer: Default::default(), bytes: Vec::new(), bytes_unknown: false }
+        Ev { produce, tile: 0, slot, ver: 0, ord: 3, stmt, start: 0, last: 0, dma, ds: !dma, tensor: false, asyncld: false, atomic: false, plain: false, carried: false, iter2: false, n_acc: 1, global: false, coherent: true, outer: Default::default(), bytes: Vec::new(), bytes_unknown: false }
     }
 
     fn model(slots: u32, dma_iter: i64, read_iter: i64) -> RingModel {
