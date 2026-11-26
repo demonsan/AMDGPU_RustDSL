@@ -97,12 +97,39 @@ fn ctr_name(c: Ctr) -> &'static str {
     }
 }
 
+/// No completion by counter saturation for va_vdst (`vm = false`) / vm_vsrc (`vm = true`): `AMDC_MODE2_NOSAT=1` (both) / `vm` (vm_vsrc only).
+pub fn mode2_nosat(vm: bool) -> bool {
+    if mode2_llvm() {
+        return true;
+    }
+    match std::env::var("AMDC_MODE2_NOSAT").ok().as_deref() {
+        Some("1") => true,
+        Some("vm") => vm,
+        _ => false,
+    }
+}
+
+/// The public-LLVM mode-2 wait model (the default; `AMDC_MODE2_LLVM=0`: the former model, A/B only; SIInsertWaitcnts, expert mode): no completion by counter saturation (a dependency
+/// is always waited for, the count capped at the counter's max - 1) and, while VALU operations of more than one event class (XDL / TRANS /
+/// the rest) are outstanding, the va_vdst counter decrements out of order, so only a wait for 0 completes a VALU operation.
+pub fn mode2_llvm() -> bool {
+    std::env::var("AMDC_MODE2_LLVM").map_or(true, |v| v != "0")
+}
+
+fn va_mixed(st: &State) -> bool {
+    let mut cls = st.items.iter().filter(|(k, _)| k.0 == Ctr::VaVdst).map(|(_, v)| v.class);
+    match cls.next() {
+        Some(c0) => cls.any(|c| c != c0),
+        None => false,
+    }
+}
+
 /// A wait for `n` on counter `c`.
 fn wait(st: &mut State, c: Ctr, n: u32) {
     // an event class completes in order, the classes out of order with each other: while an operation is outstanding so are the `same`
     // younger operations of its class, so the counter is at least same + 1; a wait for n <= same therefore completes it (with one class
     // pending, same = younger). The scalar loads (and the scalar translations) complete out of order: only n = 0.
-    let ooo = matches!(c, Ctr::Km) || (c == Ctr::X && st.items.iter().any(|(k, _)| k.0 == Ctr::X && k.2 == 1));
+    let ooo = matches!(c, Ctr::Km) || (c == Ctr::X && st.items.iter().any(|(k, _)| k.0 == Ctr::X && k.2 == 1)) || (c == Ctr::VaVdst && mode2_llvm() && va_mixed(st));
     let done: Vec<Key> = st.items.iter().filter(|(k, v)| k.0 == c && (n == 0 || (!ooo && v.same >= n))).map(|(k, _)| *k).collect();
     for k in done {
         st.items.remove(&k);
@@ -132,7 +159,12 @@ fn issue(st: &mut State, c: Ctr, at: (usize, usize), class: u8, dst: Vec<u32>, s
         Ctr::X if class == 0 => 63,
         _ => u32::MAX,
     };
-    st.items.retain(|kk, v| !(kk.0 == c && v.class == class && v.same >= max));
+    // (AMDC_MODE2_NOSAT=1: no completion by saturation for the ALU counters - the hardware counter may saturate without stalling issue; the
+    // waits are then counted at most max - 1, see mode2_plan)
+    let nosat = mode2_nosat(c == Ctr::VmVsrc) && matches!(c, Ctr::VaVdst | Ctr::VmVsrc);
+    if !nosat {
+        st.items.retain(|kk, v| !(kk.0 == c && v.class == class && v.same >= max));
+    }
     let k = (c, at, class);
     let it = Item { younger: 0, same: 0, class, dst, src };
     st.items.insert(k, it);
@@ -476,6 +508,7 @@ pub fn mode2_plan(m: &MFunction, a: &Alloc, plan: &super::waits::Plan) -> Result
                 let mut vm = 7u32;
                 if relaxed {
                     let hit = |xs: &[u32], ys: &[u32]| xs.iter().any(|x| ys.contains(x));
+                    let mixed = mode2_llvm() && va_mixed(&st);
                     for c in [Ctr::VaVdst, Ctr::VmVsrc] {
                         for (k, v) in st.items.iter().filter(|(k, _)| k.0 == c) {
                             let dep = match c {
@@ -487,8 +520,8 @@ pub fn mode2_plan(m: &MFunction, a: &Alloc, plan: &super::waits::Plan) -> Result
                                     let src = &m2.blocks[k.1 .0].insts[k.1 .1];
                                     eprintln!("MODE2-WHY vm_vsrc: b{bi}.{ii} {:?} writes {:?} read by b{}.{} {:?} (srcs {:?})", inst.op, writes.iter().filter(|x| v.src.contains(x)).collect::<Vec<_>>(), k.1 .0, k.1 .1, src.op, v.src.iter().take(6).collect::<Vec<_>>());
                                 }
-                                // (the younger operations of its own event class: see `wait`)
-                                let cnt = v.same;
+                                // (the younger operations of its own event class: see `wait`; AMDC_MODE2_NOSAT: at most max - 1, a wait the counter can express)
+                                let cnt = if c == Ctr::VaVdst && mixed { 0 } else if mode2_nosat(c == Ctr::VmVsrc) { v.same.min(if c == Ctr::VaVdst { 14 } else { 6 }) } else { v.same };
                                 if c == Ctr::VaVdst {
                                     vd = vd.min(cnt);
                                 } else {
