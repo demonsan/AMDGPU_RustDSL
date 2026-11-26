@@ -159,6 +159,10 @@ pub struct TdmF4Body {
     /// (`tensor_load_by_wave`; with the `tdmsel` lowering token a select of the differing descriptor words and one load, no branch). The four full-tile group-1 descriptors and the per-wave origin
     /// NEGATED offsets (wave slice rows x pitch) that turn a wave's origin into the role's tile origin.
     pub op1: bool,
+    /// natural-row-order tiled weights (see `RingOpts::natural`): the fragment half adds 8 rows inside the 16-row group instead of the next group
+    pub natural: bool,
+    /// `thv`: the vendor's per-operand TDM cache policy: the activations (ring B in the swapped kernels) and their scales `th 2` (high temporal), the weights (ring A) and theirs `th 5` (regular, non-temporal in the MALL); overrides `th_data` / `th_scale`
+    pub thv: bool,
     /// discriminators of the op1 race (diagnosis only): 1 = `wait_tensor(0)` before stage 2 and before stage 3 in the vlite prologue; 2 = 1 + a cluster barrier (-3) pair after each of those waits
     pub disc: u8,
     /// `op1m`: the vendor's wave -> operand mapping: the waves of role A issue the A tile (wave 0) and the B tile (wave 1), the waves of role B the A scales (wave 2) and the B scales (wave 3)
@@ -412,6 +416,13 @@ impl TdmF4Body {
         cp.th = self.th_data;
         let mut cps = amdgpu_dsl::TdmCpol::default();
         cps.th = self.th_scale;
+        let (mut cpa, mut cpb, mut cpsa, mut cpsb) = (cp, cp, cps, cps);
+        if self.thv {
+            cpa.th = 5;
+            cpsa.th = 5;
+            cpb.th = 2;
+            cpsb.th = 2;
+        }
         let (g1a, g1b, g1sa, g1sb) = (self.g1a, self.g1b, self.g1sa, self.g1sb);
         // half-row requests: the second TDM reads the second half of every row (global origin + half a row, LDS address + half a row)
         let half_bytes = (64 * self.sh.ks) as i32 / 2;
@@ -438,28 +449,28 @@ impl TdmF4Body {
         if do_a {
             ra.write(b, |b| {
                 if let Some(h) = self.g1a_h {
-                    b.tensor_load_to_lds(Opnd::Val(g0a.expect("descriptor")), Opnd::Val(h), None, cp);
-                    b.tensor_load_to_lds(Opnd::Val(g0a_h.expect("half descriptor")), Opnd::Val(h), None, cp);
+                    b.tensor_load_to_lds(Opnd::Val(g0a.expect("descriptor")), Opnd::Val(h), None, cpa);
+                    b.tensor_load_to_lds(Opnd::Val(g0a_h.expect("half descriptor")), Opnd::Val(h), None, cpa);
                 } else {
-                    b.tensor_load_to_lds(Opnd::Val(g0a.expect("descriptor")), Opnd::Val(g1a), None, cp);
+                    b.tensor_load_to_lds(Opnd::Val(g0a.expect("descriptor")), Opnd::Val(g1a), None, cpa);
                 }
             });
         }
         if do_b {
             rb.write(b, |b| {
                 if let Some(h) = self.g1b_h {
-                    b.tensor_load_to_lds(Opnd::Val(g0b.expect("descriptor")), Opnd::Val(h), None, cp);
-                    b.tensor_load_to_lds(Opnd::Val(g0b_h.expect("half descriptor")), Opnd::Val(h), None, cp);
+                    b.tensor_load_to_lds(Opnd::Val(g0b.expect("descriptor")), Opnd::Val(h), None, cpb);
+                    b.tensor_load_to_lds(Opnd::Val(g0b_h.expect("half descriptor")), Opnd::Val(h), None, cpb);
                 } else {
-                    b.tensor_load_to_lds(Opnd::Val(g0b.expect("descriptor")), Opnd::Val(g1b), None, cp);
+                    b.tensor_load_to_lds(Opnd::Val(g0b.expect("descriptor")), Opnd::Val(g1b), None, cpb);
                 }
             });
         }
         if do_a && !self.noscale {
-            rsa.write(b, |b| b.tensor_load_to_lds(Opnd::Val(g0sa.expect("descriptor")), Opnd::Val(g1sa), None, cps));
+            rsa.write(b, |b| b.tensor_load_to_lds(Opnd::Val(g0sa.expect("descriptor")), Opnd::Val(g1sa), None, cpsa));
         }
         if do_b && !self.noscale {
-            rsb.write(b, |b| b.tensor_load_to_lds(Opnd::Val(g0sb.expect("descriptor")), Opnd::Val(g1sb), None, cps));
+            rsb.write(b, |b| b.tensor_load_to_lds(Opnd::Val(g0sb.expect("descriptor")), Opnd::Val(g1sb), None, cpsb));
         }
         if let Some(t0) = stamp_t0 {
             let t1 = cyc(b);
@@ -482,6 +493,7 @@ impl TdmF4Body {
         let (arow, brow) = (64 * sh.ks + self.row_pad, 64 * sh.ks + self.row_pad);
         let srow_bytes = 4 * sh.ks;
         let (perm_c, scale_shuf_c, pre3_c, row1_c) = (self.perm, self.scale_shuf, self.pre3, self.row1);
+        let nat_c = self.natural;
         let pre3b_c = self.pre3 && self.pre3b;
         let (abase, bbase, sabase, sbbase) = (self.abase, self.bbase, self.sabase, self.sbbase);
         let (a_s, b_s, sa_s, sb_s) = (self.a.clone(), self.b.clone(), self.sa.clone(), self.sb.clone());
