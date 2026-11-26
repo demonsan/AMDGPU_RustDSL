@@ -811,7 +811,11 @@ pub fn gemm_tdm_stage_f4_ring(name: &str, sh: F4Shape, coop: bool, grouped: bool
     let (tile_m, tile_n) = if ring.swap { (bn, bm) } else { (bm, bn) };
     // A / B rows in LDS: 64 ks bytes + the TDM padding (`pad`: planner-chosen, conflict-free fragment reads)
     let row_pad_plain = if pad { if ring.perm() { f4_row_pad_perm(sh.ks) } else { f4_row_pad(sh.ks) } } else { 0 };
-    let row_pad = if ring.pre3 && !ring.b_rowmajor { 0 } else { row_pad_plain };   // the B ring's row padding (`b_rowmajor`: the A ring is in tiles, the B ring keeps its pad)
+    // `_padp` (row-major activations ring next to a tiled weights ring): 16 bytes of padding per TWO rows (TDM pad interval 64 dwords, 4 dwords) instead of per row: row r at (r >> 1) x 272 + (r & 1) x 128, conflict-free for the 16-row fragment reads, and 2 KB per slot smaller: `row_pad` is then the AVERAGE 8 (row pitch 136) in the sizes and block offsets
+    let padp = name.contains("_padp") && ring.pre3 && ring.b_rowmajor;
+    // `_pad8`: 8 bytes of padding per row instead of 16 (row pitch 136: 2 KB less LDS per slot, the same saving as `_padp` with the plain per-row pad encoding)
+    let pad8 = name.contains("_pad8") && ring.pre3 && ring.b_rowmajor;
+    let row_pad = if ring.pre3 && !ring.b_rowmajor { 0 } else if padp || pad8 { 8 } else { row_pad_plain };   // the B ring's row padding (`b_rowmajor`: the A ring is in tiles, the B ring keeps its pad)
     let row_l = 64 * sh.ks + if ring.pre3 { 0 } else { row_pad };   // the A ring's row length
     let row_l_b = 64 * sh.ks + row_pad;
     let mut b = FnBuilder::new(name, (sh.waves() * 32) as u32);
@@ -1323,6 +1327,18 @@ pub fn gemm_tdm_stage_f4_ring(name: &str, sh: F4Shape, coop: bool, grouped: bool
     let b_row_m = b.add_i32(b_row, m);
     let bbase = b.mul_i32(b_row_m, Opnd::I32(row_l_b));
     let bbase = b.add_i32(bbase, h16);
+    // _padp: the odd rows of a pair sit at 128 + 272 k, not 136 + 272 k: the lane's row (the wave's rows are even) corrects by 8 (m & 1)
+    let bbase = if padp {
+        // (non-negative terms, so that the tile bounds are provable): the pair (r >> 1) x 272 + the odd row 128 + the lane's 16-byte slot
+        let rp = b.let_(Op::LshrI32(Opnd::Val(b_row_m), Opnd::I32(1)));
+        let rp272 = b.mul_i32(rp, Opnd::I32(272));
+        let m1 = b.let_(Op::AndI32(Opnd::Val(m), Opnd::I32(1)));
+        let m128 = b.let_(Op::ShlI32(Opnd::Val(m1), Opnd::I32(7)));
+        let x = b.add_i32(rp272, m128);
+        b.add_i32(x, h16)
+    } else {
+        bbase
+    };
     let bbase = if ring.pre3 && !ring.b_rowmajor {
         let gb = b.mul_i32(wj, Opnd::I32(sh.tn * 1024 * sh.ks));
         let m16 = b.let_(Op::ShlI32(Opnd::Val(m), Opnd::I32(4)));
@@ -1388,7 +1404,7 @@ pub fn gemm_tdm_stage_f4_ring(name: &str, sh: F4Shape, coop: bool, grouped: bool
     // swap: the A ring holds the B matrix (shared along the cluster column) and the B ring the A matrix (shared along the cluster row)
     let (mask_row, mask_col) = if ring.swap { (mask_col, mask_row) } else { (mask_row, mask_col) };
     let k128 = b.let_(Op::LshrI32(Opnd::Val(kk), Opnd::I32(7)));
-    let rpad = (row_pad > 0).then(|| ((16 * sh.ks) as u16, (row_pad / 4) as u16));
+    let rpad = (row_pad > 0).then(|| if padp { ((32 * sh.ks) as u16, 4u16) } else { ((16 * sh.ks) as u16, (row_pad / 4) as u16) });
     let (g1a, g1b) = if ring.pre3 && ring.b_rowmajor {
         let p16 = b.mul_i32(pitch, Opnd::I32(16));
         let slice = 64 * sh.ks * 16;
