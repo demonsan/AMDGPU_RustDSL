@@ -106,7 +106,16 @@ int main(int argc, char** argv) {
     uint8_t *dA, *dB, *dSA, *dSB; float* dC;
     // LDA_PAD=bytes: the A / B rows at a pitch of K / 2 + pad bytes (kernarg lda @72; only the `_lda` kernels read it)
     const size_t lda_pad = getenv("LDA_PAD") ? (size_t)atoi(getenv("LDA_PAD")) : 0;
-    HC(hipMalloc(&dA, (size_t)M * (KB + lda_pad))); HC(hipMalloc(&dB, (size_t)N * (KB + lda_pad))); HC(hipMalloc(&dSA, SA.size())); HC(hipMalloc(&dSB, SB.size())); const bool bf16 = getenv("OUT_BF16") != nullptr;   // the kernel writes bf16 (RNE), M x N x 2 bytes
+    HC(hipMalloc(&dA, (size_t)M * (KB + lda_pad))); HC(hipMalloc(&dB, (size_t)N * (KB + lda_pad))); HC(hipMalloc(&dSA, SA.size())); HC(hipMalloc(&dSB, SB.size())); const bool bf16 = getenv("OUT_BF16") != nullptr && atoi(getenv("OUT_BF16")) != 0;   // the kernel writes bf16 (RNE), M x N x 2 bytes (OUT_BF16 is read by VALUE: 0 = f32)
+    {
+        // launch contract: the output type of the host buffer must be the kernel's (the name carries `_bf16` / `_dst` for bf16 kernels; the code-object metadata key `.amdc_out_type` replaces this when present)
+        const std::string kns = kn;
+        const bool name_bf16 = kns.find("_bf16") != std::string::npos || kns.find("_dst") != std::string::npos;
+        if (name_bf16 != bf16 && !getenv("ALLOW_OUT_MISMATCH")) {
+            fprintf(stderr, "g1250_f4own: REFUSED: the kernel `%s` writes %s but OUT_BF16 selects %s output (set OUT_BF16=%d, or ALLOW_OUT_MISMATCH=1)\n", kn, name_bf16 ? "bf16" : "f32", bf16 ? "bf16" : "f32", name_bf16 ? 1 : 0);
+            return 2;
+        }
+    }
     HC(hipMalloc(&dC, (size_t)M * N * (bf16 ? 2 : 4)));
     // BPRESHUF=1: the B matrix and its scales pre-shuffled for the swapped-operand kernels (the vendor's ABpreShuffle for the WMMA-A operand): bits 3 and 4 of the row index exchanged within every 32-row block;
     // the reference below keeps reading the original B / SB. A kernel declares it in its metadata (.amdc_b_preshuffle) and the launch is refused when kernel and host disagree.
