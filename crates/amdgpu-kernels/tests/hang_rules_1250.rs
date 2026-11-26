@@ -1273,6 +1273,45 @@ fn pos_br_scc() {
     asm_positive(&inject("tensor_load_to_lds", &["s_cmp_lt_i32 s4, 0", "s_mov_b32 s5, 1", "s_cbranch_scc1 .Lmx1", "s_nop 0", ".Lmx1:"]));
 }
 // --------------------------------------------------------------------------------------------------------------------------------------------
+// GV-1250-WMMA-REUSE (target::gfx1250::reuse: a reuse bit needs the next matrix instruction to read the same absolute register)
+
+const RW: &str = "v_wmma_scale_f32_32x16x128_f4";
+
+#[test]
+fn mut_wmma_reuse() {
+    let m = |ls: &[String]| {
+        let v: Vec<&str> = ls.iter().map(|s| s.as_str()).collect();
+        asm_mutation(&inject("tensor_load_to_lds", &v), "GV-1250-WMMA-REUSE")
+    };
+    // the next WMMA reads another A
+    m(&[format!("{RW} v[32:47], v[0:15], v[16:23], v[32:47], v24, v25 matrix_a_reuse"), format!("{RW} v[48:63], v[100:115], v[16:23], v[48:63], v24, v25")]);
+    // the same text, but a window switch moves A to another register
+    m(&[format!("{RW} v[32:47], v[0:15], v[16:23], v[32:47], v24, v25 matrix_a_reuse"), "s_set_vgpr_msb 0x1".to_string(), format!("{RW} v[48:63], v[0:15], v[16:23], v[48:63], v24, v25"), "s_set_vgpr_msb 0x0".to_string()]);
+    // an LDS load overwrites B between
+    m(&[format!("{RW} v[32:47], v[0:15], v[16:23], v[32:47], v24, v25 matrix_b_reuse"), "ds_load_b128 v[16:19], v200".to_string(), format!("{RW} v[48:63], v[0:15], v[16:23], v[48:63], v24, v25")]);
+    // a VALU between
+    m(&[format!("{RW} v[32:47], v[0:15], v[16:23], v[32:47], v24, v25 matrix_a_reuse"), "v_mov_b32_e32 v200, 0".to_string(), format!("{RW} v[48:63], v[0:15], v[16:23], v[48:63], v24, v25")]);
+    // no next matrix instruction
+    m(&[format!("{RW} v[32:47], v[0:15], v[16:23], v[32:47], v24, v25 matrix_a_reuse")]);
+}
+
+#[test]
+fn pos_wmma_reuse() {
+    let p = |ls: &[String]| {
+        let v: Vec<&str> = ls.iter().map(|s| s.as_str()).collect();
+        asm_positive(&inject("tensor_load_to_lds", &v))
+    };
+    // adjacent, and over an LDS load of another register, a window switch that keeps A, and scalar code (the vendor's practice)
+    p(&[format!("{RW} v[32:47], v[0:15], v[16:23], v[32:47], v24, v25 matrix_a_reuse"), format!("{RW} v[48:63], v[0:15], v[64:71], v[48:63], v24, v25")]);
+    p(&[
+        format!("{RW} v[32:47], v[0:15], v[16:23], v[32:47], v24, v25 matrix_a_reuse matrix_b_reuse"),
+        "ds_load_b128 v[100:103], v200".to_string(),
+        "s_set_vgpr_msb 0x0".to_string(),
+        "s_add_co_u32 s40, s40, 1".to_string(),
+        format!("{RW} v[48:63], v[0:15], v[16:23], v[48:63], v24, v25"),
+    ]);
+}
+
 // coverage: RULES <-> tests
 
 /// rule id -> the stem of its two tests (`mut_<stem>`, `pos_<stem>`)
@@ -1308,6 +1347,7 @@ const COVERAGE: &[(&str, &str)] = &[
     ("GV-1250-SCHED-MODE", "sched_mode"),
     ("GV-1250-SETREG-MSB", "setreg_msb"),
     ("GV-1250-BR-SCC", "br_scc"),
+    ("GV-1250-WMMA-REUSE", "wmma_reuse"),
 ];
 
 #[test]
