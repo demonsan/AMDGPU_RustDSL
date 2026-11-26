@@ -66,7 +66,7 @@ pub fn kernel_by_name_raw(name: &str) -> Option<amdgpu_dsl::Function> {
     if let Some(rest) = name.strip_prefix("exp_gemm_g1250_tdm_stage_f4_256x256_ks2_s") {
         if rest.len() > 1 && rest[1..].starts_with("_epit_roles_c4x4_lock") && matches!(rest.as_bytes()[0], b'2'..=b'5') {
             let tail = &rest[1 + "_epit_roles_c4x4_lock".len()..];
-            if tail.split('_').filter(|s| !s.is_empty()).all(|tok| ["relax", "xmutwait", "xmutkey", "split", "xpipe", "xpipe2", "nowin", "sshuf", "pre3", "stamps", "xnowmma", "xnoload", "persist", "bf16", "rcarry", "cw64", "cw128", "tst", "static", "spread", "mode2", "msbg", "diag", "sshuf", "row1", "xbub", "ahead2", "vloop", "vcarry", "vnocarry", "vnocarry2", "vfour", "vlite", "vburst", "wo2", "wo1", "segv", "vipf", "vchunk", "vchunk2", "brm", "pad272", "op1", "op1b", "vrow1", "vsch", "vrg", "vrgy", "vrgx", "op1m", "dsc1", "dsc2", "ord1", "ord2", "ord3", "bf16"].contains(&tok)) {
+            if tail.split('_').filter(|s| !s.is_empty()).all(|tok| ["relax", "xmutwait", "xmutkey", "split", "xpipe", "xpipe2", "nowin", "sshuf", "pre3", "stamps", "xnowmma", "xnoload", "persist", "bf16", "rcarry", "cw64", "cw128", "tst", "static", "spread", "mode2", "msbg", "diag", "sshuf", "row1", "xbub", "ahead2", "vloop", "vcarry", "vnocarry", "vnocarry2", "vfour", "vlite", "vburst", "wo2", "wo1", "segv", "vipf", "vchunk", "vchunk2", "brm", "pad272", "op1", "op1b", "vrow1", "vsch", "vrg", "vrgy", "vrgx", "op1m", "dsc1", "dsc2", "ord1", "ord2", "ord3", "thv", "nat", "bf16"].contains(&tok)) {
                 return Some(crate::probes::g1250_gemm::gemm_tdm_stage_f4_256x256_ks1_cluster(name));
             }
         }
@@ -75,7 +75,7 @@ pub fn kernel_by_name_raw(name: &str) -> Option<amdgpu_dsl::Function> {
     if let Some(rest) = name.strip_prefix("exp_gemm_g1250_tdm_stage_f4_256x256_ks1_s") {
         if rest.len() > 1 && rest[1..].starts_with("_epit_roles_c4x4_lock") && matches!(rest.as_bytes()[0], b'2'..=b'5') {
             let tail = &rest[1 + "_epit_roles_c4x4_lock".len()..];
-            if tail.split('_').filter(|s| !s.is_empty()).all(|tok| ["relax", "xmutwait", "xmutkey", "split", "xpipe", "xpipe2", "nowin", "sshuf", "pre3", "stamps", "xnowmma", "xnoload", "persist", "bf16", "rcarry", "cw64", "cw128", "tst", "static", "spread", "mode2", "msbg", "diag", "sshuf", "row1", "xbub", "ahead2", "vloop", "vcarry", "vnocarry", "vnocarry2", "vfour", "vlite", "vburst", "wo2", "wo1", "segv", "vipf", "vchunk", "vchunk2", "brm", "pad272", "op1", "op1b", "vrow1", "vsch", "vrg", "vrgy", "vrgx", "op1m", "dsc1", "dsc2", "ord1", "ord2", "ord3", "bf16"].contains(&tok)) {
+            if tail.split('_').filter(|s| !s.is_empty()).all(|tok| ["relax", "xmutwait", "xmutkey", "split", "xpipe", "xpipe2", "nowin", "sshuf", "pre3", "stamps", "xnowmma", "xnoload", "persist", "bf16", "rcarry", "cw64", "cw128", "tst", "static", "spread", "mode2", "msbg", "diag", "sshuf", "row1", "xbub", "ahead2", "vloop", "vcarry", "vnocarry", "vnocarry2", "vfour", "vlite", "vburst", "wo2", "wo1", "segv", "vipf", "vchunk", "vchunk2", "brm", "pad272", "op1", "op1b", "vrow1", "vsch", "vrg", "vrgy", "vrgx", "op1m", "dsc1", "dsc2", "ord1", "ord2", "ord3", "thv", "nat", "bf16"].contains(&tok)) {
                 return Some(crate::probes::g1250_gemm::gemm_tdm_stage_f4_256x256_ks1_cluster(name));
             }
         }
@@ -88,7 +88,7 @@ pub fn kernel_by_name_raw(name: &str) -> Option<amdgpu_dsl::Function> {
         return Some(crate::probes::g1250_gemm::gemm_tdm_stage_f4_256x256_ks4_s2_cluster(name, 4, 4));
     }
     // the 4-slot tiled-operand loop of the pre-tiled-A dispatch (`choose_bf16_ab_shuffled`)
-    if name == "gemm_g1250_tdm_stage_f4_256x256_ks2_s4_epit_roles_c4x4_lock_bf16_cw128_persist_static_vloop_pre3_vchunk_vfour_mode2_msbg_sshuf_row1_vrow1_vsch" {
+    if name == "gemm_g1250_tdm_stage_f4_256x256_ks2_s4_epit_roles_c4x4_lock_bf16_cw128_persist_static_vloop_pre3_vchunk_vfour_mode2_msbg_sshuf_row1_vrow1_nat_vsch_vrg" {
         return Some(crate::probes::g1250_gemm::gemm_tdm_stage_f4_256x256_ks1_cluster(name));
     }
     if ["gemm_g1250_tdm_stage_f4_256x256_ks4_s2_epit_roles_c4x4_lock_persist_carry_sshuf_row1", "gemm_g1250_tdm_stage_f4_256x128_ks4_s2_epit_roles_c4x4_lock_sshuf_row1", "exp_gemm_g1250_tdm_stage_f4_256x256_ks4_s2_epit_roles_c4x4_lock_persist_carry_sshuf_row1_stamps"].contains(&name) {
