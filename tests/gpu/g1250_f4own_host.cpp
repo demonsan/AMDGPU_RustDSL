@@ -311,10 +311,10 @@ int main(int argc, char** argv) {
         double maxrel_b = 0;
         printf("{\"host\":\"g1250_f4own\",\"kernel\":\"%s\",\"M\":%d,\"N\":%d,\"K\":%d,\"bad\":%zu,\"band\":[%d,%d],\"ok\":%s}\n", argv[2], M, N, K, badv.size(), band0, band0 + nb - 1, badv.empty() ? "true" : "false");
         (void)maxrel_b;
-        return badv.empty() ? 0 : 1;
+        if (!getenv("CHECK_SAMPLED_TOO")) return badv.empty() ? 0 : 1;   // (CHECK_SAMPLED_TOO=1: continue with the sampled-row check below, 256 rows)
     }
     // fp32 reference on sampled rows (all columns)
-    const int nrows = getenv("CHECK_ROWS") ? atoi(getenv("CHECK_ROWS")) : 16;
+    const int nrows = (getenv("CHECK_BAND") && getenv("CHECK_SAMPLED_TOO")) ? 256 : (getenv("CHECK_ROWS") ? atoi(getenv("CHECK_ROWS")) : 16);
     long bad = 0; double maxrel = 0;
     // MISMAP=1: per checked row, the wrong elements per workgroup tile column (a bisect aid for cluster / multicast kernels: which operand slices never arrived)
     const bool mismap = getenv("MISMAP") != nullptr;
