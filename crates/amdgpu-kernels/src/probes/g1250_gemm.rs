@@ -2808,7 +2808,9 @@ for q in 0..8i32 {
     if ring.scale_shuf {
         f.kd.push(("scale_preshuffle".into(), 1));   // the E8M0 scales of A and B in the aiter layout [rows / 32][K / 128][32 rows][4 bytes] (host SCALE_SHUF=1): a launch with row-major scales is refused
     }
-    if ring.pre3 && ring.natural {
+    if ring.pre3 && ring.natural && ring.b_rowmajor {
+        f.kd.push(("b_preshuffle".into(), 6));   // 6 = aiter's BpreShuffle contract: the weights in 16 x 16-byte tiles in natural row order (shuffle_weight_f4), the plain shuffled SB, ROW-MAJOR activations (the swapped epilogue's row exchange is done by the staging addresses)
+    } else if ring.pre3 && ring.natural {
         f.kd.push(("b_preshuffle".into(), 3));   // 3 = the vendor's ABpreShuffle layout (aiter): A and B in 16 x 16-byte tiles, natural row order, plain shuffled scales; the swapped epilogue's row exchange is done by the lane addressing
     } else if ring.pre3 && ring.preshuf && ring.b_rowmajor {
         f.kd.push(("b_preshuffle".into(), 5));   // 5 = 4 with a row-major B RING (the swapped bf16 kernels: the activations stay row-major, the weights are 1 + 3: rows 3 / 4 exchanged, then 16 x 16-byte tiles)
