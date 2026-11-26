@@ -106,7 +106,7 @@ int main(int argc, char** argv) {
     uint8_t *dA, *dB, *dSA, *dSB; float* dC;
     // LDA_PAD=bytes: the A / B rows at a pitch of K / 2 + pad bytes (kernarg lda @72; only the `_lda` kernels read it)
     const size_t lda_pad = getenv("LDA_PAD") ? (size_t)atoi(getenv("LDA_PAD")) : 0;
-    HC(hipMalloc(&dA, (size_t)M * (KB + lda_pad))); HC(hipMalloc(&dB, (size_t)N * (KB + lda_pad))); HC(hipMalloc(&dSA, SA.size())); HC(hipMalloc(&dSB, SB.size())); const bool bf16 = getenv("OUT_BF16") != nullptr;   // the kernel writes bf16 (RNE), M x N x 2 bytes
+    HC(hipMalloc(&dA, (size_t)M * (KB + lda_pad))); HC(hipMalloc(&dB, (size_t)N * (KB + lda_pad))); HC(hipMalloc(&dSA, SA.size())); HC(hipMalloc(&dSB, SB.size())); const bool bf16 = getenv("OUT_BF16") && strcmp(getenv("OUT_BF16"), "0") != 0;   // the kernel writes bf16 (RNE), M x N x 2 bytes
     HC(hipMalloc(&dC, (size_t)M * N * (bf16 ? 2 : 4)));
     // BPRESHUF=1: the B matrix and its scales pre-shuffled for the swapped-operand kernels (the vendor's ABpreShuffle for the WMMA-A operand): bits 3 and 4 of the row index exchanged within every 32-row block;
     // the reference below keeps reading the original B / SB. A kernel declares it in its metadata (.amdc_b_preshuffle) and the launch is refused when kernel and host disagree.
@@ -114,6 +114,7 @@ int main(int argc, char** argv) {
     const bool bpreshuf = bpremode != 0;
     g1250_check_bpreshuf(argv[1], kn, bpremode);
     g1250_check_scale_shuf(argv[1], kn, getenv("SCALE_SHUF") != nullptr);
+    g1250_check_out_type(argv[1], kn, bf16);
     auto bpre_rows = [&](const std::vector<uint8_t>& s, int rows, size_t rowbytes) {
         std::vector<uint8_t> out(s.size());
         for (int r = 0; r < rows; r++) {
