@@ -2777,10 +2777,12 @@ mod mode2 {
                         let dep = if it.alu { !valu && (hit(&reads, &it.dst) || hit(&writes, &it.dst) || hit(&writes, &it.src)) } else { hit(&writes, &it.src) };
                         if dep {
                             let e = needs.entry(i).or_insert((15, 7));
+                            // (AMDC_MODE2_NOSAT: at most 14 / 6 - a count the counter can express: see check.rs)
+                            let nosat = std::env::var("AMDC_MODE2_NOSAT").map_or(false, |x| x == "1");
                             if it.alu {
-                                e.0 = e.0.min(it.same);
+                                e.0 = e.0.min(if nosat { it.same.min(14) } else { it.same });
                             } else {
-                                e.1 = e.1.min(it.same);
+                                e.1 = e.1.min(if nosat { it.same.min(6) } else { it.same });
                             }
                         }
                         if dep && reported.insert((i, *k)) {
@@ -2795,7 +2797,9 @@ mod mode2 {
                     for it in st.items.values_mut().filter(|x| x.alu && x.class == class) {
                         it.same = (it.same + w).min(64);
                     }
-                    st.items.retain(|_, x| !(x.alu && x.same >= 15));
+                    if !std::env::var("AMDC_MODE2_NOSAT").map_or(false, |x| x == "1") {
+                        st.items.retain(|_, x| !(x.alu && x.same >= 15));
+                    }
                     if !writes.is_empty() || !reads.is_empty() {
                         st.items.insert(i, It { alu: true, class, same: 0, ctr: 0, cy: 0, dst: writes, src: reads });
                     }
@@ -2810,7 +2814,9 @@ mod mode2 {
                             it.cy = (it.cy + 1).min(64);
                         }
                     }
-                    st.items.retain(|_, x| !(!x.alu && x.same >= 7));
+                    if !std::env::var("AMDC_MODE2_NOSAT").map_or(false, |x| x == "1") {
+                        st.items.retain(|_, x| !(!x.alu && x.same >= 7));
+                    }
                     if !reads.is_empty() {
                         st.items.insert(i, It { alu: false, class, same: 0, ctr, cy: 0, dst: Vec::new(), src: reads });
                     }
