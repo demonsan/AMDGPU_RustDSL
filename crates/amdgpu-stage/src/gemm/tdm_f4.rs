@@ -618,10 +618,12 @@ impl TdmF4Body {
                 b.end_if();
             }
             // stage 0 landed: first tile [s0 .. s3] (8 operations of the wave): leave 6; later tile [s0 .. s3, last chunk stores (2)]: leave 8
+            // (with `k` = the tensor operations of a stage per wave - 2, or 1 with op1: first tile 3 k, later tile 3 k + 2 (the two store halves are younger than the carried stages))
+            let kops = self.ops_per_stage() as i64;
             b.begin_if(Opnd::Val(first));
-            b.wait_tensor(6);
+            b.wait_tensor((3 * kops) as u8);
             b.else_();
-            b.wait_tensor(8);
+            b.wait_tensor((3 * kops + 2) as u8);
             b.end_if();
         } else if v2 {
             // the queue of the wave at a tile start: [half-0 store, half-1 store] of the previous tile (none in the first tile: the waits are then no-ops); stage 0 / 1 go into the free slots 0 / 1,

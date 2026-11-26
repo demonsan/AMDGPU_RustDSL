@@ -1543,11 +1543,21 @@ pub fn gemm_tdm_stage_f4_ring(name: &str, sh: F4Shape, coop: bool, grouped: bool
     let ovl_ctx = ovl_vars.as_ref().map(|(hp, ptrs, prev)| amdgpu_stage::gemm::tdm_f4::Ovl { ptrs: ptrs.clone(), hp: *hp, prev: prev.clone(), groups: ring.ovl as i32 / 2, burst: ring.ovl_burst });
     // `_op1`: one tensor operation per wave per stage: the whole operand tile on the role's wave 0, the whole scale tile on its wave 1 (full-tile group-1 descriptors; origins = the wave's origin minus its slice offset)
     let g1f: [Option<ValueId>; 4] = if op1 {
-        assert!(ring.roles && !ring.pre3 && !ring.b_rowmajor && splitk == 0 && !hreq_a && !hreq_b, "op1: the role-split, row-major-ring, non-split-K kernels");
-        let (ga, gb_) = (
-            g1(&mut b, pa, a_org, 1, Opnd::I32(64 * sh.ks), rpa * 2, Opnd::Val(pitch), (64 * sh.ks) as u16, mask_row, rpad),
-            g1(&mut b, pb, b_org, 1, Opnd::I32(64 * sh.ks), rpb * 2, Opnd::Val(pitch), (64 * sh.ks) as u16, mask_col, rpad),
-        );
+        assert!(ring.roles && !ring.b_rowmajor && splitk == 0 && !hreq_a && !hreq_b, "op1: the role-split, non-split-K kernels (row-major rings or both rings in 16 x 16-byte tiles)");
+        let (ga, gb_) = if ring.pre3 {
+            // both rings in tiles: one tensor row = the stage slice of a 16-row group, the whole operand tile = 2 x the rows of a wave's half
+            let p16 = b.mul_i32(pitch, Opnd::I32(16));
+            let slice = 64 * sh.ks * 16;
+            (
+                g1(&mut b, pa, a_org, 1, Opnd::I32(slice), rpa * 2 / 16, Opnd::Val(p16), slice as u16, mask_row, None),
+                g1(&mut b, pb, b_org, 1, Opnd::I32(slice), rpb * 2 / 16, Opnd::Val(p16), slice as u16, mask_col, None),
+            )
+        } else {
+            (
+                g1(&mut b, pa, a_org, 1, Opnd::I32(64 * sh.ks), rpa * 2, Opnd::Val(pitch), (64 * sh.ks) as u16, mask_row, rpad),
+                g1(&mut b, pb, b_org, 1, Opnd::I32(64 * sh.ks), rpb * 2, Opnd::Val(pitch), (64 * sh.ks) as u16, mask_col, rpad),
+            )
+        };
         let (gsa, gsb) = if ring.scale_shuf {
             let k4 = b.let_(Op::LshrI32(Opnd::Val(kk), Opnd::I32(2)));
             (
