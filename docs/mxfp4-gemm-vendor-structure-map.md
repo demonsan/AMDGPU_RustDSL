@@ -241,3 +241,19 @@ S3 (the vendor's fragment-set rotation and load / wait placement): the authored 
 ### 10.12 Fixed VGPR groups for the fragment sets (`vrg`; MI450 node, docker, 2026-11-25)
 
 `FnBuilder::reg_group` pins a value or loop variable into one 256-register VGPR group; `_vrg` (exp-only token) uses it on the scheduled row-packed 4-slot loop in the vendor's layout: the 32 accumulator tiles 8 per group (128 registers per group), the A fragments of the carried / next set in group 1 and of the in-step set in group 2, the B fragments in groups 3 and 0, every scale register in group 0 (the scale operands of a WMMA are read without the VGPR MSBs and must be in v0 .. v255). Bit-exact on 5 shapes. Effect on the loop: `s_set_vgpr_msb` 135 -> 91 per edge (vendor 68), waits 54 -> 42, `s_wait_alu` 28 -> 16, the loads evenly spaced (`D.......D.......`). 16384^2 x 8192, paired: random data 28.20 / 28.15 nJ per WMMA vs 28.36 / 28.35 without (-0.6 %), zero-data cycles 289.5 / 288.1 us at 1016 / 1012 MHz vs 279.7 / 279.3 us at 1005 MHz (+3.5 %: worse): no gain; the vendor 25.3 nJ / 245 - 252 us. The register-window layout is not the missing factor of the loop either (the replica rename experiment of 10.10 said the same from the other side).
+
+### 10.13 One tensor op per wave is slower; the scheduler recipe is exhausted; the tiled-operand loop wins at the 16384^2 class (MI450 node, docker, 2026-11-26)
+
+With the race fixed (the mode-2 wait plan no longer completes a dependency by counter saturation; see the wait-model notes), the one-operation-per-wave arrangement (`op1b`, `op1m`) was re-timed against the scheduled loop (`vsch`), the shipped kernel and the vendor at 16384^2 x 8192 and 8192^3 (paired sustained, zero-data cycles): `op1b` +17 % cycles, `op1m` +4.6 % cycles over `vsch` (random data +1 .. +2 % energy): the vendor's wave -> operand split is not a lever for our loop. The scheduler tokens on top of the recipe (`wmmawar` 16 / 48 / 64, `hoist` 16 / 128, `hzfill`, `ldahead32` 4 / 8, `wsink`, `slotfill`, `ldsink` 8; all bit-exact) change nothing (+-0.5 % cycles; `ldsink` +13 %). `vsch` against the shipped kernel is -1.6 .. -2.9 % at 16384^2 x 8192 and level or slightly behind elsewhere: not promoted.
+
+What does move the loop is the operand layout of the A matrix: `vfour` (the 4-slot loop on A and B in the vendor's 16 x 16-byte tiles, host `BPRESHUF=4`) with row-packed scales and the scheduler recipe (`..._vfour_mode2_msbg_sshuf_row1_vrow1_vsch`), bit-exact on 9 shapes and the hardware band check. Sustained, 2 sessions x 2 rounds, nJ per WMMA (shipped kernel / this loop / vendor BpreShuffle / vendor ABpreShuffle):
+
+| shape | shipped | tiled loop | vendor B | vendor AB | tiled vs shipped |
+|---|---|---|---|---|---|
+| 8192^3 | 27.0 .. 27.3 | 26.8 .. 27.1 | 26.2 .. 26.7 | 24.3 .. 24.7 | -0.6 .. -1.2 % |
+| 16384^2 x 4096 | 30.9 .. 31.1 | 30.6 .. 30.9 | 28.0 .. 28.4 | 27.5 .. 27.6 | -0.3 .. -0.8 % |
+| 16384^2 x 8192 | 28.7 .. 29.1 | 27.7 .. 27.8 | 25.2 .. 25.5 | 24.1 .. 24.2 | -3.2 .. -4.3 % |
+| 16384^2 x 12288 | 28.1 .. 28.2 | 26.5 .. 26.6 | 25.7 .. 25.8 | 23.4 .. 23.5 | -5.6 .. -5.8 % |
+| 16384^2 x 16384 | 27.8 .. 28.0 | 26.3 .. 26.4 | 24.7 .. 24.9 | 23.0 .. 23.2 | -6.0 .. -6.2 % |
+
+(zero-data cycles at 16384^2 x 8192: shipped 349 k, scheduled row-gather loop 282 k, tiled loop 295 k at a higher clock, vendor B 247 k, vendor AB 227 k). The tiled loop needs A (the activations) in the same tiles as the vendor's ABpreShuffle API: `choose_bf16_ab_shuffled` is the opt-in dispatch for such callers (at least 4 tiles per workgroup; the measured win is the 16384^2 class with K >= 8192, level with the shipped kernel elsewhere; `None` = no kernel of ours takes a tiled A there). Its loops are 8 KB each (two role loops, more than the 4 KB per-SIMD instruction store): the placement tuning (`tools/mi450/place_tune.sh`) is still to be done on hardware.
