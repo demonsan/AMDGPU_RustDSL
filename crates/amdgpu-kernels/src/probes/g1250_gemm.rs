@@ -666,7 +666,7 @@ pub struct RingOpts {
     /// operand swap: the WMMA's A operand is the B matrix (tile rows = N) and its B operand the A matrix, so a lane's accumulator holds 8 CONSECUTIVE columns of C for a fixed row (instead of 8
     /// consecutive rows of one column): with `bf16` output the epilogue packs them and stores 16 bytes per lane straight from the registers (no LDS staging, no tensor store). Needs bm == bn.
     pub swap: bool,
-    /// the B matrix (the WMMA-A operand in swap mode) and its scales are PRE-SHUFFLED on the host: bits 3 and 4 of the row index exchanged within every 32-row block (the vendor's ABpreShuffle for the swapped operand),
+    /// the B matrix (the WMMA-A operand in swap mode) and its scales are PRE-SHUFFLED on the host: bits 3 and 4 of the row index exchanged within every 32-row block (OUR OWN layout, not aiter's: aiter's BpreShuffle / ABpreShuffle B is shuffle_weight_f4, 16 x 16-byte tiles without a row exchange, and its SB the plain shuffle_scale_f4; tools/mi450/check_aiter_layout.py),
     /// so the swap mode reads plain rows (no row permutation) and a lane's 16 accumulator registers are 16 consecutive output columns. Declared in the code-object metadata: a launch with an unshuffled B is refused.
     pub preshuf: bool,
     /// ROW1 B-scale packing (see `TdmF4Body::row1`)

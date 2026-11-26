@@ -55,7 +55,7 @@ const PCC_BF16_P_S3: &str = "gemm_g1250_tdm_stage_f4_256x256_ks4_s2_epit_roles_c
 /// it loses at many tiles per CU and long K (16384 x 8192 x 8192 +1.2 %, 16384^2 x 8192 +3.5 %, x 12288 +5 %, 8192^2 x 16384 +8.4 %) and is neutral at K <= 6144: used only where it wins; bit-exact on 9 shapes.
 #[allow(dead_code)]   // OUT of the dispatch (a PMC pass hung it at 16384^2 x 8192 on MI450 node; root cause open): exp-only as `exp_<name>`
 const PCC_BF16_P_S3H: &str = "gemm_g1250_tdm_stage_f4_256x256_ks4_s2_epit_roles_c4x4_lock_persist_carry_bf16_cw128_pad272_sshuf_row1_static_spread_split_mode2_msbg_sp3_wo2_sega_hreqb";
-/// The 4-slot (256-K stages) persistent loop for callers that hold BOTH operands pre-tiled (the vendor's ABpreShuffle activation layout: A in 16 x 16-byte tiles, B rows 3 / 4 exchanged then tiled, host `BPRESHUF=4`),
+/// The 4-slot (256-K stages) persistent loop for callers that hold BOTH operands pre-tiled (A in the vendor's / aiter's ABpreShuffle activation layout, 16 x 16-byte tiles; B and SB in OUR OWN layout: rows 3 / 4 exchanged per 32-row block, then tiled / scale-shuffled - not aiter-shuffled weights; host `BPRESHUF=4`),
 /// row-packed scales, scheduled with the measured recipe (`_vsch`); see `choose_bf16_ab_shuffled`.
 const PCC_BF16_AB_V4: &str = "gemm_g1250_tdm_stage_f4_256x256_ks2_s4_epit_roles_c4x4_lock_bf16_cw128_persist_static_vloop_pre3_vchunk_vfour_mode2_msbg_sshuf_row1_vrow1_vsch";
 const PCC_BF16_HV_S: &str = "gemm_g1250_tdm_stage_f4_256x256_ks4_s2_epit_roles_c4x4_lock_persist_carry_bf16_cw128_diag_hv_sshuf_row1";
@@ -79,7 +79,8 @@ pub fn choose_shuffled(m: i64, n: i64, k: i64) -> Option<F4Choice> {
     Some(F4Choice { kernel, scale_shuffle: true, ..c })
 }
 
-/// bf16 output on the vendor`s scale layout (host `OUT_BF16=1 BPRESHUF=1 SCALE_SHUF=1 CLUSTER=4,4`): the bf16 single-tile kernel with shuffled scales (4096^2 x 2048 9.38 -> 8.83 us, 3072^2 x 2048 8.55 -> 8.11), else `choose_shuffled`.
+/// bf16 output on the vendor`s scale layout (host `OUT_BF16=1 BPRESHUF=1 SCALE_SHUF=1 CLUSTER=4,4`; A and SA as aiter's BpreShuffle contract, B and SB in OUR OWN row-exchanged layout, not aiter's
+/// `shuffle_weight_f4` tiles: tools/mi450/check_aiter_layout.py; host `BPRESHUF=6` builds aiter's contract, no kernel of ours takes it yet): the bf16 single-tile kernel with shuffled scales (4096^2 x 2048 9.38 -> 8.83 us, 3072^2 x 2048 8.55 -> 8.11), else `choose_shuffled`.
 pub fn choose_bf16_shuffled(m: i64, n: i64, k: i64) -> Option<F4Choice> {
     // exactly one 256 x 256 tile per CU (256 tiles) on the persistent grid the carry kernel accepts (K a multiple of 1024, >= 2048, 256 workgroups = TX x GYS): the energy-lean persistent kernel beats the
     // single-tile kernel SUSTAINED (MI450 node docker, >= 5 s per run, 2.5 kW cap, us M4-S -> P_S3 (vendor): 4096^2 x K 2048 9.55 -> 9.0 (8.8), 3072 12.5 -> 11.5 (11.1), 4096 15.4 -> 14.0 (12.8), 6144 21.6 -> 19.1 (17.7),
@@ -102,8 +103,8 @@ pub fn choose_bf16_shuffled(m: i64, n: i64, k: i64) -> Option<F4Choice> {
     }
 }
 
-/// The opt-in dispatch for callers whose A (the activations, M x K) is ALSO pre-tiled (the vendor's ABpreShuffle API: A in 16 x 16-byte tiles `[row / 16][byte / 16][row % 16][byte % 16]`, B (the weights) rows 3 / 4 exchanged then
-/// tiled in the same way, both scale matrices in the aiter shuffled layout; host `OUT_BF16=1 BPRESHUF=4 SCALE_SHUF=1 CLUSTER=4,4`; metadata `.amdc_b_preshuffle: 4`). Our 4-slot loop on that layout, scheduled (`_vsch`), is the one kernel of ours that
+/// The opt-in dispatch for callers whose A (the activations, M x K) is ALSO pre-tiled (A in the vendor's / aiter's ABpreShuffle activation layout, 16 x 16-byte tiles `[row / 16][byte / 16][row % 16][byte % 16]`; B (the weights) and SB in OUR OWN layout,
+/// NOT aiter's: rows 3 / 4 exchanged per 32-row block, then tiled / scale-shuffled (aiter's `shuffle_weight_f4` / `shuffle_scale_f4` have no row exchange: tools/mi450/check_aiter_layout.py); SA aiter-shuffled; host `OUT_BF16=1 BPRESHUF=4 SCALE_SHUF=1 CLUSTER=4,4`; metadata `.amdc_b_preshuffle: 4`). Our 4-slot loop on that layout, scheduled (`_vsch`), is the one kernel of ours that
 /// takes such inputs; it is correct on every shape checked (the tile protocol, hardware band checks) and measured sustained against the shipped window kernel (`choose_bf16_shuffled`, B-only contract) and the vendor's own ABpreShuffle kernel
 /// (MI450 node, 16384^2 class, 2 sessions x 2 rounds, nJ per WMMA): K 8192 27.8 vs P_S3 28.9 (-3.2 .. -4.3 %, vendor AB 24.2), K 12288 26.5 vs 28.1 (-5.6 .. -5.8 %, vendor AB 23.5), K 16384 26.3 vs 28.0 (-6.0 .. -6.2 %, vendor AB 23.1); at
 /// 8192^3 and 16384^2 x K 4096 it is level with P_S3 (-0.3 .. -1.2 %) and 11 % behind the vendor AB kernel. `None` = no kernel of ours takes the pre-tiled A for this shape (the caller keeps the vendor kernel or re-lays A out).
