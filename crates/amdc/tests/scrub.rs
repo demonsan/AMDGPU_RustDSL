@@ -178,7 +178,10 @@ fn tracked_files_hold_no_machine_specific_facts() {
                 }
             }
         }
-        if user.len() >= 3 {
+        // (the login name of the machine the test runs on: only a distinctive one - at least 4 characters and not a generic account name;
+        // a short / generic account name of a build node, e.g. a 3-letter one, is an ordinary word in the sources)
+        let generic = ["root", "user", "admin", "ubuntu", "runner", "build", "jenkins", "docker", "guest"];
+        if user.len() >= 4 && !generic.contains(&user.to_lowercase().as_str()) {
             for p in word_hits(&t, &user) {
                 report("the user's login name", p);
             }
