@@ -132,7 +132,12 @@ fn issue(st: &mut State, c: Ctr, at: (usize, usize), class: u8, dst: Vec<u32>, s
         Ctr::X if class == 0 => 63,
         _ => u32::MAX,
     };
-    st.items.retain(|kk, v| !(kk.0 == c && v.class == class && v.same >= max));
+    // (AMDC_MODE2_NOSAT=1: no completion by saturation for the ALU counters - the hardware counter may saturate without stalling issue; the
+    // waits are then counted at most max - 1, see mode2_plan)
+    let nosat = matches!(c, Ctr::VaVdst | Ctr::VmVsrc) && std::env::var("AMDC_MODE2_NOSAT").map_or(false, |v| v == "1");
+    if !nosat {
+        st.items.retain(|kk, v| !(kk.0 == c && v.class == class && v.same >= max));
+    }
     let k = (c, at, class);
     let it = Item { younger: 0, same: 0, class, dst, src };
     st.items.insert(k, it);
@@ -487,8 +492,8 @@ pub fn mode2_plan(m: &MFunction, a: &Alloc, plan: &super::waits::Plan) -> Result
                                     let src = &m2.blocks[k.1 .0].insts[k.1 .1];
                                     eprintln!("MODE2-WHY vm_vsrc: b{bi}.{ii} {:?} writes {:?} read by b{}.{} {:?} (srcs {:?})", inst.op, writes.iter().filter(|x| v.src.contains(x)).collect::<Vec<_>>(), k.1 .0, k.1 .1, src.op, v.src.iter().take(6).collect::<Vec<_>>());
                                 }
-                                // (the younger operations of its own event class: see `wait`)
-                                let cnt = v.same;
+                                // (the younger operations of its own event class: see `wait`; AMDC_MODE2_NOSAT: at most max - 1, a wait the counter can express)
+                                let cnt = if std::env::var("AMDC_MODE2_NOSAT").map_or(false, |x| x == "1") { v.same.min(if c == Ctr::VaVdst { 14 } else { 6 }) } else { v.same };
                                 if c == Ctr::VaVdst {
                                     vd = vd.min(cnt);
                                 } else {
