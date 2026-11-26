@@ -675,7 +675,38 @@ impl TdmF4Body {
         }
         let ns = state.len();
         let row1 = row1_c;
-        let order: Vec<(i32, i32)> = (0..tm).flat_map(|i| (0..tn).map(move |j| (i, j))).collect();
+        // the order of the WMMAs of a sub-step (`_ord1`: 2 x 2 blocks, `_ord2`: j outer, `_ord3`: serpentine over 4 x 4 blocks, A held for 4 WMMAs and B reversed at every turn): the operand-reuse pairs follow it
+        let order: Vec<(i32, i32)> = {
+            let mut o: Vec<(i32, i32)> = Vec::new();
+            match self.wmma_order {
+                1 => {
+                    for ip in (0..tm).step_by(2) {
+                        for jp in (0..tn).step_by(2) {
+                            o.extend([(ip, jp), (ip, jp + 1), (ip + 1, jp + 1), (ip + 1, jp)]);
+                        }
+                    }
+                }
+                2 => {
+                    for j in 0..tn {
+                        for i in 0..tm {
+                            o.push((i, j));
+                        }
+                    }
+                }
+                3 => {
+                    for jb in (0..tn).step_by(4) {
+                        for i in 0..tm {
+                            for k in 0..4.min(tn - jb) {
+                                let j = if i % 2 == 0 { jb + k } else { jb + 3.min(tn - jb - 1) - k };
+                                o.push((i, j));
+                            }
+                        }
+                    }
+                }
+                _ => o.extend((0..tm).flat_map(|i| (0..tn).map(move |j| (i, j)))),
+            }
+            o
+        };
         let nsteps_m1 = b.bind_i32(ev(nkv) - 1);
         let nb = b.bind_i32(ev(nkv).lshr(2));
         // one back edge (4 steps of 64 WMMAs). kind: 0 = the special first edge of a persistent tile (straight-line code: the ring is refilled behind the carried stages and the stores), 1 = a steady edge (`e_op` is the
