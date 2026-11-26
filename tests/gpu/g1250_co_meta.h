@@ -12,7 +12,7 @@
 #include <unistd.h>
 #include "g1250_launch_grid.h"
 
-struct CoMeta { long kernarg = -1; long max_flat = -1; long cluster = 0; long abi = 0; long ws_bytes = 0; long ctr_bytes = 0; long bpre = 0; long sshuf = 0; long pgrid = 0; long splitk = 0; };   // cluster: work-groups per cluster the kernel was built for (0 = not a cluster kernel)
+struct CoMeta { long kernarg = -1; long max_flat = -1; long cluster = 0; long abi = 0; long ws_bytes = 0; long ctr_bytes = 0; long bpre = 0; long sshuf = 0; long pgrid = 0; long splitk = 0; int out_type = 0; };   // out_type: 0 = not declared, 1 = f32, 2 = bf16 (.amdc_out_type)   // cluster: work-groups per cluster the kernel was built for (0 = not a cluster kernel)
 
 static inline bool co_msgpack_int(const std::vector<unsigned char>& d, size_t p, long* v) {
     if (p >= d.size()) return false;
@@ -86,6 +86,16 @@ static inline CoMeta co_meta(const char* path, const char* kname) {
         last_int(std::string(1, (char)(0xa0 | 22)) + ".amdc_scale_preshuffle", &m.sshuf);
         last_int(std::string(1, (char)(0xa0 | 21)) + ".amdc_persistent_grid", &m.pgrid);
         last_int(std::string(1, (char)(0xa0 | 13)) + ".amdc_split_k", &m.splitk);
+        {   // `.amdc_out_type: f32 | bf16` (a msgpack fixstr value)
+            const std::string key = std::string(1, (char)(0xa0 | 14)) + ".amdc_out_type";
+            size_t pos = (size_t)-1;
+            for (size_t at2 = lo;;) { const size_t q = co_find(d, at2, p, key); if (q == (size_t)-1) break; pos = q; at2 = q + 1; }
+            if (pos != (size_t)-1) {
+                const size_t vp = pos + key.size();
+                if (co_find(d, vp, vp + 4, std::string(1, (char)0xa3) + "f32") == vp) m.out_type = 1;
+                else if (co_find(d, vp, vp + 5, std::string(1, (char)0xa4) + "bf16") == vp) m.out_type = 2;
+            }
+        }
         break;
     }
     return m;
@@ -132,6 +142,21 @@ static inline void g1250_check_grid(const char* path, const char* kname, long gx
     const CoMeta m = co_meta(path, kname);
     if (m.kernarg < 0) return;   // the metadata was not found: g1250_check_launch reports it
     g1250_grid_refuse_if((int)m.pgrid, smoke, gx, gy, tx, ty, cx, cy, kname);
+}
+// the output element type: a kernel declares its C layout (`.amdc_out_type: f32 | bf16`) and the host's output setting (OUT_BF16) must match
+// (an f32 kernel launched against a bf16-sized C writes past the buffer: a page fault; the other way round half of C stays unwritten).
+// A code object without the key (an older build) only warns.
+static inline void g1250_check_out_type(const char* path, const char* kname, bool host_bf16) {
+    const CoMeta m = co_meta(path, kname);
+    if (m.kernarg < 0) return;   // the metadata was not found: g1250_check_launch reports it
+    if (m.out_type == 0) {
+        fprintf(stderr, "LAUNCH-WARNING: kernel %s declares no output type (.amdc_out_type); the host assumes %s (OUT_BF16)\n", kname, host_bf16 ? "bf16" : "f32");
+        return;
+    }
+    if ((m.out_type == 2) != host_bf16) {
+        fprintf(stderr, "LAUNCH-REFUSED: kernel %s writes a %s C matrix, the host passes a %s one (OUT_BF16=%s)\n", kname, m.out_type == 2 ? "bf16" : "f32", host_bf16 ? "bf16" : "f32", m.out_type == 2 ? "1" : "unset");
+        _exit(2);
+    }
 }
 // the cluster launch shape: a kernel built for a cluster of N work-groups must be launched with exactly N per cluster, and a plain kernel must not be (its work-group ids come from different registers)
 static inline void g1250_check_cluster(const char* path, const char* kname, long launch_cluster /* work-groups per cluster the host launches (1 = none) */) {
