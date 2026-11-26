@@ -159,6 +159,8 @@ pub struct TdmF4Body {
     /// (`tensor_load_by_wave`; with the `tdmsel` lowering token a select of the differing descriptor words and one load, no branch). The four full-tile group-1 descriptors and the per-wave origin
     /// NEGATED offsets (wave slice rows x pitch) that turn a wave's origin into the role's tile origin.
     pub op1: bool,
+    /// discriminators of the op1 race (diagnosis only): 1 = `wait_tensor(0)` before stage 2 and before stage 3 in the vlite prologue; 2 = 1 + a cluster barrier (-3) pair after each of those waits
+    pub disc: u8,
     /// `op1m`: the vendor's wave -> operand mapping: the waves of role A issue the A tile (wave 0) and the B tile (wave 1), the waves of role B the A scales (wave 2) and the B scales (wave 3)
     pub op1m: bool,
     /// mutation test only (`_xmutwait`): the vlite prologue's former constant `wait_tensor(2)` before stage 3
@@ -588,12 +590,24 @@ impl TdmF4Body {
             }
             // `tensorcnt 1` retires everything but the last store (the carried stages and the half-0 store: its slot 2 is free): stage 2; `tensorcnt 2` then retires the half-1 store: stage 3
             // (a workgroup barrier after each retirement publishes it to the other waves before the slot is rewritten: the tile protocol)
-            b.wait_tensor(1);
+            b.wait_tensor(if self.disc >= 1 { 0 } else { 1 });
             b.barrier();
+            if self.disc >= 2 {
+                b.begin_if(Opnd::Val(leader));
+                b.barrier_signal(-3);
+                b.end_if();
+                b.barrier_wait(-3);
+            }
             self.stage_impl(b, role, &amdgpu_dsl::I32::c(2 * ks_stage), &SlotIdx::new(Opnd::I32(2), Opnd::I32(0)));
             // (the queue is [h1, stage 2]: retiring h1 leaves the stage's own operations - `ops_per_stage`, 1 with op1 / op1m - in flight)
-            b.wait_tensor(if self.xmut_wait { 2 } else { self.ops_per_stage() });   // (`xmut_wait`: the former constant 2, mutation test only)
+            b.wait_tensor(if self.disc >= 1 { 0 } else if self.xmut_wait { 2 } else { self.ops_per_stage() });   // (`xmut_wait`: the former constant 2, mutation test only)
             b.barrier();
+            if self.disc >= 2 {
+                b.begin_if(Opnd::Val(leader));
+                b.barrier_signal(-3);
+                b.end_if();
+                b.barrier_wait(-3);
+            }
             self.stage_impl(b, role, &amdgpu_dsl::I32::c(3 * ks_stage), &SlotIdx::new(Opnd::I32(3), Opnd::I32(0)));
         } else if v4 {
             // persistent, four carried stages: the first tile issues stages 0 .. 3 (one top-level marker `if` each); a later tile finds them carried, behind them in the queue the previous tile's last chunk stores
