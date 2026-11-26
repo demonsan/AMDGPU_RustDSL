@@ -2807,5 +2807,7 @@ for q in 0..8i32 {
     if clustered {
         f.kd.push(("cluster_dims".into(), (cx * cy) as i64));   // the launch must declare the cluster (and divide the grid by it)
     }
+    // the output element type (code-object metadata `.amdc_out_type`): the hosts refuse a launch whose C layout (OUT_BF16) differs
+    f.kd.push(("out_type".into(), if sh.bf16 { 2 } else { 1 }));
     f
 }

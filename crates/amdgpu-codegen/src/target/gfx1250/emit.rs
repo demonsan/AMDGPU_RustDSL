@@ -147,6 +147,9 @@ pub const KD_DIRECTIVES: &[&str] = &[
     // launch-ABI facts for the hosts (custom metadata keys, never descriptor fields): the ABI class (1 = KV split + combine kernel, 2 = KV
     // split with the fused last-arriver combine, 3 = the combine kernel of class 1) and the per-buffer extents of its host contract
     "launch_abi", "split_ws_bytes", "split_ctr_bytes", "b_preshuffle", "scale_preshuffle", "persistent_grid", "split_k",
+    // the element type of the output matrix C (1 = f32, 2 = bf16): emitted as `.amdc_out_type: f32 | bf16`; a host passing the other
+    // output layout would write past (or only half of) its C buffer
+    "out_type",
 ];
 
 /// The line indices of the loop heads (labels targeted by a branch below them), in text order.
@@ -692,6 +695,12 @@ pub fn emit_kd(m: &MFunction, a: &Alloc, kd: &[(String, i64)]) -> Result<String,
         if let Some(v) = kdv(k) {
             out.push_str(&format!("    .{key}: {v}\n"));
         }
+    }
+    match kdv("out_type") {
+        Some(1) => out.push_str("    .amdc_out_type: f32\n"),
+        Some(2) => out.push_str("    .amdc_out_type: bf16\n"),
+        Some(v) => return Err(format!("{}: kd out_type {v} (1 = f32, 2 = bf16)", m.name)),
+        None => {}
     }
     out.push_str("    .args:\n");
     // every kernarg byte must be covered by an `.args` entry: the runtime copies a launch's arguments entry by entry (a word read only through
