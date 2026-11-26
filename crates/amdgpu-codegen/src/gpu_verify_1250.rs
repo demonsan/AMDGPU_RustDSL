@@ -2725,7 +2725,12 @@ mod mode2 {
                     let f = |name: &str, dflt: u32| ins.ops.split_whitespace().find_map(|t| t.strip_prefix(name).and_then(|r| r.trim_start_matches('(').trim_end_matches(')').parse::<u32>().ok())).unwrap_or(dflt);
                     (f("depctr_va_vdst", 15), f("depctr_vm_vsrc", 7))
                 };
-                st.items.retain(|_, it| if it.alu { !(vd == 0 || it.same >= vd) || vd == 15 } else { !(vm == 0 || it.same >= vm) || vm == 7 });
+                // (AMDC_MODE2_LLVM: VALU classes mixed -> out of order: only va_vdst 0 completes a VALU operation)
+                let mixed = crate::target::gfx1250::check::mode2_llvm() && {
+                    let mut cl = st.items.values().filter(|x| x.alu).map(|x| x.class);
+                    cl.next().map_or(false, |c0| cl.any(|c| c != c0))
+                };
+                st.items.retain(|_, it| if it.alu { !(vd == 0 || (!mixed && it.same >= vd)) || vd == 15 } else { !(vm == 0 || it.same >= vm) || vm == 7 });
             } else if let Some(c) = match mn {
                 "s_wait_loadcnt" => Some(0u8),
                 "s_wait_storecnt" => Some(1),
@@ -2773,16 +2778,19 @@ mod mode2 {
                 let valu = mn.starts_with("v_");
                 if relaxed {
                     let hit = |xs: &[u32], ys: &[u32]| xs.iter().any(|x| ys.contains(x));
+                    let mixed = crate::target::gfx1250::check::mode2_llvm() && {
+                        let mut cl = st.items.values().filter(|x| x.alu).map(|x| x.class);
+                        cl.next().map_or(false, |c0| cl.any(|c| c != c0))
+                    };
                     for (k, it) in &st.items {
                         let dep = if it.alu { !valu && (hit(&reads, &it.dst) || hit(&writes, &it.dst) || hit(&writes, &it.src)) } else { hit(&writes, &it.src) };
                         if dep {
                             let e = needs.entry(i).or_insert((15, 7));
                             // (AMDC_MODE2_NOSAT: at most 14 / 6 - a count the counter can express: see check.rs)
-                            let nosat = std::env::var("AMDC_MODE2_NOSAT").map_or(false, |x| x == "1");
                             if it.alu {
-                                e.0 = e.0.min(if nosat { it.same.min(14) } else { it.same });
+                                e.0 = e.0.min(if mixed { 0 } else if crate::target::gfx1250::check::mode2_nosat(false) { it.same.min(14) } else { it.same });
                             } else {
-                                e.1 = e.1.min(if nosat { it.same.min(6) } else { it.same });
+                                e.1 = e.1.min(if crate::target::gfx1250::check::mode2_nosat(true) { it.same.min(6) } else { it.same });
                             }
                         }
                         if dep && reported.insert((i, *k)) {
@@ -2797,7 +2805,7 @@ mod mode2 {
                     for it in st.items.values_mut().filter(|x| x.alu && x.class == class) {
                         it.same = (it.same + w).min(64);
                     }
-                    if !std::env::var("AMDC_MODE2_NOSAT").map_or(false, |x| x == "1") {
+                    if !crate::target::gfx1250::check::mode2_nosat(false) {
                         st.items.retain(|_, x| !(x.alu && x.same >= 15));
                     }
                     if !writes.is_empty() || !reads.is_empty() {
@@ -2814,7 +2822,7 @@ mod mode2 {
                             it.cy = (it.cy + 1).min(64);
                         }
                     }
-                    if !std::env::var("AMDC_MODE2_NOSAT").map_or(false, |x| x == "1") {
+                    if !crate::target::gfx1250::check::mode2_nosat(true) {
                         st.items.retain(|_, x| !(!x.alu && x.same >= 7));
                     }
                     if !reads.is_empty() {

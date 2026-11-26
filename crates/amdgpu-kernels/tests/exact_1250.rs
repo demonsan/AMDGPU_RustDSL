@@ -355,7 +355,9 @@ fn mode2_ws4_stale_address_wait_is_rejected() {
     let k = (4..lines.len())
         .find(|&k| lines[k].trim().starts_with("ds_load_b128") && lines[k - 1].trim().starts_with("s_wait_alu") && lines[k - 2].trim().starts_with("v_dual_"))
         .expect("the site");
-    assert_eq!(lines[k - 1].trim(), "s_wait_alu 0x2f9f", "{}", lines[k - 4..=k].join("\n"));
+    // va_vdst <= 2 (the two younger VALU issues; with VALU classes mixed the public-LLVM model waits for 0)
+    let w = u32::from_str_radix(lines[k - 1].trim().trim_start_matches("s_wait_alu 0x"), 16).expect("hex");
+    assert!((w >> 12) & 0xf <= 2, "{}", lines[k - 4..=k].join("\n"));
     assert!(amdgpu_codegen::gpu_verify_1250::verify_asm(&c.asm).iter().all(|v| v.rule != "GV-1250-MODE2-WAIT"));
     // the old plan's wait: rejected by the text-level check
     let mut bad: Vec<String> = lines.iter().map(|l| l.to_string()).collect();
