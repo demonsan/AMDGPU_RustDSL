@@ -56,7 +56,7 @@ bounded by the cluster barrier / stage landing and the time does not improve (PC
 
 **Vendor structure and the deep-ring study (2026-11-22):** the vendor kernel has the same wave / VGPR occupancy as ours, uses the whole 320 KiB of LDS (128-K stages of ~34 KiB in a ring of up to 5 plus a bf16 staging region), one split barrier per 32 WMMAs and fragment loads in groups of 20 per 8 WMMAs; its all-in time per 512-K iteration (~2.0 - 2.2 k cycles) is about our loop alone (2.12 k): the gap is the prologue / epilogue it hides. Our deep-ring experiments (`exp_..._ks1_s<N>` / `_ks2_s<N>`, relax + split) show that smaller stages in the present template cost +19 % (ks2 x 3) to +170 % (ks1 x 5) per K because the fragment pipeline restarts at every stage boundary. The full design (cross-stage fragment pipeline, 4-slot 128-K ring, dedicated bf16 staging region, protocol pieces, milestones with stop criteria) is in [`mxfp4-gemm-vendor-structure-design.md`](mxfp4-gemm-vendor-structure-design.md).
 
-**Final dispatch table (2026-11-22; vendor scale layout `SCALE_SHUF=1`; bf16 rows = `choose_bf16_shuffled`; all `bad = 0`; paired alternating, medians of 3, us; vendor / ours / ours over vendor):**
+**Final dispatch table (2026-11-22; aiter `shuffle_scale_f4` scale layout `SCALE_SHUF=1`; bf16 rows = `choose_bf16_shuffled`; all `bad = 0`; paired alternating, medians of 3, us; vendor / ours / ours over vendor):**
 
 | M x N x K | kernel | vendor | ours | ratio |
 |---|---|---:|---:|---:|

@@ -108,12 +108,16 @@ int main(int argc, char** argv) {
     const size_t lda_pad = getenv("LDA_PAD") ? (size_t)atoi(getenv("LDA_PAD")) : 0;
     HC(hipMalloc(&dA, (size_t)M * (KB + lda_pad))); HC(hipMalloc(&dB, (size_t)N * (KB + lda_pad))); HC(hipMalloc(&dSA, SA.size())); HC(hipMalloc(&dSB, SB.size())); const bool bf16 = getenv("OUT_BF16") && strcmp(getenv("OUT_BF16"), "0") != 0;   // the kernel writes bf16 (RNE), M x N x 2 bytes
     HC(hipMalloc(&dC, (size_t)M * N * (bf16 ? 2 : 4)));
-    // BPRESHUF=1: the B matrix and its scales pre-shuffled for the swapped-operand kernels (the vendor's ABpreShuffle for the WMMA-A operand): bits 3 and 4 of the row index exchanged within every 32-row block;
+    // BPRESHUF=1: the B matrix and its scales pre-shuffled for the swapped-operand kernels in OUR OWN layout (not aiter's shuffle_weight_f4 16 x 16 tiles): bits 3 and 4 of the row index exchanged within every
+    // 32-row block, the SB rows permuted the same way (and, with SCALE_SHUF=1, then laid out by shuffle_scale_f4); A and SA stay aiter-compatible;
     // the reference below keeps reading the original B / SB. A kernel declares it in its metadata (.amdc_b_preshuffle) and the launch is refused when kernel and host disagree.
     const int bpremode = getenv("BPRESHUF") ? atoi(getenv("BPRESHUF")) : 0;   // 1: rows 3 / 4 exchanged per 32-row block; 2: + the (block, lane group) order exchanged per 128-row group (direct bf16 stores)
     const bool bpreshuf = bpremode != 0;
-    g1250_check_bpreshuf(argv[1], kn, bpremode);
-    g1250_check_scale_shuf(argv[1], kn, getenv("SCALE_SHUF") != nullptr);
+    const bool layout_only = getenv("LAYOUT_ONLY") != nullptr;   // with DUMP_LAYOUT: write the operand images and exit before any launch (no kernel check)
+    if (!layout_only) {
+        g1250_check_bpreshuf(argv[1], kn, bpremode);
+        g1250_check_scale_shuf(argv[1], kn, getenv("SCALE_SHUF") != nullptr);
+    }
     g1250_check_out_type(argv[1], kn, bf16);
     auto bpre_rows = [&](const std::vector<uint8_t>& s, int rows, size_t rowbytes) {
         std::vector<uint8_t> out(s.size());
@@ -139,14 +143,17 @@ int main(int argc, char** argv) {
     };
     // mode 4 = mode 1 (B rows 3 / 4 exchanged, with its scale rows) and then mode 3 (16 x 16-byte tiles of A and of the permuted B): the persistent R-slot bf16 kernels
     // mode 5 = mode 4 for the B matrix (the weights of the swapped bf16 kernels) with a ROW-MAJOR A (the activations: no per-call shuffle)
+    // mode 6 = aiter's BpreShuffle contract (the vendor BpreShuffle kernel's inputs: aiter shuffle_weight_f4 = 16 x 16-byte tiles of B WITHOUT a row
+    // exchange, the plain scale shuffle of SB, row-major A); mode 3 is aiter's ABpreShuffle contract (A and B tiled, no row exchange)
     const bool pre3m = bpremode == 3 || bpremode == 4;
-    const bool pre3b = pre3m || bpremode == 5;
-    if (pre3b && lda_pad) { fprintf(stderr, "BPRESHUF=3 / 4 / 5 needs LDA_PAD=0\n"); return 1; }
-    const std::vector<uint8_t> Bu = bpremode == 3 ? tile16(B, N) : ((bpremode == 4 || bpremode == 5) ? tile16(bpre_rows(B, N, KB), N) : (bpreshuf ? bpre_rows(B, N, KB) : B)), SBu = (bpreshuf && bpremode != 3) ? bpre_rows(SB, N, K / 32) : SB;
+    const bool pre3b = pre3m || bpremode == 5 || bpremode == 6;
+    if (pre3b && lda_pad) { fprintf(stderr, "BPRESHUF=3 / 4 / 5 / 6 needs LDA_PAD=0\n"); return 1; }
+    const bool rowx = bpreshuf && bpremode != 3 && bpremode != 6;   // the modes with our row-bit-3/4 exchange of B and SB
+    const std::vector<uint8_t> Bu = (bpremode == 3 || bpremode == 6) ? tile16(B, N) : ((bpremode == 4 || bpremode == 5) ? tile16(bpre_rows(B, N, KB), N) : (bpreshuf ? bpre_rows(B, N, KB) : B)), SBu = rowx ? bpre_rows(SB, N, K / 32) : SB;
     const std::vector<uint8_t> Au = pre3m ? tile16(A, M) : A;
     if (pre3b) { HC(hipMemcpy(dA, Au.data(), Au.size(), hipMemcpyHostToDevice)); HC(hipMemcpy(dB, Bu.data(), Bu.size(), hipMemcpyHostToDevice)); }
     else { HC(hipMemcpy2D(dA, KB + lda_pad, A.data(), KB, KB, M, hipMemcpyHostToDevice)); HC(hipMemcpy2D(dB, KB + lda_pad, Bu.data(), KB, KB, N, hipMemcpyHostToDevice)); }
-    // SCALE_SHUF=1: the scales in the vendor's preshuffled layout (aiter shuffle_scale_f4: [rows / 32][K / 128][32 rows][4 bytes]; rows and
+    // SCALE_SHUF=1: the scales in aiter's shuffle_scale_f4 layout ( [rows / 32][K / 128][32 rows][4 bytes]; rows and
     // K / 32 here are multiples of 32 and 4); the reference below keeps reading the row-major SA / SB
     auto shuf_scale = [](const std::vector<uint8_t>& s, int rows, int cols) {
         std::vector<uint8_t> out(s.size());
@@ -154,12 +161,15 @@ int main(int argc, char** argv) {
             for (int c = 0; c < cols; c++) out[(((size_t)(r / 32) * (cols / 4) + c / 4) * 32 + r % 32) * 4 + c % 4] = s[(size_t)r * cols + c];
         return out;
     };
-    if (getenv("SCALE_SHUF")) {
-        const std::vector<uint8_t> sa2 = shuf_scale(SA, M, K / 32), sb2 = shuf_scale(SBu, N, K / 32);
-        HC(hipMemcpy(dSA, sa2.data(), sa2.size(), hipMemcpyHostToDevice)); HC(hipMemcpy(dSB, sb2.data(), sb2.size(), hipMemcpyHostToDevice));
-    } else {
-        HC(hipMemcpy(dSA, SA.data(), SA.size(), hipMemcpyHostToDevice)); HC(hipMemcpy(dSB, SBu.data(), SBu.size(), hipMemcpyHostToDevice));
+    const std::vector<uint8_t> dsa = getenv("SCALE_SHUF") ? shuf_scale(SA, M, K / 32) : SA, dsb = getenv("SCALE_SHUF") ? shuf_scale(SBu, N, K / 32) : SBu;
+    HC(hipMemcpy(dSA, dsa.data(), dsa.size(), hipMemcpyHostToDevice)); HC(hipMemcpy(dSB, dsb.data(), dsb.size(), hipMemcpyHostToDevice));
+    // DUMP_LAYOUT=<prefix>: the row-major operands and the device images (<prefix>.{A,B,SA,SB}.{rm,dev}) for tools/mi450/check_aiter_layout.py
+    if (const char* dp = getenv("DUMP_LAYOUT")) {
+        auto dump = [&](const char* nm, const std::vector<uint8_t>& v) { std::string p = std::string(dp) + "." + nm; FILE* f = fopen(p.c_str(), "wb"); if (f) { fwrite(v.data(), 1, v.size(), f); fclose(f); } };
+        dump("A.rm", A); dump("B.rm", B); dump("SA.rm", SA); dump("SB.rm", SB);
+        dump("A.dev", pre3b ? Au : A); dump("B.dev", Bu); dump("SA.dev", dsa); dump("SB.dev", dsb);
     }
+    if (layout_only) { printf("LAYOUT_ONLY: operand images written\n"); return 0; }
     HC(hipMemset(dC, 0xff, (size_t)M * N * (bf16 ? 2 : 4)));
 
     // PERSIST=G: a persistent kernel (a tile loop inside): G workgroups (a multiple of the tile columns N / BN), each takes the tile column

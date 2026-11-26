@@ -81,9 +81,9 @@ pub fn kernel_by_name_raw(name: &str) -> Option<amdgpu_dsl::Function> {
         }
     }
     // cluster-shape experiments: exp_..._ks4_s2_epit_roles_c<X>x<Y>_lock (X x Y work-groups per cluster, X * Y <= 16)
-    // the shuffled-scale cluster kernels (host SCALE_SHUF=1, the vendor's aiter scale layout; metadata `.amdc_scale_preshuffle: 1`), B scales packed two fragments per register (ROW1)
+    // the shuffled-scale cluster kernels (host SCALE_SHUF=1, aiter's `shuffle_scale_f4` scale layout; metadata `.amdc_scale_preshuffle: 1`), B scales packed two fragments per register (ROW1)
     // (+ `exp_..._sshuf_row1_stamps`: PCC-S with the per-phase stamps, a measuring aid)
-    // the bf16-output persistent kernels (multi-tile shapes): swap + B pre-shuffled (host OUT_BF16=1 BPRESHUF=1), 128-column staging chunks with the diagonal lane rotation (conflict-free ds_stores); `_sshuf_row1`: vendor scale layout
+    // the bf16-output persistent kernels (multi-tile shapes): swap + B pre-shuffled (host OUT_BF16=1 BPRESHUF=1), 128-column staging chunks with the diagonal lane rotation (conflict-free ds_stores); `_sshuf_row1`: aiter's `shuffle_scale_f4` scale layout
     if ["gemm_g1250_tdm_stage_f4_256x256_ks4_s2_epit_roles_c4x4_lock_persist_carry_bf16_cw128_diag", "gemm_g1250_tdm_stage_f4_256x256_ks4_s2_epit_roles_c4x4_lock_persist_carry_bf16_cw128_diag_sshuf_row1", "gemm_g1250_tdm_stage_f4_256x256_ks4_s2_epit_roles_c4x4_lock_persist_carry_bf16_cw128_diag_hv_sshuf_row1", "gemm_g1250_tdm_stage_f4_256x256_ks4_s2_epit_roles_c4x4_lock_persist_carry_bf16_cw128_pad272_sshuf_row1_static_spread_split_mode2_msbg", "gemm_g1250_tdm_stage_f4_256x256_ks4_s2_epit_roles_c4x4_lock_persist_carry_bf16_cw128_pad272_sshuf_row1_static_spread_split_mode2_msbg_sp3_wo2_sega", "gemm_g1250_tdm_stage_f4_256x256_ks4_s2_epit_roles_c4x4_lock_persist_carry_sshuf_row1_static_spread_split_mode2_msbg", "gemm_g1250_tdm_stage_f4_256x256_ks4_s2_epit_roles_c4x4_lock_persist_carry_bf16_cw128_diag_sshuf_row1_static_spread_split_mode2_msbg"].contains(&name) {
         return Some(crate::probes::g1250_gemm::gemm_tdm_stage_f4_256x256_ks4_s2_cluster(name, 4, 4));
     }

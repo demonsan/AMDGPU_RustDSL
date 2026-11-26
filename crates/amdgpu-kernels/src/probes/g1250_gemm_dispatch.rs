@@ -35,7 +35,7 @@ const T256X128_S: &str = "gemm_g1250_tdm_stage_f4_256x128_ks4_s2_epit_roles_c4x4
 const M4_S: &str = "gemm_g1250_tdm_stage_f4_256x256_ks4_s2_epit_roles_c4x4_lock_sshuf_row1";
 const M4_BF16_S: &str = "gemm_g1250_tdm_stage_f4_256x256_ks4_s2_epit_roles_c4x4_lock_bf16_cw64_sshuf_row1";
 const M4_BF16: &str = "gemm_g1250_tdm_stage_f4_256x256_ks4_s2_epit_roles_c4x4_lock_bf16_cw64";
-/// the bf16-output persistent kernels (swap, B pre-shuffled, 128-column staging chunks with the diagonal lane rotation): the multi-tile shapes, natural / vendor scale layout
+/// the bf16-output persistent kernels (swap, B pre-shuffled, 128-column staging chunks with the diagonal lane rotation): the multi-tile shapes, natural / aiter `shuffle_scale_f4` scale layout
 const PCC_BF16: &str = "gemm_g1250_tdm_stage_f4_256x256_ks4_s2_epit_roles_c4x4_lock_persist_carry_bf16_cw128_diag";
 const PCC_BF16_S: &str = "gemm_g1250_tdm_stage_f4_256x256_ks4_s2_epit_roles_c4x4_lock_persist_carry_bf16_cw128_diag_sshuf_row1";
 /// the same with the epilogue staged and stored in two pipelined 64-row halves: K = 2048 (4 windows per tile, the epilogue is the larger part of the tile): MI450 node quiet, min of 10: 8192^2 31.98 vs 33.32 us (-4.0 %), 16384^2 125.74 vs 127.74 (-1.6 %), 8192 x 16384 62.44 vs 64.85 (-3.7 %), 16384 x 8192 62.26 vs 65.08 (-4.3 %); at K >= 3072 it is 1 - 3 % SLOWER
@@ -61,7 +61,7 @@ const PCC_BF16_P_S3H: &str = "gemm_g1250_tdm_stage_f4_256x256_ks4_s2_epit_roles_
 const PCC_BF16_AB_V4: &str = "gemm_g1250_tdm_stage_f4_256x256_ks2_s4_epit_roles_c4x4_lock_bf16_cw128_persist_static_vloop_pre3_vchunk_vfour_mode2_msbg_sshuf_row1_vrow1_nat_vsch_vrg";
 const PCC_BF16_HV_S: &str = "gemm_g1250_tdm_stage_f4_256x256_ks4_s2_epit_roles_c4x4_lock_persist_carry_bf16_cw128_diag_hv_sshuf_row1";
 
-/// The same table for scales in the vendor`s pre-shuffled layout (host `SCALE_SHUF=1`): the persistent and the 256 x 128 cluster kernels read the scales from 128-byte lines instead of 16-byte rows and run 5 - 17 % faster
+/// The same table for scales in aiter's `shuffle_scale_f4` layout (host `SCALE_SHUF=1`): the persistent and the 256 x 128 cluster kernels read the scales from 128-byte lines instead of 16-byte rows and run 5 - 17 % faster
 /// (8192^3 107.5 -> 100.9 us, 4096 x 2048 x 4096 11.8 -> 9.6 us); the other rows have no shuffled-scale kernel and keep their natural-layout choice.
 pub fn choose_shuffled(m: i64, n: i64, k: i64) -> Option<F4Choice> {
     let c = choose(m, n, k)?;
@@ -80,7 +80,8 @@ pub fn choose_shuffled(m: i64, n: i64, k: i64) -> Option<F4Choice> {
     Some(F4Choice { kernel, scale_shuffle: true, ..c })
 }
 
-/// bf16 output on the vendor`s scale layout (host `OUT_BF16=1 BPRESHUF=1 SCALE_SHUF=1 CLUSTER=4,4`): the bf16 single-tile kernel with shuffled scales (4096^2 x 2048 9.38 -> 8.83 us, 3072^2 x 2048 8.55 -> 8.11), else `choose_shuffled`.
+/// bf16 output with B / SB in OUR OWN pre-shuffled layout (`BPRESHUF=1`: B rows with bits 3 / 4 exchanged per 32-row block, SB rows permuted the same way, then aiter's `shuffle_scale_f4`; NOT aiter's
+/// `shuffle_weight_f4` 16 x 16 tiles) and A / SA aiter-compatible (row-major A, `shuffle_scale_f4` SA) (host `OUT_BF16=1 BPRESHUF=1 SCALE_SHUF=1 CLUSTER=4,4`): the bf16 single-tile kernel with shuffled scales (4096^2 x 2048 9.38 -> 8.83 us, 3072^2 x 2048 8.55 -> 8.11), else `choose_shuffled`.
 pub fn choose_bf16_shuffled(m: i64, n: i64, k: i64) -> Option<F4Choice> {
     // exactly one 256 x 256 tile per CU (256 tiles) on the persistent grid the carry kernel accepts (K a multiple of 1024, >= 2048, 256 workgroups = TX x GYS): the energy-lean persistent kernel beats the
     // single-tile kernel SUSTAINED (MI450 node docker, >= 5 s per run, 2.5 kW cap, us M4-S -> P_S3 (vendor): 4096^2 x K 2048 9.55 -> 9.0 (8.8), 3072 12.5 -> 11.5 (11.1), 4096 15.4 -> 14.0 (12.8), 6144 21.6 -> 19.1 (17.7),
