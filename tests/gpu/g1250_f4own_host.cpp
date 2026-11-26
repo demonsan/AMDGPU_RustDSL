@@ -239,6 +239,80 @@ int main(int argc, char** argv) {
         HC(hipMemcpy(C.data(), dC, C.size() * 4, hipMemcpyDeviceToHost));
     }
 
+    // CHECK_BAND=1 (+ CHECK_ROWS rows from CHECK_BAND0): a FULL check of a contiguous band of rows (all columns), threaded, with the true error footprint (blocks of rows x columns) and a search for
+    // where a wrong value comes from (does `got` equal the reference of another output position of the band?)
+    if (getenv("CHECK_BAND")) {
+        const int band0 = getenv("CHECK_BAND0") ? atoi(getenv("CHECK_BAND0")) : 0;
+        const int nb = std::min(getenv("CHECK_ROWS") ? atoi(getenv("CHECK_ROWS")) : 256, M - band0);
+        std::vector<float> Bd((size_t)N * K);
+        for (int j = 0; j < N; ++j)
+            for (int k = 0; k < K; ++k) Bd[(size_t)j * K + k] = fp4(B[(size_t)j * KB + k / 2] >> (4 * (k & 1))) * e8m0(SB[(size_t)j * KS + k / 32]);
+        std::vector<float> refm((size_t)nb * N);
+        std::vector<float> scm((size_t)nb * N);
+        const unsigned T = std::max(1u, std::thread::hardware_concurrency());
+        auto work = [&](unsigned tid) {
+            std::vector<float> arow(K);
+            for (int s = (int)tid; s < nb; s += (int)T) {
+                const int i = band0 + s;
+                for (int k = 0; k < K; ++k) arow[k] = fp4(A[(size_t)i * KB + k / 2] >> (4 * (k & 1))) * e8m0(SA[(size_t)i * KS + k / 32]);
+                for (int j = 0; j < N; ++j) {
+                    const float* bj = &Bd[(size_t)j * K];
+                    double ref = 0, scale = 0;
+                    for (int k = 0; k < K; ++k) { const double p = (double)(arow[k] * bj[k]); ref += p; scale += std::fabs(p); }
+                    refm[(size_t)s * N + j] = (float)ref;
+                    scm[(size_t)s * N + j] = (float)scale;
+                }
+            }
+        };
+        std::vector<std::thread> th;
+        for (unsigned tid = 0; tid < T; ++tid) th.emplace_back(work, tid);
+        for (auto& x : th) x.join();
+        struct Bad { int i, j; double got, ref; };
+        std::vector<Bad> badv;
+        for (int s = 0; s < nb; ++s)
+            for (int j = 0; j < N; ++j) {
+                const double ref = refm[(size_t)s * N + j], scale = scm[(size_t)s * N + j];
+                const double got = C[(size_t)(band0 + s) * N + j];
+                const bool ok = !std::isnan(got) && std::fabs(got - ref) <= (bf16 ? 8e-3 * std::fabs(ref) : 0.0) + 5e-4 * scale + 1e-3;
+                if (!ok) badv.push_back({band0 + s, j, got, ref});
+            }
+        printf("band check: rows %d .. %d, all %d columns: %zu wrong elements\n", band0, band0 + nb - 1, N, badv.size());
+        // runs of consecutive columns per row, merged over consecutive rows with the same column run -> blocks
+        struct Blk { int i0, i1, j0, j1; long n; };
+        std::vector<Blk> blks;
+        for (size_t a = 0; a < badv.size();) {
+            size_t b2 = a;
+            while (b2 + 1 < badv.size() && badv[b2 + 1].i == badv[a].i && badv[b2 + 1].j <= badv[b2].j + 1) ++b2;
+            const int i = badv[a].i, j0 = badv[a].j, j1 = badv[b2].j;
+            bool merged = false;
+            for (auto& bk : blks) if (bk.i1 == i - 1 && bk.j0 == j0 && bk.j1 == j1) { bk.i1 = i; bk.n += j1 - j0 + 1; merged = true; break; }
+            if (!merged) blks.push_back({i, i, j0, j1, (long)(j1 - j0 + 1)});
+            a = b2 + 1;
+        }
+        printf("footprint: %zu blocks (rows x columns)\n", blks.size());
+        for (size_t q = 0; q < blks.size() && q < 48; ++q)
+            printf("  block rows [%d..%d] (%d) x cols [%d..%d] (%d): %ld elements; tile row %d, tile col %d, in-tile row %d.., col %d..\n", blks[q].i0, blks[q].i1, blks[q].i1 - blks[q].i0 + 1, blks[q].j0, blks[q].j1,
+                   blks[q].j1 - blks[q].j0 + 1, blks[q].n, blks[q].i0 / 256, blks[q].j0 / 256, blks[q].i0 % 256, blks[q].j0 % 256);
+        // where does a wrong value come from? the reference of another position of the band (same row / same column), within bf16 resolution
+        int shown = 0;
+        long same_row = 0, same_col = 0;
+        for (size_t q = 0; q < badv.size(); ++q) {
+            const Bad& e = badv[q];
+            const int s = e.i - band0;
+            const double tol = std::max(0.01 * std::fabs(e.got), 2.0);
+            int mj = -1, mi = -1;
+            for (int j = 0; j < N && mj < 0; ++j) if (j != e.j && std::fabs((double)refm[(size_t)s * N + j] - e.got) <= tol) mj = j;
+            for (int s2 = 0; s2 < nb && mi < 0; ++s2) if (s2 != s && std::fabs((double)refm[(size_t)s2 * N + e.j] - e.got) <= tol) mi = band0 + s2;
+            if (mj >= 0) ++same_row;
+            if (mi >= 0) ++same_col;
+            if (shown < 24 && q % 7 == 0) { printf("  C[%d][%d]: got %g ref %g; matches ref of same-row col %d: %s, same-col row %d: %s\n", e.i, e.j, e.got, e.ref, mj, mj >= 0 ? "yes" : "no", mi, mi >= 0 ? "yes" : "no"); ++shown; }
+        }
+        printf("wrong elements whose got matches (within 1%%) SOME other ref of the same row: %ld, of the same column in the band: %ld (chance level: a few percent)\n", same_row, same_col);
+        double maxrel_b = 0;
+        printf("{\"host\":\"g1250_f4own\",\"kernel\":\"%s\",\"M\":%d,\"N\":%d,\"K\":%d,\"bad\":%zu,\"band\":[%d,%d],\"ok\":%s}\n", argv[2], M, N, K, badv.size(), band0, band0 + nb - 1, badv.empty() ? "true" : "false");
+        (void)maxrel_b;
+        return badv.empty() ? 0 : 1;
+    }
     // fp32 reference on sampled rows (all columns)
     const int nrows = getenv("CHECK_ROWS") ? atoi(getenv("CHECK_ROWS")) : 16;
     long bad = 0; double maxrel = 0;
