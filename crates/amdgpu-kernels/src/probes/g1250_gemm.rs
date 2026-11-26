@@ -645,7 +645,7 @@ pub struct RingOpts {
     /// persistent grid (no cluster): a tile loop inside the kernel; workgroup w takes the tile column w % TX and the rows w / TX, + ystep,
     /// .. (TX = N / BN a power of two; kernargs: tile rows @48, log2 TX @52, the row step @56); each tile is one complete pipeline run
     pub persistent: bool,
-    /// the scales in the vendor's preshuffled layout (host SCALE_SHUF=1; `TdmF4Body::scale_shuf`)
+    /// the scales in aiter's `shuffle_scale_f4` layout (host SCALE_SHUF=1; `TdmF4Body::scale_shuf`)
     pub scale_shuf: bool,
     /// the C epilogue through LDS (f32, non-cluster): 0 = the direct per-element stores; 1 = each wave writes its 128-column block row-major
     /// into the dead ring (`ds_store_b32`, rows padded by 16 bytes), then reads rows back as b128 and stores them with `global_store_b128`
@@ -666,7 +666,8 @@ pub struct RingOpts {
     /// operand swap: the WMMA's A operand is the B matrix (tile rows = N) and its B operand the A matrix, so a lane's accumulator holds 8 CONSECUTIVE columns of C for a fixed row (instead of 8
     /// consecutive rows of one column): with `bf16` output the epilogue packs them and stores 16 bytes per lane straight from the registers (no LDS staging, no tensor store). Needs bm == bn.
     pub swap: bool,
-    /// the B matrix (the WMMA-A operand in swap mode) and its scales are PRE-SHUFFLED on the host: bits 3 and 4 of the row index exchanged within every 32-row block (the vendor's ABpreShuffle for the swapped operand),
+    /// the B matrix (the WMMA-A operand in swap mode) and its scales are PRE-SHUFFLED on the host in OUR OWN layout - bits 3 and 4 of the row index exchanged within every 32-row block, the scale rows permuted the same way and then
+    /// laid out by aiter's `shuffle_scale_f4` (NOT aiter's `shuffle_weight_f4`, which tiles B in 16 x 16-byte tiles; A and its scales stay aiter-compatible: row-major A, `shuffle_scale_f4` SA) -
     /// so the swap mode reads plain rows (no row permutation) and a lane's 16 accumulator registers are 16 consecutive output columns. Declared in the code-object metadata: a launch with an unshuffled B is refused.
     pub preshuf: bool,
     /// ROW1 B-scale packing (see `TdmF4Body::row1`)
@@ -2800,7 +2801,7 @@ for q in 0..8i32 {
     } else if ring.pre3 && ring.preshuf {
         f.kd.push(("b_preshuffle".into(), 4));   // 4 = 1 + 3: B rows 3 / 4 exchanged (the swapped-operand bf16 epilogue), then A and B in 16 x 16-byte tiles
     } else if ring.pre3 {
-        f.kd.push(("b_preshuffle".into(), 3));   // A and B in 16 x 16-byte tiles (the vendor's ABpreShuffle layout)
+        f.kd.push(("b_preshuffle".into(), 3));   // A and B in 16 x 16-byte tiles `[row / 16][byte / 16][row % 16][byte % 16]`
     } else if ring.preshuf {
         f.kd.push(("b_preshuffle".into(), if ring.dstore { 2 } else { 1 }));   // the B matrix (and its scales) must be pre-shuffled on the host: declared in the code-object metadata, the hosts refuse an unshuffled B
     }
