@@ -47,8 +47,13 @@ for e in "${KERNELS[@]}"; do
   LABELS+=("$label"); KIND[$label]=$kind
   case $kind in
     own) KN[$label]=$name; MODE[$label]=${mode:-1}; CO[$label]=$O/en/$label.co
-         env $(case "${eenv:-}" in *STRIP_ALU=1*) echo X=1;; *) echo ${eenv:-X=1};; esac) $A emit $name --target gfx1250 --backend=own --out $O/en/$label.s > $O/en/$label.log 2>&1 || { echo "EMIT-FAIL $label: $(head -2 $O/en/$label.log | cut -c1-240)"; exit 4; }
+         env X=1 $(for tk in ${eenv:-}; do case $tk in STRIP_*) ;; *) echo $tk;; esac; done) $A emit $name --target gfx1250 --backend=own --out $O/en/$label.s > $O/en/$label.log 2>&1 || { echo "EMIT-FAIL $label: $(head -2 $O/en/$label.log | cut -c1-240)"; exit 4; }
          case "${eenv:-}" in *STRIP_ALU=1*) sed -i '/^[[:space:]]*s_wait_alu/d' $O/en/$label.s;; esac
+         # accounting-only deletion variants (the result is wrong, never used for correctness): STRIP_DSCNT / STRIP_TENSOR remove every s_wait_dscnt / s_wait_tensorcnt of the kernel
+         case "${eenv:-}" in *STRIP_DSCNT=1*) sed -i '/^[[:space:]]*s_wait_dscnt/d' $O/en/$label.s;; esac
+         case "${eenv:-}" in *STRIP_TENSOR=1*) sed -i '/^[[:space:]]*s_wait_tensorcnt/d' $O/en/$label.s;; esac
+         case "${eenv:-}" in *STRIP_TDM=1*) sed -i '/^[[:space:]]*tensor_load_to_lds/d' $O/en/$label.s;; esac   # (every TDM load, prologue included: accounting only)
+         for tk in ${eenv:-}; do case $tk in STRIP_TDMG1=*) g1=${tk#STRIP_TDMG1=}; sed -i "/^[[:space:]]*tensor_load_to_lds.*s\\[$g1\\]/d" $O/en/$label.s;; esac; done   # (the TDM loads whose group-1 descriptor registers are s[<g1>], e.g. 88:95: one operand class)
          for kdt in ${eenv:-}; do case $kdt in KD_*=*) kdn=${kdt#KD_}; kdk=${kdn%%=*}; kdv=${kdn#*=}; if grep -q "^[[:space:]]*\.amdhsa_$kdk " $O/en/$label.s; then sed -i -E "s/^([[:space:]]*\.amdhsa_$kdk )[0-9]+/\1$kdv/" $O/en/$label.s; else sed -i -E "s/^([[:space:]]*\.amdhsa_next_free_vgpr .*)/\1\n    .amdhsa_$kdk $kdv/" $O/en/$label.s; fi;; esac; done   # kernel-descriptor mutations (accounting): KD_<amdhsa directive>=<value>   # energy accounting ONLY (wrong results): drop every s_wait_alu
          $CL -x assembler -target amdgcn-amd-amdhsa -mcpu=gfx1250 -mcode-object-version=6 -o ${CO[$label]} $O/en/$label.s 2>/dev/null || { echo "CLANG-FAIL $label"; exit 5; } ;;
     vendorB)  CO[$label]=$VD/f4gemm_bf16_mxfp4_BpreShuffle_256x256_4x4_ps.co;  KN[$label]=_ZN5aiter44f4gemm_bf16_mxfp4_BpreShuffle_256x256_4x4_psE ;;
