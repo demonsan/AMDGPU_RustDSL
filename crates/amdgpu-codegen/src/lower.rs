@@ -65,6 +65,14 @@ pub fn phi_coalesce() -> bool {
     opt_on("phicoalesce") || std::env::var("AMDC_PHI_COALESCE").map_or(false, |v| v == "1")
 }
 
+/// `zeroc` (opt-in: the lowering token, or AMDC_ZERO_C=1): a WMMA whose accumulator operand C is a VARIABLE last set - in the same
+/// straight-line code, no control flow between - to the zero fragment uses the zero-C form (`src2` = inline 0) instead of reading the
+/// variable's registers; the zeroing copies then die when nothing else reads the variable before it is set again (DCE removes them).
+/// (A zero fragment VALUE as C always uses the zero-C form.)
+pub fn zero_c() -> bool {
+    opt_on("zeroc") || std::env::var("AMDC_ZERO_C").map_or(false, |v| v == "1")
+}
+
 /// Lane tuples (`lanes.rs`) for this lowering: an exact kernel whose register assignment is released, or the `lanetuples` token.
 fn lane_tuples_on(exact: bool) -> bool {
     std::env::var("AMDC_LANES_OFF").is_err() && (opt_on("lanetuples") || (exact && crate::exact::release::released(crate::exact::release::REGS)))
@@ -516,7 +524,71 @@ fn merge_zero_pairs(m: &mut MFunction) {
         b.insts = out;
     }
 }
+/// `zeroc`: a `v_mov_b32` whose register (dword of its root register) is fully rewritten later in the same block before any read is
+/// dead - the zeroing copies of an accumulator whose first WMMA now uses the zero-C form (backward per block; live-out = everything).
+fn dead_moves_local(m: &mut MFunction) -> usize {
+    let alias = m.alias.clone();
+    let classes = m.vregs.clone();
+    let root = |r: VReg| -> (VReg, u32) {
+        let (mut r, mut off) = (r, 0u32);
+        let mut n = 0;
+        while let Some(&(p, o)) = alias.get(&r) {
+            r = p;
+            off += o as u32;
+            n += 1;
+            if n > 16 {
+                break;
+            }
+        }
+        (r, off)
+    };
+    let span = |r: VReg| -> Vec<(VReg, u32)> {
+        let (rt, off) = root(r);
+        let n = classes.get(r as usize).map_or(1, |c| c.dwords());
+        (0..n).map(|k| (rt, off + k)).collect()
+    };
+    let mut removed = 0;
+    for b in m.blocks.iter_mut() {
+        let mut dead: std::collections::HashSet<(VReg, u32)> = std::collections::HashSet::new();
+        let mut keep = vec![true; b.insts.len()];
+        for k in (0..b.insts.len()).rev() {
+            let inst = &b.insts[k];
+            if inst.op == MOp::VMovB32 {
+                if let Some(d) = inst.dst {
+                    let sp = span(d);
+                    if !sp.is_empty() && sp.iter().all(|x| dead.contains(x)) {
+                        keep[k] = false;
+                        removed += 1;
+                        continue;
+                    }
+                }
+            }
+            // (a full rewrite: only defs known to write all their dwords - moves and the WMMAs; a partial writer, e.g. a 16-bit load into a
+            // half, keeps the earlier value live)
+            let full = matches!(inst.op, MOp::VMovB32 | MOp::VWmmaScaleF32_32x16x128F4 | MOp::VWmmaScaleF32_32x16x128F4Z | MOp::VWmmaF32_16x16x64Fp8 | MOp::VWmmaF32_16x16x64Fp8Z | MOp::VWmmaF32_16x16x128Fp8 | MOp::VWmmaF32_16x16x128Fp8Z);
+            if let (Some(d), true) = (inst.dst, full) {
+                for x in span(d) {
+                    dead.insert(x);
+                }
+            }
+            for u in inst.uses() {
+                for x in span(u) {
+                    dead.remove(&x);
+                }
+            }
+        }
+        if keep.iter().any(|k| !k) {
+            let mut it = keep.into_iter();
+            b.insts.retain(|_| it.next().unwrap());
+        }
+    }
+    removed
+}
+
 fn run_dce_final(m: &mut MFunction) -> Result<(), String> {
+    if !EXACT_LOWERING.with(|e| e.get()) && zero_c() {
+        dead_moves_local(m);
+    }
     if !EXACT_LOWERING.with(|e| e.get()) {
         dce(m);
     } else {
@@ -710,6 +782,8 @@ struct Lowerer {
     anchor_ids: HashMap<String, u32>,
     /// E5: the conditions of the open out-of-line then-branches (a `break_if` on one of them inside its branch always leaves the loop)
     place_conds: Vec<Opnd>,
+    /// `zeroc`: the variables whose current value is the zero fragment (set in the current straight-line code)
+    zero_vars: HashSet<u32>,
     /// `scalarize`: DSL values / loop variables that are wave-uniform integers (computed in SGPRs).
     uniform: HashSet<ValueId>,
     uvars: HashSet<amdgpu_dsl::VarId>,
@@ -854,6 +928,7 @@ impl Lowerer {
             place_active: Vec::new(),
             anchor_ids: HashMap::new(),
             place_conds: Vec::new(),
+            zero_vars: HashSet::new(),
             uniform: HashSet::new(),
             uvars: HashSet::new(),
             lazy: HashMap::new(),
@@ -2831,6 +2906,22 @@ impl Lowerer {
 
     fn lower_stmt_inner2(&mut self, f: &Function, st: &Stmt) -> Result<(), String> {
         LAST_STMTS.with(|s| s.borrow_mut().push(st.clone()));
+        // `zeroc`: the known-zero variables, valid only in straight-line code
+        if !self.zero_vars.is_empty() {
+            match st {
+                Stmt::SetVar { var, .. } => {
+                    self.zero_vars.remove(&var.0);
+                }
+                Stmt::Let { .. } | Stmt::RegionMark { .. } | Stmt::UnitMark { .. } | Stmt::TileProduce { .. } | Stmt::TileConsume { .. } | Stmt::TileEnd => {}
+                _ if matches!(st, Stmt::StoreGlobalN { .. } | Stmt::StoreLdsN { .. } | Stmt::StoreLds2 { .. }) => {}
+                _ => self.zero_vars.clear(),
+            }
+        }
+        if let (Stmt::SetVar { var, value: Opnd::Val(v) }, true) = (st, zero_c()) {
+            if self.is_zero_frag(&Opnd::Val(*v)) {
+                self.zero_vars.insert(var.0);
+            }
+        }
         {
             match st {
                 Stmt::Let { dst, .. } if self.exact && self.ghosts.contains(dst) => {}
@@ -4903,8 +4994,9 @@ impl Lowerer {
                 let rb = frag(self, *b, kind.b_dwords())?;
                 let cls = if kind.c_dwords() == 16 { RClass::V16 } else { RClass::V8 };
                 let d = self.new_vreg(cls);
+                let known_zero_var = matches!(c, Some(Opnd::Var(v)) if self.zero_vars.contains(&v.0));
                 let mut inst = match c {
-                    Some(c) if !self.is_zero_frag(c) => {
+                    Some(c) if !self.is_zero_frag(c) && !known_zero_var => {
                         // D in a fresh register (accumulator reuse is the gfx950 MFMA path's; WMMA keeps C and D separate until G2)
                         let rc = frag(self, *c, kind.c_dwords())?;
                         MInst::new(mop).def(d).srcreg(ra).srcreg(rb).srcreg(rc)
