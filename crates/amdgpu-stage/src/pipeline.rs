@@ -83,6 +83,18 @@ pub trait PipeBody {
     fn loop_state(&mut self, b: &mut FnBuilder) -> Vec<(DType, Opnd)>;
     /// The loop variables of that state, in the same order (called once, right after `begin_loop`).
     fn bind_state(&mut self, vars: &[VarId]);
+    /// `zc` (carry form, 2-slot ring): the first window of the tile is PEELED (straight-line, before the loop) and defines every accumulator with a zero-C WMMA: the driver then declares the
+    /// body's accumulators undefined (`declare_state_undef`), runs window 0 with `set_zc_first(true)` and starts the pair loop at window 1 (the rotated loop: the pairs (1, 2), (3, 4) .. (nkv - 3, nkv - 2),
+    /// the last window peeled: the text does not grow). Default: no.
+    fn zc_peel(&self) -> bool {
+        false
+    }
+    /// Declare the loop state's variables; the body may leave some undefined (the accumulators of `zc_peel`). Default: all initialised.
+    fn declare_state_undef(&mut self, b: &mut FnBuilder, state: &[(DType, Opnd)]) -> Vec<VarId> {
+        b.declare_vars(state)
+    }
+    /// Told while the peeled first window is emitted (its first WMMAs take C = 0).
+    fn set_zc_first(&mut self, _on: bool) {}
     /// `TwoPhaseOffset`: the VALU phase of tile t (between the stage and the first barrier).
     fn v_phase(&mut self, _b: &mut FnBuilder, _role: Role, _t: &TileIt) {}
     /// `TwoPhaseOffset`: the matrix phase (between the two barriers).
@@ -296,6 +308,41 @@ impl Pipeline {
         if self.carry && self.cadence == Cadence::OneWindow && self.slots == 2 {
             // carry mode, 2-slot ring, an even tile count (the host contract): the loop runs PAIRS of windows in the static slots 0 and 1 (tile it even in slot 0), then the steady window of tile nkv - 2 (slot 0) and
             // the last tile nkv - 1 (slot 1) are peeled: the slot of every window, of the carried stage (slot 0) and of the epilogue (slot 1) is static, whatever the tile count
+            if body.zc_peel() {
+                // the peeled window 0 (zero-C) + the rotated pair loop over the windows 1 .. nkv - 2 + the last window (needs an even nkv >= 4)
+                let st: Vec<(DType, Opnd)> = inits[1..1 + ns].to_vec();
+                let vs = body.declare_state_undef(b, &st);
+                body.bind_state(&vs);
+                body.set_zc_first(true);
+                self.iter_static(b, role, body, Opnd::I32(0), 0, true);
+                body.set_zc_first(false);
+                let one = b.c_i32(1);
+                let mut inits2 = inits.clone();
+                inits2[0] = (DType::I32, Opnd::Val(one));
+                for k in 0..ns {
+                    inits2[1 + k].1 = Opnd::Var(vs[k]);
+                }
+                let vars = b.begin_loop(&inits2);
+                let (it, _idx) = (vars[0], vars[1 + ns]);
+                body.bind_state(&vars[1..1 + ns]);
+                b.assume_trusted(
+                    it,
+                    Ext::c(1),
+                    self.nkv_bound.clone(),
+                    "tile counter (tile::Pipeline, zc rotated loop): starts at 1 and the loop exits at it >= nkv - 1, so the body only runs with it <= nkv - 3 (a pair (it, it + 1) of windows <= nkv - 2)",
+                );
+                self.iter_static(b, role, body, Opnd::Var(it), 1, true);
+                let it1 = b.bind_i32(varx(it) + 1);
+                self.iter_static(b, role, body, Opnd::Val(it1), 0, true);
+                let it2 = b.bind_i32(varx(it) + 2);
+                b.set_var(it, Opnd::Val(it2));
+                let nkv_m2 = b.let_i32(ev(self.nkv) - 2);
+                let stop = b.bind_cond(!ev(it2).lt(&nkv_m2));
+                b.break_if(stop);
+                b.end_loop();
+                self.iter_static(b, role, body, Opnd::Var(it), 1, false);
+                return;
+            }
             let vars = b.begin_loop(&inits);
             let (it, _idx) = (vars[0], vars[1 + ns]);
             body.bind_state(&vars[1..1 + ns]);

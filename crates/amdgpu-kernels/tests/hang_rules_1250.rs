@@ -814,6 +814,25 @@ fn mut_tdm_desc() {
     ir_mutation(&tdm_desc_kernel(1, TYPE2, 0, 0x20000 | 1 << 20 | 5 << 22 | 3 << 25, 32, 8, 4096), "GV-1250-TDM-DESC");
     // a padded tile whose PADDED footprint leaves the LDS (15 rows of 256 bytes + 14 x 64 bytes of padding = 4,736 > 4,096)
     ir_mutation(&tdm_desc_kernel(1, TYPE2, 0, 0x20000 | 1 << 20 | 5 << 22 | 15 << 25, 64, 15, 4096), "GV-1250-TDM-DESC");
+    // the `_vchunkd` hang: a tensor op at the top KiB of the LDS
+    let has_msg = |f: &Function, s: &str| verify_ir(f).iter().any(|x| x.rule == "GV-1250-TDM-DESC" && x.msg.contains(s));
+    assert!(has_msg(&tdm_store_clip_kernel(64, 64, 327_680 - 4096, 327_680), "last KiB"));
+    ir_mutation(&tdm_store_clip_kernel(64, 64, 327_680 - 4096, 327_680), "GV-1250-TDM-DESC");
+    assert!(has_msg(&tdm_desc_kernel(1, TYPE2, 327_680 - 512, 0x20000, 64, 1, 327_680), "last KiB"));
+    ir_mutation(&tdm_desc_kernel(1, TYPE2, 327_680 - 512, 0x20000, 64, 1, 327_680), "GV-1250-TDM-DESC");
+}
+
+/// A tensor store of a `tile0`-element row (4-byte elements, 16 rows) from LDS `lds` into a tensor `d0` elements wide.
+fn tdm_store_clip_kernel(d0: i32, tile0: i32, lds: i32, lds_bytes: u32) -> Function {
+    let mut b = FnBuilder::new("hr_store", 64);
+    b.tdm_host_descriptor();
+    b.lds(lds_bytes);
+    let g0 = b.let_(Op::RsrcCat { words: [Opnd::I32(1), Opnd::I32(lds), Opnd::I32(0), Opnd::I32(TYPE2)] });
+    let g1 = b.sgpr_cat8([Opnd::I32(0x20000), Opnd::I32(d0 << 16), Opnd::I32(16 << 16), Opnd::I32(tile0 << 16), Opnd::I32(16), Opnd::I32(d0), Opnd::I32(0), Opnd::I32(0)]);
+    b.tensor_store_from_lds(Opnd::Val(g0), Opnd::Val(g1), None, TdmCpol::default());
+    b.wait_tensor(0);
+    b.barrier();
+    b.finish()
 }
 
 #[test]
@@ -824,6 +843,10 @@ fn pos_tdm_desc() {
     // padding once per row (interval = the 256-byte row) and twice per row (interval 32 dwords): 8 rows + 7 x 16 bytes fit
     compile_positive(&tdm_desc_kernel(1, TYPE2, 0, 0x20000 | 1 << 20 | 5 << 22 | 3 << 25, 64, 8, 4096));
     compile_positive(&tdm_desc_kernel(1, TYPE2, 0, 0x20000 | 1 << 20 | 4 << 22 | 3 << 25, 64, 8, 4096));
+    // tensor ops just below the top KiB of a full LDS (a store of 64 x 16 x 4 bytes, a load of 256 bytes)
+    let tdm = |f: &Function| verify_ir(f).into_iter().filter(|x| x.rule == "GV-1250-TDM-DESC").map(|x| x.msg).collect::<Vec<_>>();
+    assert!(tdm(&tdm_store_clip_kernel(64, 64, 327_680 - 1024 - 4096, 327_680)).is_empty(), "{:?}", tdm(&tdm_store_clip_kernel(64, 64, 327_680 - 1024 - 4096, 327_680)));
+    assert!(tdm(&tdm_desc_kernel(1, TYPE2, 327_680 - 1024 - 256, 0x20000, 64, 1, 327_680)).is_empty());
 }
 
 // GV-1250-TDM-DRAIN

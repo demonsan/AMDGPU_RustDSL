@@ -1061,3 +1061,65 @@ pub fn probe_g1250_tdm_store_then_load() -> Function {
     }
     b.finish()
 }
+/// The LDS-top probe (does a tensor operation touching the top of the 320 KiB LDS work?; the `_vchunkd` hang): ONE workgroup of 4 waves, LDS
+/// allocation = 327,680 bytes (the maximum), a 4 KiB region `[end - 4096, end)` = 16 rows x 256 bytes (data size 1, tile = tensor = 256 x 16, the
+/// `_vchunkd` epilogue store's shape). Variants:
+///  * c0 / c1 / c2: a tensor LOAD of `src` into the region ending 4 KiB / 1 KiB / 0 bytes below 327,680, then every lane reads its 8 words back
+///    (`ds_load_b32`) and writes them to `dst`;
+///  * c3: every lane writes its 8 words of `src` into the region ending at 327,680 (`ds_store_b32`), then wave 0 tensor-STORES the region to `dst`.
+/// The host checks dst == src bit-exactly. Kernargs: src @0 (4 KiB), dst @8 (4 KiB). The kernel carries `g5:lds_top_probe` (exempt from the
+/// GV-1250-TDM-DESC LDS-top rule it tests; every other rule applies).
+pub fn probe_g1250_ldstop(variant: u32) -> Function {
+    const TOP: i32 = 327_680;
+    let end = match variant { 0 => TOP - 4096, 1 => TOP - 1024, _ => TOP };
+    let start = end - 4096;
+    let mut b = FnBuilder::new(&format!("probe_g1250_ldstop_c{variant}"), 128);
+    b.arg("src", DType::Ptr, 0, 8);
+    b.arg("dst", DType::Ptr, 8, 8);
+    b.arg_tensor("src", Ext::c(4096));
+    b.arg_tensor("dst", Ext::c(4096));
+    b.lds(TOP as u32);
+    b.lds_top_probe();
+    let ps = b.let_(Op::KernargPtr { offset: 0 });
+    let pd = b.let_(Op::KernargPtr { offset: 8 });
+    let tid = b.let_(Op::WorkitemId);
+    let w5 = b.let_(Op::LshrI32(Opnd::Val(tid), Opnd::I32(5)));
+    let w = b.let_(Op::ReadFirstLane(Opnd::Val(w5)));
+    let tile = amdgpu_dsl::TensorTile { data_size: 1, tensor_dim: [Opnd::I32(256), Opnd::I32(16)], stride0: Opnd::I32(256), tile: [256, 16], pad: None, wg_mask: 0 };
+    // lane word k (0..8): byte 4 (tid + 128 k) of the region
+    let lb = b.let_(Op::ShlI32(Opnd::Val(tid), Opnd::I32(2)));
+    let is_w0 = b.cmp(amdgpu_dsl::CmpPred::Eq, amdgpu_dsl::CmpTy::I32, Opnd::Val(w), Opnd::I32(0));
+    if variant <= 2 {
+        b.begin_if(Opnd::Val(is_w0));
+        let (g0, g1) = b.tensor_desc_2d(&tile, Opnd::Val(ps), Opnd::I32(0), Opnd::I32(start));
+        b.tensor_load_to_lds(Opnd::Val(g0), Opnd::Val(g1), None, amdgpu_dsl::TdmCpol::default());
+        b.wait_tensor(0);
+        b.end_if();
+        b.barrier();
+        for k in 0..8i32 {
+            let a = b.let_(Op::AddI32(Opnd::Val(lb), Opnd::I32(start + 512 * k)));
+            let x = b.load_lds(Opnd::Val(a), MemTy::B32);
+            let go = b.let_(Op::AddI32(Opnd::Val(lb), Opnd::I32(512 * k)));
+            let q = b.let_(Op::PtrAdd { base: Opnd::Val(pd), byte_off: Opnd::Val(go) });
+            b.store_global(q, 0, x, MemTy::B32, false);
+        }
+        b.wait_lds(0);
+    } else {
+        for k in 0..8i32 {
+            let go = b.let_(Op::AddI32(Opnd::Val(lb), Opnd::I32(512 * k)));
+            let q = b.let_(Op::PtrAdd { base: Opnd::Val(ps), byte_off: Opnd::Val(go) });
+            let x = b.load_global(q, 0, MemTy::B32);
+            let a = b.let_(Op::AddI32(Opnd::Val(lb), Opnd::I32(start + 512 * k)));
+            b.store_lds(Opnd::Val(a), x, MemTy::B32, false);
+        }
+        b.wait_lds(0);
+        b.barrier();
+        b.begin_if(Opnd::Val(is_w0));
+        let (g0, g1) = b.tensor_desc_2d(&tile, Opnd::Val(pd), Opnd::I32(0), Opnd::I32(start));
+        b.tensor_store_from_lds(Opnd::Val(g0), Opnd::Val(g1), None, amdgpu_dsl::TdmCpol::default());
+        b.wait_tensor(0);
+        b.end_if();
+        b.barrier();
+    }
+    b.finish()
+}

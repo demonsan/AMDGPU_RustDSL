@@ -161,6 +161,10 @@ pub struct TdmF4Body {
     pub op1: bool,
     /// natural-row-order tiled weights (see `RingOpts::natural`): the fragment half adds 8 rows inside the 16-row group instead of the next group
     pub natural: bool,
+    /// `zc`: the first steady edge of the 4-slot loops is PEELED (straight-line, before the loop) and its first 32 WMMAs take C = 0 (the accumulator variable is set to the zero fragment right before each; with the lowering token `zeroc` / AMDC_ZERO_C=1 the WMMA uses the inline-0 form and the zeroing moves die): no per-tile accumulator zeroing. Needs nkv / 4 >= 3
+    pub zc: bool,
+    /// set while the peeled edge is emitted
+    pub zc_first: bool,
     /// `thv`: the vendor's per-operand TDM cache policy: the activations (ring B in the swapped kernels) and their scales `th 2` (high temporal), the weights (ring A) and theirs `th 5` (regular, non-temporal in the MALL); overrides `th_data` / `th_scale`
     pub thv: bool,
     /// discriminators of the op1 race (diagnosis only): 1 = `wait_tensor(0)` before stage 2 and before stage 3 in the vlite prologue; 2 = 1 + a cluster barrier (-3) pair after each of those waits
@@ -788,8 +792,13 @@ impl TdmF4Body {
                     b.barrier_signal(-3);
                     b.end_if();
                 }
+                let zfirst = this.zc_first && j == 0;
+                let zfrag = if zfirst { Some(b.let_(Op::FragZero { ty: DType::Frag16 })) } else { None };
                 for (wi, &(i, jj)) in order.iter().enumerate() {
                     let acc = accs[(i * tn + jj) as usize];
+                    if let Some(z) = zfrag {
+                        b.set_var(acc, Opnd::Val(z));   // (zc: the first WMMA of every accumulator of the tile takes C = 0)
+                    }
                     let d = b.wmma_scaled(WmmaKind::ScaleF4_32x16x128, cur.fa[i as usize], cur.fb[jj as usize], Some(Opnd::Var(acc)), WmmaScale { sa: cur.sa[i as usize], sb: cur.sb[if row1 { (jj / 2) as usize } else { jj as usize }], b_row1: row1 && jj % 2 == 1 });
                     b.set_var(acc, Opnd::Val(d));
                     let due = if wi < 8 { ((wi + 1) * half + 7) / 8 } else if wi < 16 { half } else if wi < 24 { half + ((wi + 1 - 16) * (nitems - half) + 7) / 8 } else { nitems };
@@ -946,9 +955,25 @@ impl TdmF4Body {
         };
         if v2 || v4 || vl {
             // ---- carry-less persistent, vendor-style boundary: the steady edges 0 .. nb - 2 (a loop of kind 1), then the last edge (straight-line, kind 4: no stage issue, no drain)
-            let z = b.c_i32(0);
+            let zc = self.zc;
+            let z = b.c_i32(if zc { 1 } else { 0 });
             let mut inits: Vec<(DType, Opnd)> = vec![(DType::I32, Opnd::Val(z))];
-            inits.extend(state.iter().cloned());
+            if zc {
+                // the peeled first steady edge (edge 0): straight-line, its first WMMAs with C = 0; the loop then runs the steady edges 1 .. nb - 2 from the peeled result
+                // the accumulators are declared WITHOUT an initial value (declare_vars_undef): the peeled edge defines every one with a zero-C WMMA before any read (no zeroing moves)
+                let acc_tys: Vec<DType> = state[..nacc].iter().map(|s| s.0).collect();
+                let mut vs0 = b.declare_vars_undef(&acc_tys);
+                vs0.extend(b.declare_vars(&state[nacc..]));
+                self.bind_state(&vs0);
+                self.zc_first = true;
+                edge(self, b, 1, Opnd::I32(0), amdgpu_dsl::I32::c(0));
+                self.zc_first = false;
+                for k in 0..ns {
+                    inits.push((state[k].0, Opnd::Var(vs0[k])));
+                }
+            } else {
+                inits.extend(state.iter().cloned());
+            }
             let vars = b.begin_loop(&inits);
             let ev_ = vars[0];
             self.bind_state(&vars[1..1 + ns]);
@@ -1279,6 +1304,23 @@ impl PipeBody for TdmF4Body {
                 Vec::new()
             })
             .collect()
+    }
+
+    fn zc_peel(&self) -> bool {
+        self.zc && !self.vloop
+    }
+
+    fn declare_state_undef(&mut self, b: &mut FnBuilder, state: &[(DType, Opnd)]) -> Vec<VarId> {
+        // the accumulators (the first tm x tn entries) undefined: window 0 defines every one with a zero-C WMMA before any read
+        let n = (self.sh.tm * self.sh.tn) as usize;
+        let tys: Vec<DType> = state[..n].iter().map(|s| s.0).collect();
+        let mut v = b.declare_vars_undef(&tys);
+        v.extend(b.declare_vars(&state[n..]));
+        v
+    }
+
+    fn set_zc_first(&mut self, on: bool) {
+        self.zc_first = on;
     }
 
     fn bind_state(&mut self, vars: &[VarId]) {
@@ -1818,6 +1860,11 @@ impl PipeBody for TdmF4Body {
                     jit_next += 1;
                 }
                 let acc = self.acc[(i * sh.tn + j) as usize];
+                if self.zc_first && s == 0 {
+                    // (zc: the peeled first window: the first WMMA of every accumulator takes C = 0)
+                    let z = b.let_(Op::FragZero { ty: DType::Frag16 });
+                    b.set_var(acc, Opnd::Val(z));
+                }
                 let d = b.wmma_scaled(WmmaKind::ScaleF4_32x16x128, cur.fa[i as usize], cur.fb[j as usize], Some(Opnd::Var(acc)), WmmaScale { sa: cur.sa[i as usize], sb: cur.sb[if row1_c { (j / 2) as usize } else { j as usize }], b_row1: row1_c && j % 2 == 1 });
                 b.set_var(acc, Opnd::Val(d));
                 if s == 0 && wi as i32 == self.tdmq {
