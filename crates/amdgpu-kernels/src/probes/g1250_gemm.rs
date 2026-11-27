@@ -811,7 +811,11 @@ pub fn gemm_tdm_stage_f4_ring(name: &str, sh: F4Shape, coop: bool, grouped: bool
     let (tile_m, tile_n) = if ring.swap { (bn, bm) } else { (bm, bn) };
     // A / B rows in LDS: 64 ks bytes + the TDM padding (`pad`: planner-chosen, conflict-free fragment reads)
     let row_pad_plain = if pad { if ring.perm() { f4_row_pad_perm(sh.ks) } else { f4_row_pad(sh.ks) } } else { 0 };
-    let row_pad = if ring.pre3 && !ring.b_rowmajor { 0 } else { row_pad_plain };   // the B ring's row padding (`b_rowmajor`: the A ring is in tiles, the B ring keeps its pad)
+    // `_padp` (row-major activations ring next to a tiled weights ring): 16 bytes of padding per TWO rows (TDM pad interval 64 dwords, 4 dwords) instead of per row: row r at (r >> 1) x 272 + (r & 1) x 128, conflict-free for the 16-row fragment reads, and 2 KB per slot smaller: `row_pad` is then the AVERAGE 8 (row pitch 136) in the sizes and block offsets
+    let padp = name.contains("_padp") && ring.pre3 && ring.b_rowmajor;
+    // `_pad8`: 8 bytes of padding per row instead of 16 (row pitch 136: 2 KB less LDS per slot, the same saving as `_padp` with the plain per-row pad encoding)
+    let pad8 = name.contains("_pad8") && ring.pre3 && ring.b_rowmajor;
+    let row_pad = if ring.pre3 && !ring.b_rowmajor { 0 } else if padp || pad8 { 8 } else { row_pad_plain };   // the B ring's row padding (`b_rowmajor`: the A ring is in tiles, the B ring keeps its pad)
     let row_l = 64 * sh.ks + if ring.pre3 { 0 } else { row_pad };   // the A ring's row length
     let row_l_b = 64 * sh.ks + row_pad;
     let mut b = FnBuilder::new(name, (sh.waves() * 32) as u32);
@@ -1008,7 +1012,7 @@ pub fn gemm_tdm_stage_f4_ring(name: &str, sh: F4Shape, coop: bool, grouped: bool
                     epi_b = Some(lds.private_over_slots("EPIB", pw, nsl, &[(&rb, 1)]));
                 }
             } else if name.contains("_vchunk") {
-                epi_c = Some(if name.contains("_vchunk2") { lds.private("EPIC", 16 * 144, 12, &[]) } else { lds.private("EPIC", 16 * 272, 8, &[]) });
+                epi_c = Some(if name.contains("_vchunk2") { lds.private("EPIC", 16 * 144, 12, &[]) } else { lds.private("EPIC", if name.contains("_vchunkd") { 16 * 256 } else { 16 * 272 }, 8, &[]) });
             } else {
                 // rcarry: a DEDICATED staging region (no overlay: the ring holds the carried stages)
                 let mut ov: Vec<&amdgpu_tile::shared::Shared> = if ring.rcarry { Vec::new() } else { vec![&ra, &rb, &rsa, &rsb] };
@@ -1323,6 +1327,18 @@ pub fn gemm_tdm_stage_f4_ring(name: &str, sh: F4Shape, coop: bool, grouped: bool
     let b_row_m = b.add_i32(b_row, m);
     let bbase = b.mul_i32(b_row_m, Opnd::I32(row_l_b));
     let bbase = b.add_i32(bbase, h16);
+    // _padp: the odd rows of a pair sit at 128 + 272 k, not 136 + 272 k: the lane's row (the wave's rows are even) corrects by 8 (m & 1)
+    let bbase = if padp {
+        // (non-negative terms, so that the tile bounds are provable): the pair (r >> 1) x 272 + the odd row 128 + the lane's 16-byte slot
+        let rp = b.let_(Op::LshrI32(Opnd::Val(b_row_m), Opnd::I32(1)));
+        let rp272 = b.mul_i32(rp, Opnd::I32(272));
+        let m1 = b.let_(Op::AndI32(Opnd::Val(m), Opnd::I32(1)));
+        let m128 = b.let_(Op::ShlI32(Opnd::Val(m1), Opnd::I32(7)));
+        let x = b.add_i32(rp272, m128);
+        b.add_i32(x, h16)
+    } else {
+        bbase
+    };
     let bbase = if ring.pre3 && !ring.b_rowmajor {
         let gb = b.mul_i32(wj, Opnd::I32(sh.tn * 1024 * sh.ks));
         let m16 = b.let_(Op::ShlI32(Opnd::Val(m), Opnd::I32(4)));
@@ -1388,7 +1404,7 @@ pub fn gemm_tdm_stage_f4_ring(name: &str, sh: F4Shape, coop: bool, grouped: bool
     // swap: the A ring holds the B matrix (shared along the cluster column) and the B ring the A matrix (shared along the cluster row)
     let (mask_row, mask_col) = if ring.swap { (mask_col, mask_row) } else { (mask_row, mask_col) };
     let k128 = b.let_(Op::LshrI32(Opnd::Val(kk), Opnd::I32(7)));
-    let rpad = (row_pad > 0).then(|| ((16 * sh.ks) as u16, (row_pad / 4) as u16));
+    let rpad = (row_pad > 0).then(|| if padp { ((32 * sh.ks) as u16, 4u16) } else { ((16 * sh.ks) as u16, (row_pad / 4) as u16) });
     let (g1a, g1b) = if ring.pre3 && ring.b_rowmajor {
         let p16 = b.mul_i32(pitch, Opnd::I32(16));
         let slice = 64 * sh.ks * 16;
@@ -1886,6 +1902,10 @@ pub fn gemm_tdm_stage_f4_ring(name: &str, sh: F4Shape, coop: bool, grouped: bool
             let g32 = b.let_(Op::ShlI32(Opnd::Val(g), Opnd::I32(if ring.natural { 4 } else { 5 })));
             let m_r = b.mul_i32(m, Opnd::I32(rowp));
             let nn2 = b.mul_i32(nn, Opnd::I32(2));
+            let vchunkd = name.contains("_vchunkd");
+            let m256 = b.mul_i32(m, Opnd::I32(256));
+            let rot_d = b.let_(Op::AndI32(Opnd::Val(m), Opnd::I32(7)));
+            let bits_d: Vec<ValueId> = (0..3).map(|bb| b.bind_i32(amdgpu_dsl::I32::c(0) - ((ev(rot_d) >> bb) & 1))).collect();
             for c in 0..8i32 {
                 if c >= 2 {
                     b.wait_tensor(1);
@@ -1895,6 +1915,46 @@ pub fn gemm_tdm_stage_f4_ring(name: &str, sh: F4Shape, coop: bool, grouped: bool
                 b.tile_produce("EPIC", Opnd::Val(key), Opnd::I32(c >> 1));
                 let l0 = b.add_i32(wbh, m_r);
                 let l0 = b.add_i32(l0, g32);
+                if vchunkd {
+                    // `_vchunkd`: the chunk staged at the pitch 256 (no row padding: 2 KB less LDS for the 8 buffers) with the lane-rotated chunk order of `_diag`: store k writes the lane's chunk (k + m) mod 8, so the
+                    // 16 lanes of a half-wave hit 8 distinct 16-byte positions twice and the two lane groups the other 8 (every ds_store_b128 covers all 64 banks twice): the lane's 8 chunks are rotated in registers by m & 7
+                    let lrow = b.add_i32(wbh, m256);
+                    let (gs, hs) = if ring.natural { (4, 5) } else { (5, 4) };
+                    let addrs: Vec<ValueId> = (0..8i32)
+                        .map(|k| {
+                            let tt = b.bind_i32((ev(rot_d) + k) & 7);
+                            b.bind_i32(ev(lrow) + (((ev(tt) >> 1) << 6) + (ev(g) << gs) + ((ev(tt) & 1) << hs)))
+                        })
+                        .collect();
+                    let mut ch: Vec<Vec<ValueId>> = (0..8i32)
+                        .map(|tt| {
+                            let (i, h) = (tt >> 1, tt & 1);
+                            let acc = body.acc[(i * sh.tn + c) as usize];
+                            (0..4i32)
+                                .map(|q| {
+                                    let x0 = b.frag_slice(Opnd::Var(acc), (h * 8 + 2 * q) as u8, 1);
+                                    let x1 = b.frag_slice(Opnd::Var(acc), (h * 8 + 2 * q + 1) as u8, 1);
+                                    let f0 = b.bitcast_f32(x0);
+                                    let f1 = b.bitcast_f32(x1);
+                                    b.let_(Op::CvtPkBf16F32(Opnd::Val(f0), Opnd::Val(f1)))
+                                })
+                                .collect()
+                        })
+                        .collect();
+                    for bb in 0..3usize {
+                        let sh_ = 1usize << bb;
+                        let prev = ch.clone();
+                        for tt in 0..8usize {
+                            for q in 0..4usize {
+                                ch[tt][q] = b.tri(amdgpu_dsl::TriOp::BfiB32, bits_d[bb], prev[(tt + sh_) % 8][q], prev[tt][q]);
+                            }
+                        }
+                    }
+                    for k in 0..8usize {
+                        let v4 = b.frag_cat(&ch[k].iter().map(|&x| Opnd::Val(x)).collect::<Vec<_>>());
+                        b.store_lds_b128(addrs[k], v4);
+                    }
+                } else {
                 for i in 0..sh.tm {
                     let acc = body.acc[(i * sh.tn + c) as usize];
                     for h in 0..2i32 {
@@ -1911,6 +1971,7 @@ pub fn gemm_tdm_stage_f4_ring(name: &str, sh: F4Shape, coop: bool, grouped: bool
                         b.store_lds_b128(addr, v4);
                     }
                 }
+                }
                 b.tile_end();
                 b.wait_lds(0);
                 b.tile_consume("EPIC", Opnd::Val(key), Opnd::I32(c >> 1));
@@ -1924,7 +1985,7 @@ pub fn gemm_tdm_stage_f4_ring(name: &str, sh: F4Shape, coop: bool, grouped: bool
                 let org = b.let_(Op::ShlI32(Opnd::Val(lin), Opnd::I32(1)));
                 let org_s = b.let_(Op::ReadFirstLane(Opnd::Val(org)));
                 let lw_s = b.let_(Op::ReadFirstLane(Opnd::Val(wbh)));
-                let tile = TensorTile { data_size: 1, tensor_dim: [Opnd::I32(256), Opnd::I32(16)], stride0: Opnd::Val(nn2), tile: [272, 16], pad: None, wg_mask: 0 };
+                let tile = TensorTile { data_size: 1, tensor_dim: [Opnd::I32(256), Opnd::I32(16)], stride0: Opnd::Val(nn2), tile: [if vchunkd { 256 } else { 272 }, 16], pad: None, wg_mask: 0 };
                 let (g0, g1) = b.tensor_desc_2d(&tile, Opnd::Val(pc), Opnd::Val(org_s), Opnd::Val(lw_s));
                 if !name.contains("_nostore") {
                     b.tensor_store_from_lds(Opnd::Val(g0), Opnd::Val(g1), None, amdgpu_dsl::TdmCpol::default());
@@ -2808,7 +2869,9 @@ for q in 0..8i32 {
     if ring.scale_shuf {
         f.kd.push(("scale_preshuffle".into(), 1));   // the E8M0 scales of A and B in the aiter layout [rows / 32][K / 128][32 rows][4 bytes] (host SCALE_SHUF=1): a launch with row-major scales is refused
     }
-    if ring.pre3 && ring.natural {
+    if ring.pre3 && ring.natural && ring.b_rowmajor {
+        f.kd.push(("b_preshuffle".into(), 6));   // 6 = aiter's BpreShuffle contract: the weights in 16 x 16-byte tiles in natural row order (shuffle_weight_f4), the plain shuffled SB, ROW-MAJOR activations (the swapped epilogue's row exchange is done by the staging addresses)
+    } else if ring.pre3 && ring.natural {
         f.kd.push(("b_preshuffle".into(), 3));   // 3 = the vendor's ABpreShuffle layout (aiter): A and B in 16 x 16-byte tiles, natural row order, plain shuffled scales; the swapped epilogue's row exchange is done by the lane addressing
     } else if ring.pre3 && ring.preshuf && ring.b_rowmajor {
         f.kd.push(("b_preshuffle".into(), 5));   // 5 = 4 with a row-major B RING (the swapped bf16 kernels: the activations stay row-major, the weights are 1 + 3: rows 3 / 4 exchanged, then 16 x 16-byte tiles)
