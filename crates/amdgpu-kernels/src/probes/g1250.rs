@@ -159,6 +159,12 @@ pub fn probe_g1250_wmma_fp8_k128() -> Function {
     probe_g1250_wmma_with("probe_g1250_wmma_fp8_k128", amdgpu_dsl::WmmaKind::Fp8_16x16x128, false)
 }
 
+/// `v_wmma_scale_f32_32x16x128_f4` with C = the inline constant 0 (no accumulator registers: the zero-C form the GEMM's first K step of a
+/// tile can use instead of zeroing 512 accumulator VGPRs; host `g1250_wmma_probe_host .. f4 0`)
+pub fn probe_g1250_wmma_f4_z() -> Function {
+    probe_g1250_wmma_with("probe_g1250_wmma_f4_z", amdgpu_dsl::WmmaKind::ScaleF4_32x16x128, false)
+}
+
 /// `v_wmma_scale_f32_32x16x128_f4` (E8M0 block 32) with an accumulator.
 pub fn probe_g1250_wmma_f4() -> Function {
     probe_g1250_wmma_with("probe_g1250_wmma_f4", amdgpu_dsl::WmmaKind::ScaleF4_32x16x128, true)

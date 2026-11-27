@@ -261,7 +261,7 @@ const VERBATIM_TAG: &str = " ##words ";
 /// `emit` with the author's descriptor directives (`kd`) replacing the emitter's.
 pub fn emit_kd(m: &MFunction, a: &Alloc, kd: &[(String, i64)]) -> Result<String, String> {
     for (k, _) in kd {
-        if !KD_DIRECTIVES.contains(&k.as_str()) && !k.starts_with("g5:") && k != "xnack" && k != "wmma_reuse" && k != "interleave_density" && k != "loop_align" && !k.starts_with("loop_pad:") && k != "exact_release" {
+        if !KD_DIRECTIVES.contains(&k.as_str()) && !k.starts_with("g5:") && k != "xnack" && k != "wmma_reuse" && k != "interleave_density" && k != "loop_align" && !k.starts_with("loop_pad:") && k != "exact_release" && !k.starts_with("pramp_") {
             return Err(format!("{}: kernel-descriptor directive `{k}` is not settable (known: {})", m.name, KD_DIRECTIVES.join(", ")));
         }
     }
@@ -741,6 +741,14 @@ pub fn emit_kd(m: &MFunction, a: &Alloc, kd: &[(String, i64)]) -> Result<String,
     out.push_str(".end_amdgpu_metadata\n");
     if std::env::var("AMDC_DSCNT_MERGE").map_or(false, |v| v == "1") {
         out = merge_dscnt(&out);
+    }
+    // the power ramp (opt-in: kd `pramp_*` or AMDC_POWER_RAMP; no-effect fillers at the entry / the first WMMAs / the end, a staggered
+    // start; every inserted line tagged and checked by GV-1250-POWER-RAMP): see super::pramp
+    if !m.exact {
+        let sp = super::pramp::Spec::from(&kdv).map_err(|e| format!("{}: {e}", m.name))?;
+        if !sp.is_empty() {
+            out = super::pramp::apply(&out, &sp).map_err(|e| format!("{}: {e}", m.name))?;
+        }
     }
     Ok(out)
 }
