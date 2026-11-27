@@ -268,7 +268,11 @@ pub fn lower(f: &Function) -> Result<MFunction, String> {
     // diagnostics: which value each virtual register was lowered from (read by `diag::from_compile_error` for allocation failures)
     LAST_ORIGINS.with(|o| *o.borrow_mut() = lw.val.iter().map(|(v, r)| (*r, *v)).collect());
     res?;
+    let undef_vars = std::mem::take(&mut lw.undef_vars);
     let mut m = lw.finish()?;
+    if !undef_vars.is_empty() {
+        check_undef_var_reads(&m, &undef_vars)?;
+    }
     for p in CLEANUP {
         (p.run)(&mut m)?;
     }
@@ -585,6 +589,96 @@ fn dead_moves_local(m: &mut MFunction) -> usize {
     removed
 }
 
+/// The MIR backstop of `declare_vars_undef` (behind the IR check `check_undef_vars`): every read of a dword of such a variable's
+/// registers must be preceded by a write of it on EVERY path from the entry (must-defined, forward, intersection over predecessors).
+fn check_undef_var_reads(m: &MFunction, vars: &[VReg]) -> Result<(), String> {
+    let root = |r: VReg| -> (VReg, u32) {
+        let (mut r, mut off) = (r, 0u32);
+        let mut n = 0;
+        while let Some(&(p, o)) = m.alias.get(&r) {
+            r = p;
+            off += o as u32;
+            n += 1;
+            if n > 16 {
+                break;
+            }
+        }
+        (r, off)
+    };
+    let span = |r: VReg| -> Vec<(VReg, u32)> {
+        let (rt, off) = root(r);
+        let n = m.vregs.get(r as usize).map_or(1, |c| c.dwords());
+        (0..n).map(|k| (rt, off + k)).collect()
+    };
+    let tracked: HashSet<(VReg, u32)> = vars.iter().flat_map(|&r| span(r)).collect();
+    if tracked.is_empty() {
+        return Ok(());
+    }
+    let succs = crate::sched::liveness::successors(m);
+    let nb = m.blocks.len();
+    let mut preds: Vec<Vec<usize>> = vec![Vec::new(); nb];
+    for (b, ss) in succs.iter().enumerate() {
+        for &s in ss {
+            preds[s].push(b);
+        }
+    }
+    let transfer = |b: usize, mut d: HashSet<(VReg, u32)>| -> HashSet<(VReg, u32)> {
+        for inst in &m.blocks[b].insts {
+            if let Some(x) = inst.dst {
+                for s in span(x) {
+                    if tracked.contains(&s) {
+                        d.insert(s);
+                    }
+                }
+            }
+        }
+        d
+    };
+    // defined-in per block (None: not reached yet = top)
+    let mut din: Vec<Option<HashSet<(VReg, u32)>>> = vec![None; nb];
+    din[0] = Some(HashSet::new());
+    loop {
+        let mut changed = false;
+        for b in 1..nb {
+            let ins: Vec<HashSet<(VReg, u32)>> = preds[b].iter().filter_map(|&p| din[p].clone().map(|d| transfer(p, d))).collect();
+            let new = if ins.is_empty() {
+                None
+            } else {
+                let mut it = ins.into_iter();
+                let first = it.next().unwrap();
+                Some(it.fold(first, |a, x| a.intersection(&x).copied().collect()))
+            };
+            if new != din[b] {
+                din[b] = new;
+                changed = true;
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+    for b in 0..nb {
+        let Some(mut d) = din[b].clone() else { continue };
+        for (k, inst) in m.blocks[b].insts.iter().enumerate() {
+            for u in inst.uses() {
+                for s in span(u) {
+                    if tracked.contains(&s) && !d.contains(&s) {
+                        return Err(format!("{}: block {b} instruction {k} ({:?}) reads a register of a variable declared without an initial value before it is written on every path (declare_vars_undef)", m.name, inst.op));
+                    }
+                }
+            }
+            if let Some(x) = inst.dst {
+                for s in span(x) {
+                    if tracked.contains(&s) {
+                        d.insert(s);
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 fn run_dce_final(m: &mut MFunction) -> Result<(), String> {
     if !EXACT_LOWERING.with(|e| e.get()) && zero_c() {
         dead_moves_local(m);
@@ -784,6 +878,8 @@ struct Lowerer {
     place_conds: Vec<Opnd>,
     /// `zeroc`: the variables whose current value is the zero fragment (set in the current straight-line code)
     zero_vars: HashSet<u32>,
+    /// the registers of variables declared without an initial value (`declare_vars_undef`): checked must-defined before every read
+    undef_vars: Vec<VReg>,
     /// `scalarize`: DSL values / loop variables that are wave-uniform integers (computed in SGPRs).
     uniform: HashSet<ValueId>,
     uvars: HashSet<amdgpu_dsl::VarId>,
@@ -929,6 +1025,7 @@ impl Lowerer {
             anchor_ids: HashMap::new(),
             place_conds: Vec::new(),
             zero_vars: HashSet::new(),
+            undef_vars: Vec::new(),
             uniform: HashSet::new(),
             uvars: HashSet::new(),
             lazy: HashMap::new(),
@@ -1199,6 +1296,9 @@ impl Lowerer {
             self.vars[var.0 as usize] = r;
             // an `Undef` initial value: the variable's registers are written before they are read (no instruction)
             if matches!(init[i], Opnd::Val(v) if matches!(self.defs.get(&v), Some(Op::Undef { .. }))) {
+                if !self.exact {
+                    self.undef_vars.push(r);
+                }
                 // ... except an exact kernel's variable the author placed on a LAUNCH register (the preloaded kernarg words, the workgroup
                 // ids, v0 = the work-item ids): its initial value IS that register's launch content. With the register assignment released
                 // the variable moves, so it starts as a copy of the launch register.

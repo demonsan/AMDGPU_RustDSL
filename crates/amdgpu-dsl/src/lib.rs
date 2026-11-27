@@ -2741,6 +2741,16 @@ impl FnBuilder {
     pub fn encode_e64(&mut self) {
         self.push_stmt(Stmt::EncodeE64);
     }
+    /// Scope variables WITHOUT an initial value: their registers are allocated but nothing writes them (no zeroing copies), e.g. the
+    /// accumulators a peeled first K step defines with a zero-C WMMA. Every path must define a variable (`set_var`) before any read of it:
+    /// `verify` (check_undef_vars) rejects a read on a path that has not defined it; the register allocator's undefined-read pruning is the
+    /// MIR backstop.
+    #[track_caller]
+    pub fn declare_vars_undef(&mut self, tys: &[DType]) -> Vec<VarId> {
+        let inits: Vec<(DType, Opnd)> = tys.iter().map(|&ty| (ty, Opnd::Val(self.undef(ty)))).collect();
+        self.declare_vars(&inits)
+    }
+
     /// A value with no instruction: the initial value of a variable that is written before it is read (exact mode).
     #[track_caller]
     pub fn undef(&mut self, ty: DType) -> ValueId {
@@ -4818,6 +4828,9 @@ pub fn verify(f: &Function) -> Vec<String> {
     let mut errs = Vec::new();
     check_var_slices(f, &mut errs);
     check_undef_reads(f, &mut errs);
+    if !f.exact {
+        check_undef_vars(f, &mut errs);
+    }
     check_uniform_branches(f, &mut errs);
     check_region_marks(f, &mut errs);
     if f.exact {
@@ -5822,6 +5835,125 @@ fn check_undef_reads(f: &Function, errs: &mut Vec<String>) {
             if let Opnd::Val(v) = o {
                 if undef.contains(&v) {
                     errs.push(format!("stmt {idx}: reads the undefined value v{v} (Undef is only a variable's initial value)"));
+                }
+            }
+        }
+    }
+}
+
+/// Variables declared with an `Undef` initial value (`declare_vars_undef`, or a loop variable starting undefined) must be defined
+/// (`set_var`) on every path before any read. A structured walk: `if` arms join by intersection (an arm without `else` keeps the state
+/// before the `if`), a loop body is checked in its first iteration and the state after the loop is the intersection over its exits
+/// (`break_if` / `break`). Kernels with gotos are not checked here (exact mode only).
+fn check_undef_vars(f: &Function, errs: &mut Vec<String>) {
+    use std::collections::HashSet;
+    let undef_vals: HashSet<ValueId> = f.stmts().iter().filter_map(|s| match s {
+        Stmt::Let { dst, op: Op::Undef { .. } } => Some(*dst),
+        _ => None,
+    }).collect();
+    if undef_vals.is_empty() {
+        return;
+    }
+    // the variables that START undefined
+    let mut tracked: HashSet<u32> = HashSet::new();
+    for s in f.stmts() {
+        if let Stmt::BeginLoop { vars, init } | Stmt::DeclareVars { vars, init } = s {
+            for (v, i) in vars.iter().zip(init.iter()) {
+                if matches!(i, Opnd::Val(x) if undef_vals.contains(x)) {
+                    tracked.insert(v.0);
+                }
+            }
+        }
+    }
+    if tracked.is_empty() {
+        return;
+    }
+    // the undefined set: `undef` = tracked variables NOT defined on every path to here
+    let mut undef: HashSet<u32> = HashSet::new();
+    // if stack: (state before the if, state at the end of the then arm once `else` is met)
+    let mut ifs: Vec<(HashSet<u32>, Option<HashSet<u32>>)> = Vec::new();
+    // loop stack: the join (union of undefined) over the exits
+    let mut loops: Vec<Option<HashSet<u32>>> = Vec::new();
+    let mut reported: HashSet<u32> = HashSet::new();
+    for (idx, st) in f.stmts().iter().enumerate() {
+        let mut read = |o: &Opnd, undef: &HashSet<u32>, errs: &mut Vec<String>| {
+            if let Opnd::Var(v) = o {
+                if undef.contains(&v.0) && reported.insert(v.0) {
+                    errs.push(format!("stmt {idx}: reads the variable var{} before it is defined on every path (declared without an initial value: set_var it first)", v.0));
+                }
+            }
+        };
+        match st {
+            Stmt::BeginLoop { vars, init } | Stmt::DeclareVars { vars, init } => {
+                for (v, i) in vars.iter().zip(init.iter()) {
+                    if matches!(i, Opnd::Val(x) if undef_vals.contains(x)) {
+                        undef.insert(v.0);
+                    } else {
+                        read(i, &undef, errs);
+                        undef.remove(&v.0);
+                    }
+                }
+                if matches!(st, Stmt::BeginLoop { .. }) {
+                    loops.push(None);
+                }
+            }
+            Stmt::SetVar { var, value } => {
+                read(value, &undef, errs);
+                undef.remove(&var.0);
+            }
+            Stmt::BeginIf { cond } => {
+                read(cond, &undef, errs);
+                ifs.push((undef.clone(), None));
+            }
+            Stmt::Else => {
+                if let Some((before, then_end)) = ifs.last_mut() {
+                    *then_end = Some(undef.clone());
+                    undef = before.clone();
+                }
+            }
+            Stmt::EndIf => {
+                if let Some((before, then_end)) = ifs.pop() {
+                    // the join: undefined on either path
+                    let other = then_end.unwrap_or(before);
+                    undef = undef.union(&other).copied().collect();
+                }
+            }
+            Stmt::BreakIf { cond } => {
+                read(cond, &undef, errs);
+                if let Some(l) = loops.last_mut() {
+                    *l = Some(match l.take() {
+                        Some(s) => s.union(&undef).copied().collect(),
+                        None => undef.clone(),
+                    });
+                }
+            }
+            Stmt::EndLoop => {
+                // after the loop: undefined on some exit (a loop without a break never exits: keep the state)
+                if let Some(Some(s)) = loops.pop() {
+                    undef = s;
+                }
+            }
+            Stmt::Goto { .. } | Stmt::GotoIf { .. } => return,
+            _ => {
+                if format!("{st:?}").starts_with("Break") {
+                    if let Some(l) = loops.last_mut() {
+                        *l = Some(match l.take() {
+                            Some(s) => s.union(&undef).copied().collect(),
+                            None => undef.clone(),
+                        });
+                    }
+                }
+                for o in stmt_operands(st) {
+                    read(&o, &undef, errs);
+                }
+                // in-place variable statements read the variable
+                let dbg = format!("{st:?}");
+                if dbg.starts_with("Var") {
+                    for v in tracked.iter() {
+                        if dbg.contains(&format!("var: VarId({v})")) && undef.contains(v) && reported.insert(*v) {
+                            errs.push(format!("stmt {idx}: updates the variable var{v} in place before it is defined on every path"));
+                        }
+                    }
                 }
             }
         }
