@@ -390,7 +390,20 @@ fn group_words(defs: &HashMap<ValueId, Op>, o: &Opnd) -> Vec<Option<u32>> {
     let Opnd::Val(v) = o else { return Vec::new() };
     match defs.get(v) {
         Some(Op::RsrcCat { words }) => words.iter().map(|w| const_of(w, defs).map(|c| c as u32)).collect(),
-        Some(Op::SgprCat8 { words }) => words.iter().map(|w| const_of(w, defs).map(|c| c as u32)).collect(),
+        Some(Op::SgprCat8 { words }) => {
+            let mut out: Vec<Option<u32>> = words.iter().map(|w| const_of(w, defs).map(|c| c as u32)).collect();
+            // group 1 word 0 with a COMPUTED multicast mask (`tensor_desc_2d_m`: the constant fields + the mask, disjoint): bits [15:0] are the
+            // workgroup mask, the rest (data size, padding) are the constant's - the checks below read only bits >= 16
+            if let (Some(None), Some(Opnd::Val(w0))) = (out.first(), words.first()) {
+                if let Some(Op::AddI32(a, b)) = defs.get(w0) {
+                    let k = const_of(a, defs).or_else(|| const_of(b, defs));
+                    if let Some(k) = k {
+                        out[0] = Some(k as u32 & 0xffff_0000);
+                    }
+                }
+            }
+            out
+        }
         _ => Vec::new(),
     }
 }
@@ -474,16 +487,19 @@ fn lds_extent_check(f: &Function, cx: &EvCtx, marker: Option<(&str, &Opnd)>, pos
     let (Some(lds), true) = (w0.get(1), w1.len() == 8) else { return };
     let (Some(Some(a0)), Some(Some(a3)), Some(Some(a4))) = (w1.first(), w1.get(3), w1.get(4)) else { return };
     let padded = a0 >> 20 & 1 != 0;
-    if padded && !(is_store && store_pad_allowed()) {
-        return;   // padded: the footprint is larger than the tile (not modelled)
-    }
+    let _ = is_store;
     let esize = 1i64 << (a0 >> 16 & 3);
     let (t0, t1, t2) = ((a3 >> 16) as i64, (a4 & 0xffff) as i64, (a4 >> 16) as i64);
     let mut bytes = t0 * t1.max(1) * t2.max(1) * esize;
     if padded {
-        // the padded source of a store (experiment AMDC_ALLOW_STORE_PAD): `amount` dwords after every `interval` dwords of the stream
+        // the PADDED footprint (loads and stores alike; formerly skipped for loads - `padp` hung): the TDM writes the tile as one
+        // sequential stream from lds_addr and inserts `amount` dwords after every `interval` dwords (CDNA5 ISA 10.11.2: interval field v
+        // = 2^(v+1) dwords, amount field v = v + 1 dwords); the stream's last byte lies after (total - 1) / interval paddings
         let (interval_dw, amount_dw) = (1i64 << ((a0 >> 22 & 7) + 1), (a0 >> 25 & 0x7f) as i64 + 1);
         let total_dw = bytes / 4;
+        if (t0 * esize) % 4 != 0 {
+            viol(v, "GV-1250-TDM-DESC", format!("statement {pos}: a padded tensor tile needs a row of a multiple of 4 bytes (tile_dim0 {t0} x {esize} bytes; CDNA5 ISA 10.11.2)"));
+        }
         bytes += ((total_dw - 1).max(0) / interval_dw) * amount_dw * 4;
     }
     if t0 == 0 {
@@ -531,7 +547,8 @@ fn desc_check(f: &Function, defs: &HashMap<ValueId, Op>, pos: usize, g0: &Opnd, 
         }
     }
     // the tile (1..3 dimensions, padding included) in LDS
-    if let (Some(Some(lds)), true, Some(Some(a0)), Some(Some(a3)), Some(Some(a4))) = (w0.get(1), w1.len() == 8, w1.first(), w1.get(3), w1.get(4)) {
+    if let (true, Some(Some(a0)), Some(Some(a3)), Some(Some(a4))) = (w1.len() == 8, w1.first(), w1.get(3), w1.get(4)) {
+        let lds_c = w0.get(1).copied().flatten();
         let pad_enable = a0 >> 20 & 1 != 0;
         let esize = 1u64 << (a0 >> 16 & 3);
         let (t0, t1, t2) = ((a3 >> 16) as u64, (a4 & 0xffff) as u64, (a4 >> 16) as u64);
@@ -539,9 +556,21 @@ fn desc_check(f: &Function, defs: &HashMap<ValueId, Op>, pos: usize, g0: &Opnd, 
         // the padded footprint (amdgpu_dsl::tdm_pad::footprint: `amount` dwords after every full `interval`; interval field v = 2^(v+1)
         // dwords, amount field v = v + 1 dwords)
         let pad = pad_enable.then(|| (1u16 << ((a0 >> 22 & 7) + 1), ((a0 >> 25 & 0x7f) + 1) as u16));
+        // the padding forms the hardware is known to execute: the interval divides the tile row (`tile_dim0` x data size). The public ISA
+        // describes padding as a counter over the stored bytes but not how it interacts with the row structure of the transfer; an
+        // interval spanning rows (sched's `_padp`: 64 dwords over 128-byte rows) HUNG the GPU on its first run (2026-11-26). Rejected
+        // until a hardware probe establishes the semantics.
+        if let Some((iv, _)) = pad {
+            let row = t0 * esize;
+            if t0 > 0 && row % (4 * iv as u64) != 0 {
+                viol(v, "GV-1250-TDM-DESC", format!("statement {pos}: pad interval {iv} dwords ({} bytes) does not divide the tile row of {row} bytes ({t0} x {esize}): padding across row boundaries is not a verified hardware form (the `_padp` hang)", 4 * iv as u64));
+            }
+        }
         let bytes = amdgpu_dsl::tdm_pad::footprint((elems * esize).min(u32::MAX as u64) as u32, pad) as u64;
-        if t0 > 0 && f.lds_bytes > 0 && (*lds as u64) + bytes > f.lds_bytes as u64 {
+        if let (Some(lds), true) = (lds_c, t0 > 0 && f.lds_bytes > 0) {
+        if (lds as u64) + bytes > f.lds_bytes as u64 {
             viol(v, "GV-1250-TDM-DESC", format!("statement {pos}: the tile ({elems} elements of {esize} bytes{} at LDS address {lds}) does not fit in the declared {} bytes of LDS", if pad.is_some() { format!(", {bytes} bytes padded") } else { String::new() }, f.lds_bytes));
+        }
         }
     }
 }

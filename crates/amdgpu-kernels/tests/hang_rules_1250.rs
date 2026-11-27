@@ -809,6 +809,11 @@ fn mut_tdm_desc() {
     ir_mutation(&tdm_desc_kernel(1, 1 << 30, 0, 0x20000, 64, 1, 4096), "GV-1250-TDM-DESC");          // a wrong type
     ir_mutation(&tdm_desc_kernel(1, TYPE2, 0, 0x20000, 64, 32, 4096), "GV-1250-TDM-DESC");           // 64 x 32 x 4 bytes = 8 KiB in a 4 KiB LDS
     ir_mutation(&tdm_desc_kernel(1, TYPE2, 4000, 0x20000, 64, 1, 4096), "GV-1250-TDM-DESC");         // the tile starts too close to the end
+    // padding (bit 20, interval field [24:22] = 2^(v+1) dwords, amount [31:25] = v + 1 dwords):
+    // the `_padp` hang - an interval of 64 dwords (256 bytes) over 128-byte rows (32 x 4 bytes): spans two rows
+    ir_mutation(&tdm_desc_kernel(1, TYPE2, 0, 0x20000 | 1 << 20 | 5 << 22 | 3 << 25, 32, 8, 4096), "GV-1250-TDM-DESC");
+    // a padded tile whose PADDED footprint leaves the LDS (15 rows of 256 bytes + 14 x 64 bytes of padding = 4,736 > 4,096)
+    ir_mutation(&tdm_desc_kernel(1, TYPE2, 0, 0x20000 | 1 << 20 | 5 << 22 | 15 << 25, 64, 15, 4096), "GV-1250-TDM-DESC");
 }
 
 #[test]
@@ -816,6 +821,9 @@ fn pos_tdm_desc() {
     compile_positive(&tdm_desc_kernel(1, TYPE2, 0, 0x20000, 64, 1, 4096));
     compile_positive(&tdm_desc_kernel(1, TYPE2, 2048, 0x20000, 64, 8, 4096));   // exactly to the end of the LDS
     compile_positive(&tdm_desc_kernel(0, TYPE2, 0, 0x20000, 0, 0, 4096));      // a null tensor (valid count 0): a no-op by design
+    // padding once per row (interval = the 256-byte row) and twice per row (interval 32 dwords): 8 rows + 7 x 16 bytes fit
+    compile_positive(&tdm_desc_kernel(1, TYPE2, 0, 0x20000 | 1 << 20 | 5 << 22 | 3 << 25, 64, 8, 4096));
+    compile_positive(&tdm_desc_kernel(1, TYPE2, 0, 0x20000 | 1 << 20 | 4 << 22 | 3 << 25, 64, 8, 4096));
 }
 
 // GV-1250-TDM-DRAIN
