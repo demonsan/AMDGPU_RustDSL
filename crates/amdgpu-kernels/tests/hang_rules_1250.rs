@@ -1312,6 +1312,27 @@ fn pos_wmma_reuse() {
     ]);
 }
 
+// GV-1250-POWER-RAMP (target::gfx1250::pramp: every `// pramp` line is a no-effect instruction)
+
+#[test]
+fn mut_power_ramp() {
+    let m = |ls: &[&str]| asm_mutation(&inject("tensor_load_to_lds", ls), "GV-1250-POWER-RAMP");
+    // a tagged instruction with an effect
+    m(&["s_mov_b32 s2, 0 // pramp"]);
+    // a v_mov into a register read right after
+    m(&["v_mov_b32_e32 v24, 0 // pramp", "v_add_nc_u32_e32 v25, v24, v24"]);
+    // a staggered start leaving SCC to a later reader
+    m(&["s_cmp_eq_u32 s103, 0 // pramp", "s_cselect_b32 s40, 1, 0"]);
+}
+
+#[test]
+fn pos_power_ramp() {
+    let p = |ls: &[&str]| asm_positive(&inject("tensor_load_to_lds", ls));
+    p(&["v_nop // pramp", "s_nop 0 // pramp", "s_sleep 1 // pramp"]);
+    // a v_mov into a register the next instruction overwrites
+    p(&["v_mov_b32_e32 v24, 0 // pramp", "v_mov_b32_e32 v24, 1"]);
+}
+
 // coverage: RULES <-> tests
 
 /// rule id -> the stem of its two tests (`mut_<stem>`, `pos_<stem>`)
@@ -1348,6 +1369,7 @@ const COVERAGE: &[(&str, &str)] = &[
     ("GV-1250-SETREG-MSB", "setreg_msb"),
     ("GV-1250-BR-SCC", "br_scc"),
     ("GV-1250-WMMA-REUSE", "wmma_reuse"),
+    ("GV-1250-POWER-RAMP", "power_ramp"),
 ];
 
 #[test]
