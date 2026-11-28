@@ -1278,7 +1278,7 @@ const fn attrs_of(op: MOp) -> OpAttrs {
         SWaitTensor => a("s_wait_tensorcnt", ctrl).fence_only(F::Barrier).backend(Backend::OwnOnly),
         SWaitCtr => a("s_wait_loadcnt", ctrl).fence_only(F::Barrier).backend(Backend::OwnOnly),
         SBarrierSignal => a("s_barrier_signal", ctrl).fence_only(F::Barrier).backend(Backend::OwnOnly),
-        SBarrierSignalSkip => a("s_barrier_signal", ctrl).fence_only(F::Barrier).scc(true, false).vcc(true, false).backend(Backend::OwnOnly),
+        SBarrierSignalSkip => a("s_barrier_signal", ctrl).fence_only(F::Barrier).scc(true, true).vcc(true, false).backend(Backend::OwnOnly),
         SBarrierWait => a("s_barrier_wait", ctrl).fence_only(F::Barrier).backend(Backend::OwnOnly),
         SBarrierInit => a("s_barrier_init", ctrl).fence_only(F::Barrier).backend(Backend::OwnOnly),
         SBarrierJoin => a("s_barrier_join", ctrl).fence_only(F::Barrier).backend(Backend::OwnOnly),

@@ -2776,11 +2776,14 @@ impl Lowerer {
                     self.walk(f, body)?;
                     self.lower_stmt(f, &Stmt::EndLoop)?;
                 }
-                // `ifskip` (gfx1250): `if (c) { s_barrier_signal id }` stays inside the block: a branch over the one signal to a local label
+                // `ifskip` (gfx1250): `if (c) { s_barrier_signal id }` stays inside the block: a branch over the one signal to a local label.
+                // When `lower_condition` emits a scalar compare (`s_cmp_*`), fold it atomically into `SBarrierSignalSkip` so the scheduler
+                // can never place an SCC-writing SALU between the compare and the branch (`GV-1250-BR-SCC`).
                 Node::If { cond, then, els: None }
                     if opt_on("ifskip") && crate::target::cur().name == "gfx1250" && then.len() == 1 && matches!(then[0], Node::S(Stmt::BarrierSignal { .. })) =>
                 {
                     let id = if let Node::S(Stmt::BarrierSignal { id }) = &then[0] { *id } else { 0 };
+                    let snap_len = self.mir.blocks[self.cur].insts.len();
                     let (on, srcs) = self.lower_condition(*cond, false)?;
                     self.touch(&srcs);
                     // taken = skip: the negation of the condition's predicate
@@ -2790,8 +2793,25 @@ impl Lowerer {
                         Pred::Vccnz => 2,
                         Pred::Vccz => 3,
                     };
+                    let mut folded: Option<(i64, Vec<Src>)> = None;
+                    if self.mir.blocks[self.cur].insts.len() == snap_len + 1 {
+                        let cmp_k = match self.mir.blocks[self.cur].insts[snap_len].op {
+                            MOp::SCmpLtI32 => Some(1i64),
+                            MOp::SCmpEqU32 => Some(2),
+                            MOp::SCmpGeU32 => Some(3),
+                            MOp::SCmpLeU32 => Some(4),
+                            _ => None,
+                        };
+                        if let Some(ck) = cmp_k {
+                            let ci = self.mir.blocks[self.cur].insts.pop().unwrap();
+                            folded = Some((ck, ci.srcs));
+                        }
+                    }
                     let lab = self.fresh_label() as i64;
-                    self.push(MInst::new(MOp::SBarrierSignalSkip).imm((lab << 32) | (br << 16) | (id as i64 & 0xffff)));
+                    let (ck, fsrcs) = folded.unwrap_or((0, Vec::new()));
+                    let mut mi = MInst::new(MOp::SBarrierSignalSkip).imm((lab << 32) | (ck << 20) | (br << 16) | (id as i64 & 0xffff));
+                    mi.srcs = fsrcs;
+                    self.push(mi);
                 }
                 Node::If { cond, then, els } => {
                     self.lower_stmt(f, &Stmt::BeginIf { cond: *cond })?;
@@ -4393,6 +4413,32 @@ impl Lowerer {
             Op::AddI32(a, b) if self.uniform.contains(&dst) => self.scalar_bin(dst, MOp::SAddU32, *a, *b)?,
             Op::Bin(amdgpu_dsl::BinOp::SubU32, a, b) if self.uniform.contains(&dst) => self.scalar_bin(dst, MOp::SSubU32, *a, *b)?,
             Op::Bin(amdgpu_dsl::BinOp::OrB32, a, b) if self.uniform.contains(&dst) => self.scalar_bin(dst, MOp::SOrB32, *a, *b)?,
+            Op::MulI32(a, b) if !self.exact && opt_on("mulshl") && {
+                let pow2 = |o: Opnd| match o {
+                    Opnd::I32(k) if k > 0 && (k as u32).is_power_of_two() => Some((k as u32).trailing_zeros() as i32),
+                    Opnd::Val(v) => match self.defs.get(&v) {
+                        Some(&Op::ConstI32(k)) if k > 0 && (k as u32).is_power_of_two() => Some((k as u32).trailing_zeros() as i32),
+                        _ => None,
+                    },
+                    _ => None,
+                };
+                pow2(*b).or_else(|| pow2(*a)).is_some()
+            } => {
+                let pow2 = |o: Opnd| match o {
+                    Opnd::I32(k) if k > 0 && (k as u32).is_power_of_two() => Some((k as u32).trailing_zeros() as i32),
+                    Opnd::Val(v) => match self.defs.get(&v) {
+                        Some(&Op::ConstI32(k)) if k > 0 && (k as u32).is_power_of_two() => Some((k as u32).trailing_zeros() as i32),
+                        _ => None,
+                    },
+                    _ => None,
+                };
+                let (val, sh) = if let Some(s) = pow2(*b) { (*a, s) } else { (*b, pow2(*a).unwrap()) };
+                if sh == 0 {
+                    self.lower_op(dst, &Op::AddI32(val, Opnd::I32(0)))?;
+                } else {
+                    self.lower_op(dst, &Op::ShlI32(val, Opnd::I32(sh)))?;
+                }
+            }
             Op::MulI32(a, b) if self.uniform.contains(&dst) => self.scalar_bin(dst, MOp::SMulI32, *a, *b)?,
             Op::ShlI32(a, b) if self.uniform.contains(&dst) => self.scalar_bin(dst, MOp::SShlB32, *a, *b)?,
             Op::LshrI32(Opnd::Val(a), b) if self.uniform.contains(&dst) && matches!(self.defs.get(a), Some(Op::WorkitemId)) => {

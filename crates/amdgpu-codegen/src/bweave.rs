@@ -488,11 +488,263 @@ pub fn order(m: &mut MFunction, policy: OrderPolicy) -> Result<usize, String> {
     Ok(changed)
 }
 
+/// Cross-block CFG cleanup on the unit graph (`cfclean`): forwards empty non-loop `Goto` blocks and merges linear `A -> Goto(B)` chains
+/// whenever `A` is `B`'s sole predecessor (`A != B`, `B` not a loop header or layout anchor), so units split only by lowered `ifskip` /
+/// region glue become one contiguous block for scheduling, CSE, register allocation and VGPR-window grouping.
+pub fn merge_linear_blocks(m: &mut MFunction) -> usize {
+    if m.exact || !m.reg_hints.layout_keys.is_empty() || m.blocks.len() < 2 {
+        return 0;
+    }
+    let authored: std::collections::HashSet<u32> = m.reg_hints.author_branches.iter().copied().collect();
+    let mut merged = 0usize;
+    loop {
+        let headers: std::collections::HashSet<u32> = m.loops.iter().map(|&(h, _)| h).collect();
+        let latches: std::collections::HashSet<u32> = m.loops.iter().map(|&(_, l)| l).collect();
+        // 1. Forward empty non-loop, non-anchored Goto blocks
+        let fwd: HashMap<u32, u32> = m
+            .blocks
+            .iter()
+            .skip(1)
+            .filter(|b| b.insts.is_empty() && b.anchor.is_none() && !authored.contains(&b.label) && !headers.contains(&b.label) && !latches.contains(&b.label))
+            .filter_map(|b| if let Term::Goto(t) = b.term { (t != b.label).then_some((b.label, t)) } else { None })
+            .collect();
+        if !fwd.is_empty() {
+            let resolve = |mut l: u32| {
+                for _ in 0..64 {
+                    match fwd.get(&l) {
+                        Some(&t) if t != l => l = t,
+                        _ => break,
+                    }
+                }
+                l
+            };
+            for b in m.blocks.iter_mut() {
+                b.term = match b.term {
+                    Term::Goto(t) => Term::Goto(resolve(t)),
+                    Term::CondGoto { on, target, fall } => {
+                        let (tg, fl) = (resolve(target), resolve(fall));
+                        if tg == fl { Term::Goto(tg) } else { Term::CondGoto { on, target: tg, fall: fl } }
+                    }
+                    Term::Endpgm => Term::Endpgm,
+                };
+            }
+        }
+        // Drop unreachable blocks (except entry 0)
+        {
+            let idx: HashMap<u32, usize> = m.blocks.iter().enumerate().map(|(i, b)| (b.label, i)).collect();
+            let mut seen = vec![false; m.blocks.len()];
+            let mut stack = vec![0usize];
+            while let Some(i) = stack.pop() {
+                if i >= seen.len() || seen[i] {
+                    continue;
+                }
+                seen[i] = true;
+                match m.blocks[i].term {
+                    Term::Goto(t) => if let Some(&j) = idx.get(&t) { stack.push(j); },
+                    Term::CondGoto { target, fall, .. } => {
+                        if let Some(&j) = idx.get(&target) { stack.push(j); }
+                        if let Some(&j) = idx.get(&fall) { stack.push(j); }
+                    }
+                    Term::Endpgm => {}
+                }
+            }
+            let before = m.blocks.len();
+            let mut k = 0usize;
+            m.blocks.retain(|_| { let keep = seen[k]; k += 1; keep });
+            if m.blocks.len() < before {
+                merged += before - m.blocks.len();
+                continue;
+            }
+        }
+        // 2. Count predecessors per block label
+        let mut preds: HashMap<u32, usize> = HashMap::new();
+        if let Some(b0) = m.blocks.first() {
+            preds.insert(b0.label, 1); // entry has an implicit external predecessor
+        }
+        for b in &m.blocks {
+            match b.term {
+                Term::Goto(t) => *preds.entry(t).or_default() += 1,
+                Term::CondGoto { target, fall, .. } => {
+                    *preds.entry(target).or_default() += 1;
+                    *preds.entry(fall).or_default() += 1;
+                }
+                Term::Endpgm => {}
+            }
+        }
+        let idx: HashMap<u32, usize> = m.blocks.iter().enumerate().map(|(i, b)| (b.label, i)).collect();
+        let mut pair: Option<(usize, usize)> = None;
+        for (ai, a) in m.blocks.iter().enumerate() {
+            if let Term::Goto(t) = a.term {
+                if let Some(&bi) = idx.get(&t) {
+                    let b = &m.blocks[bi];
+                    if ai != bi && preds.get(&t) == Some(&1) && !headers.contains(&t) && b.anchor.is_none() && !authored.contains(&a.label) && !authored.contains(&t) {
+                        pair = Some((ai, bi));
+                        break;
+                    }
+                }
+            }
+        }
+        let Some((ai, bi)) = pair else { break };
+        let alabel = m.blocks[ai].label;
+        let blabel = m.blocks[bi].label;
+        let b = m.blocks.remove(bi);
+        let ai_now = if bi < ai { ai - 1 } else { ai };
+        m.blocks[ai_now].insts.extend(b.insts);
+        m.blocks[ai_now].term = b.term;
+        for l in m.loops.iter_mut() {
+            if l.1 == blabel {
+                l.1 = alabel;
+            }
+        }
+        merged += 1;
+    }
+    merged
+}
+
+/// Cross-block value numbering over the unit graph (`wcse`): eliminates pure single-definition SSA instructions (`Dce::Pure`, no memory/SMEM,
+/// no implicit/SCC read, dead SCC write) whose exact `(op, plain_srcs, imm)` was already computed in a strictly dominating non-entry block.
+pub fn cross_block_cse(m: &mut MFunction) -> usize {
+    if m.exact || m.blocks.len() < 2 {
+        return 0;
+    }
+    let n = m.blocks.len();
+    let idx: HashMap<u32, usize> = m.blocks.iter().enumerate().map(|(i, b)| (b.label, i)).collect();
+    let mut preds: Vec<Vec<usize>> = vec![Vec::new(); n];
+    for (i, b) in m.blocks.iter().enumerate() {
+        let mut add = |t: u32| if let Some(&j) = idx.get(&t) { if !preds[j].contains(&i) { preds[j].push(i); } };
+        match b.term {
+            Term::Goto(t) => add(t),
+            Term::CondGoto { target, fall, .. } => { add(target); add(fall); }
+            Term::Endpgm => {}
+        }
+    }
+    // Iterative dominators: dom[i][d] == true iff block d dominates block i
+    let mut dom = vec![vec![true; n]; n];
+    dom[0] = (0..n).map(|d| d == 0).collect();
+    loop {
+        let mut ch = false;
+        for i in 1..n {
+            if preds[i].is_empty() {
+                continue;
+            }
+            let mut nd = vec![true; n];
+            for &p in &preds[i] {
+                for d in 0..n {
+                    nd[d] &= dom[p][d];
+                }
+            }
+            nd[i] = true;
+            if nd != dom[i] {
+                dom[i] = nd;
+                ch = true;
+            }
+        }
+        if !ch {
+            break;
+        }
+    }
+    let mut total = 0usize;
+    loop {
+        let mut ndefs: HashMap<VReg, u32> = HashMap::new();
+        for b in &m.blocks {
+            for inst in &b.insts {
+                let mut wr: std::collections::HashSet<VReg> = inst.dst.into_iter().map(|r| m.canon(r)).collect();
+                for s in crate::sched::effects::effects(m, inst).writes {
+                    if s < u32::MAX - 1 {
+                        wr.insert(m.canon(s / 16));
+                    }
+                }
+                for r in wr {
+                    *ndefs.entry(r).or_insert(0) += 1;
+                }
+            }
+        }
+        let aliased: std::collections::HashSet<VReg> = m.alias.keys().copied().chain(m.alias.values().map(|x| x.0)).collect();
+        let plain = |r: VReg| ndefs.get(&r).copied() == Some(1) && !aliased.contains(&r);
+
+        // Collect pure SSA expressions per block (skip block 0 so entry values are not stretched across disjoint role subgraphs)
+        let mut blk_exprs: Vec<Vec<((String, i64), VReg)>> = vec![Vec::new(); n];
+        let mut rename: HashMap<VReg, VReg> = HashMap::new();
+        for bi in 1..n {
+            let b = &m.blocks[bi];
+            // Conservative flag liveness: an instruction writing SCC is only treated as dead-SCC if a later instruction in the SAME block
+            // overwrites SCC before any read (or the block ends the program without reading SCC). Never assume SCC is dead across Goto/CondGoto.
+            let scc_dead: Vec<bool> = (0..b.insts.len())
+                .map(|k| {
+                    for j in &b.insts[k + 1..] {
+                        let a = crate::op_attrs::attrs(j.op);
+                        if a.scc_read { return false; }
+                        if a.scc_write { return true; }
+                    }
+                    matches!(b.term, Term::Endpgm)
+                })
+                .collect();
+            let mut dom_map: HashMap<(String, i64), VReg> = HashMap::new();
+            for di in 1..n {
+                if di != bi && dom[bi][di] {
+                    for (k, v) in &blk_exprs[di] {
+                        dom_map.entry(k.clone()).or_insert(*v);
+                    }
+                }
+            }
+            let mut keep = Vec::with_capacity(b.insts.len());
+            for (k, inst) in m.blocks[bi].insts.clone().into_iter().enumerate() {
+                let at = crate::op_attrs::attrs(inst.op);
+                let named: std::collections::HashSet<u32> = inst.srcs.iter().filter_map(|s| if let Src::Reg(r) = s { Some(m.canon(*r)) } else { None }).collect();
+                let eff = crate::sched::effects::effects(m, &inst);
+                let implicit_rd = eff.reads.iter().any(|&s| s >= u32::MAX - 1 || !named.contains(&m.canon(s / 16)));
+                let dst_canon = inst.dst.map(|d| m.canon(d));
+                let implicit_wr = at.vcc_write || eff.writes.iter().any(|&s| s != crate::sched::effects::SCC && (s >= u32::MAX - 1 || Some(m.canon(s / 16)) != dst_canon));
+                let pure = matches!(at.dce, crate::op_attrs::Dce::Pure) && (!at.scc_write || scc_dead[k]) && !at.scc_read && !at.vcc_read && !implicit_wr && at.mem.is_none() && !at.smem && !inst.pin && !implicit_rd;
+                if let (true, Some(d)) = (pure, inst.dst) {
+                    let cls_ok = matches!(m.vregs.get(d as usize), Some(RClass::S1 | RClass::V1));
+                    let srcs_plain = inst.srcs.iter().all(|s| match s { Src::Reg(r) => plain(*r), Src::Imm(_) => true });
+                    // Do not hoist simple constant moves across blocks (increases live ranges for 1-cycle moves)
+                    let non_const = !matches!(inst.op, MOp::SMovB32 | MOp::VMovB32) || inst.srcs.iter().any(|s| matches!(s, Src::Reg(_)));
+                    if cls_ok && plain(d) && srcs_plain && non_const && !rename.contains_key(&d) {
+                        let key = (format!("{:?} {:?}", inst.op, inst.srcs), inst.imm);
+                        if let Some(&e) = dom_map.get(&key) {
+                            if m.vregs.get(e as usize) == m.vregs.get(d as usize) && !rename.contains_key(&e) {
+                                rename.insert(d, e);
+                                total += 1;
+                                continue;
+                            }
+                        }
+                        dom_map.insert(key.clone(), d);
+                        blk_exprs[bi].push((key, d));
+                    }
+                }
+                keep.push(inst);
+            }
+            m.blocks[bi].insts = keep;
+        }
+        if rename.is_empty() {
+            break;
+        }
+        let res = |mut r: VReg| {
+            while let Some(&x) = rename.get(&r) {
+                r = x;
+            }
+            r
+        };
+        for b in m.blocks.iter_mut() {
+            for i in b.insts.iter_mut() {
+                for s in i.srcs.iter_mut() {
+                    if let Src::Reg(r) = s {
+                        *r = res(*r);
+                    }
+                }
+            }
+        }
+    }
+    total
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    fn mf(blocks: Vec<Block>, vregs: usize) -> MFunction {
+    pub(super) fn mf(blocks: Vec<Block>, vregs: usize) -> MFunction {
         MFunction {
             name: "g".into(),
             args: Vec::new(),
@@ -718,5 +970,82 @@ mod interleave_tests {
         let before: Vec<MOp> = m.blocks[0].insts.iter().map(|i| i.op).collect();
         assert_eq!(interleave(&mut m, &plan(OrderSpec::Free)), (0, 1));
         assert_eq!(m.blocks[0].insts.iter().map(|i| i.op).collect::<Vec<_>>(), before);
+    }
+
+    #[test]
+    fn merge_linear_blocks_collapses_single_predecessor_chain_and_empty_jumps() {
+        let mut b0 = Block::new(0);
+        b0.insts.push(MInst::new(MOp::VMovB32).def(0).imm(1));
+        b0.term = Term::Goto(1);
+        let mut b1 = Block::new(1); // empty forwarding block
+        b1.term = Term::Goto(2);
+        let mut b2 = Block::new(2);
+        b2.insts.push(MInst::new(MOp::VAddU32).def(1).srcreg(0).imm(2));
+        b2.term = Term::Endpgm;
+        let mut m = super::tests::mf(vec![b0, b1, b2], 2);
+        let n = merge_linear_blocks(&mut m);
+        assert!(n >= 2);
+        assert_eq!(m.blocks.len(), 1);
+        assert_eq!(m.blocks[0].insts.len(), 2);
+        assert!(matches!(m.blocks[0].term, Term::Endpgm));
+    }
+
+    #[test]
+    fn cross_block_cse_eliminates_dominated_duplicate_ssa_op() {
+        let mut b0 = Block::new(0);
+        b0.insts.push(MInst::new(MOp::VMovB32).def(0).imm(7));
+        b0.term = Term::Goto(1);
+        let mut b1 = Block::new(1);
+        b1.insts.push(MInst::new(MOp::VAddU32).def(1).srcreg(0).imm(5));
+        b1.term = Term::Goto(2);
+        let mut b2 = Block::new(2);
+        b2.insts.push(MInst::new(MOp::VAddU32).def(2).srcreg(0).imm(5));
+        b2.insts.push(MInst::new(MOp::VAddU32).def(3).srcreg(2).imm(1));
+        b2.term = Term::Endpgm;
+        let mut m = super::tests::mf(vec![b0, b1, b2], 4);
+        assert_eq!(cross_block_cse(&mut m), 1);
+        assert_eq!(m.blocks[2].insts.len(), 1);
+        assert_eq!(m.blocks[2].insts[0].srcs[0], Src::Reg(1));
+    }
+
+    #[test]
+    fn cross_block_cse_preserves_scc_writing_op_live_across_goto() {
+        let mut b0 = Block::new(0);
+        b0.insts.push(MInst::new(MOp::SMovB32).def(0).imm(7));
+        b0.term = Term::Goto(1);
+        let mut b1 = Block::new(1);
+        b1.insts.push(MInst::new(MOp::SAddU32).def(1).srcreg(0).src(Src::Imm(5)));
+        b1.insts.push(MInst::new(MOp::SCmpEqU32).srcreg(0).src(Src::Imm(0))); // overwrites SCC in b1
+        b1.term = Term::Goto(2);
+        let mut b2 = Block::new(2);
+        b2.insts.push(MInst::new(MOp::SCmpEqU32).srcreg(0).src(Src::Imm(7)));
+        // At the end of b2 (Goto(3)), SAddU32's SCC may be read in b3: must NOT be deleted!
+        b2.insts.push(MInst::new(MOp::SAddU32).def(2).srcreg(0).src(Src::Imm(5)));
+        b2.term = Term::Goto(3);
+        let mut b3 = Block::new(3);
+        b3.insts.push(MInst::new(MOp::SCselectB32).def(3).srcreg(2).src(Src::Imm(0)));
+        b3.term = Term::Endpgm;
+        let mut m = super::tests::mf(vec![b0, b1, b2, b3], 4);
+        m.vregs = vec![RClass::S1; 4];
+        assert_eq!(cross_block_cse(&mut m), 0);
+        assert_eq!(m.blocks[2].insts.len(), 2);
+    }
+
+    #[test]
+    fn cross_block_cse_refuses_source_mutated_by_vswap() {
+        let mut b0 = Block::new(0);
+        b0.insts.push(MInst::new(MOp::VMovB32).def(0).imm(3));
+        b0.insts.push(MInst::new(MOp::VMovB32).def(3).imm(9));
+        b0.term = Term::Goto(1);
+        let mut b1 = Block::new(1);
+        b1.insts.push(MInst::new(MOp::VLshlB32).def(1).src(Src::Imm(2)).srcreg(0));
+        b1.insts.push(MInst::new(MOp::VSwapB32).def(3).srcreg(0)); // mutates r0 via effects.writes!
+        b1.term = Term::Goto(2);
+        let mut b2 = Block::new(2);
+        b2.insts.push(MInst::new(MOp::VLshlB32).def(2).src(Src::Imm(2)).srcreg(0));
+        b2.term = Term::Endpgm;
+        let mut m = super::tests::mf(vec![b0, b1, b2], 4);
+        assert_eq!(cross_block_cse(&mut m), 0);
+        assert_eq!(m.blocks[2].insts.len(), 1);
     }
 }

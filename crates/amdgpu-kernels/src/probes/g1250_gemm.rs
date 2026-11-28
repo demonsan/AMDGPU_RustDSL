@@ -1623,7 +1623,7 @@ pub fn gemm_tdm_stage_f4_ring(name: &str, sh: F4Shape, coop: bool, grouped: bool
         } else {
             (g1a, g1b, g1sa, g1sb)
         };
-        let mut body = TdmF4Body { sh, a: ra.clone(), b: rb.clone(), sa: rsa.clone(), sb: rsb.clone(), pa, pb, psa, psb, a_org, b_org, sa_org, sb_org, g1a, g1a_h, g1b_h, g1b, g1sa, g1sb, abase, bbase, sabase, sbbase, wl, acc: Vec::new(), steady: false, leader, depth: 3, roles: ring.roles, stamps: ring.stamps, nopf: ring.nopf, hoist: ring.hoist, nowin: ring.nowin, ahead2: ring.ahead2, defer: name.contains("_defer"), natural: ring.natural, zc: name.contains("_zc"), zc_first: false, thv: name.contains("_thv"), disc: if name.contains("_dsc2") { 2 } else if name.contains("_dsc1") { 1 } else { 0 }, op1, op1m: name.contains("_op1m"), xmut_wait: name.contains("_xmutwait"), wsel: Opnd::Val(wsl), org_off, g1f, pending: None, dov: name.contains("_dov"), pre3: ring.pre3, pre3b: ring.pre3 && !ring.b_rowmajor, row1: ring.row1, xpipe: name.contains("_xpipe"), xbub: name.contains("_xbub"), spread: name.contains("_spread"), spread_ord: name.contains("_spreadord"), vloop: name.contains("_vloop"), vipf: name.contains("_vipf"), vnocarry2: name.contains("_vnocarry2"), sp3: name.contains("_sp3"), vfour: name.contains("_vfour"), vburst: name.contains("_vburst"), skew: name.contains("_skew"), vrg: name.contains("_vrg"), vrg_mode: if name.contains("_vrgy") { 1 } else if name.contains("_vrgx") { 2 } else { 0 }, tdmq: name.find("_tdmq").map(|p| name[p + 5..].chars().take_while(|c| c.is_ascii_digit()).collect::<String>().parse::<i32>().unwrap_or(16)).unwrap_or(-1), pending_q: None, jit0: name.find("_jit").map(|p| name[p + 4..].chars().take_while(|c| c.is_ascii_digit()).collect::<String>().parse::<i32>().unwrap_or(6)).unwrap_or(-1), scw: name.contains("_scw"), scf: name.contains("_scf"), abl_l: name.contains("_abll"), role_b: false, vlite: name.contains("_vlite"), rcarry: ring.rcarry, xnocopy: name.contains("_xnocopy"), xnowmma: name.contains("_xnowmma"), xnoload: name.contains("_xnoload"), xpair: name.contains("_xpipe2"), xpar: 2, xnext: Vec::new(), xvars: Vec::new(), noscale: name.contains("_noscale"), wsc: name.contains("_wsc"), krot: None, th_data: name_th(name).0, th_scale: name_th(name).1, wmma_order: if name.contains("_ord1") { 1 } else if name.contains("_ord2") { 2 } else if name.contains("_ord3") { 3 } else { 0 }, dov_stores: if name.contains("_bf16") { 128 / (if name.contains("_cw128") { 128 } else if name.contains("_cw64") { 64 } else { 32 }) } else { sh.tm }, first_win: None, slot_bases: Vec::new(), ovl: ovl_ctx.clone(), pc_c: pc, perm: ring.perm(), stamp_vars: Vec::new(), st_t1: None, st_t2: None, carry: ring.carry, first_tile: first_cond, next_orgs: carry_next, next_live: next_live_c, row_pad, scale_shuf: ring.scale_shuf };
+        let mut body = TdmF4Body { sh, a: ra.clone(), b: rb.clone(), sa: rsa.clone(), sb: rsb.clone(), pa, pb, psa, psb, a_org, b_org, sa_org, sb_org, g1a, g1a_h, g1b_h, g1b, g1sa, g1sb, abase, bbase, sabase, sbbase, wl, acc: Vec::new(), steady: false, leader, depth: 3, roles: ring.roles, stamps: ring.stamps, nopf: ring.nopf, hoist: ring.hoist, nowin: ring.nowin, ahead2: ring.ahead2, defer: name.contains("_defer"), natural: ring.natural, zc: name.contains("_zc"), zc_first: false, tdm_hoist: name.contains("_tdmh"), thv: name.contains("_thv"), disc: if name.contains("_dsc2") { 2 } else if name.contains("_dsc1") { 1 } else { 0 }, op1, op1m: name.contains("_op1m"), xmut_wait: name.contains("_xmutwait"), wsel: Opnd::Val(wsl), org_off, g1f, pending: None, dov: name.contains("_dov"), pre3: ring.pre3, pre3b: ring.pre3 && !ring.b_rowmajor, row1: ring.row1, xpipe: name.contains("_xpipe"), xbub: name.contains("_xbub"), spread: name.contains("_spread"), spread_ord: name.contains("_spreadord"), vloop: name.contains("_vloop"), vipf: name.contains("_vipf"), vnocarry2: name.contains("_vnocarry2"), sp3: name.contains("_sp3"), vfour: name.contains("_vfour"), vburst: name.contains("_vburst"), skew: name.contains("_skew"), vrg: name.contains("_vrg"), vrg_mode: if name.contains("_vrgy") { 1 } else if name.contains("_vrgx") { 2 } else { 0 }, tdmq: name.find("_tdmq").map(|p| name[p + 5..].chars().take_while(|c| c.is_ascii_digit()).collect::<String>().parse::<i32>().unwrap_or(16)).unwrap_or(-1), pending_q: None, jit0: name.find("_jit").map(|p| name[p + 4..].chars().take_while(|c| c.is_ascii_digit()).collect::<String>().parse::<i32>().unwrap_or(6)).unwrap_or(-1), scw: name.contains("_scw"), scf: name.contains("_scf"), abl_l: name.contains("_abll"), role_b: false, vlite: name.contains("_vlite"), rcarry: ring.rcarry, xnocopy: name.contains("_xnocopy"), xnowmma: name.contains("_xnowmma"), xnoload: name.contains("_xnoload"), xpair: name.contains("_xpipe2"), xpar: 2, xnext: Vec::new(), xvars: Vec::new(), noscale: name.contains("_noscale"), wsc: name.contains("_wsc"), krot: None, th_data: name_th(name).0, th_scale: name_th(name).1, wmma_order: if name.contains("_ord1") { 1 } else if name.contains("_ord2") { 2 } else if name.contains("_ord3") { 3 } else { 0 }, dov_stores: if name.contains("_bf16") { 128 / (if name.contains("_cw128") { 128 } else if name.contains("_cw64") { 64 } else { 32 }) } else { sh.tm }, first_win: None, slot_bases: Vec::new(), ovl: ovl_ctx.clone(), pc_c: pc, perm: ring.perm(), stamp_vars: Vec::new(), st_t1: None, st_t2: None, carry: ring.carry, first_tile: first_cond, next_orgs: carry_next, next_live: next_live_c, row_pad, scale_shuf: ring.scale_shuf };
         if name.contains("_krot") && clustered {
             // per-cluster K start: cid = (3 x cluster column + cluster row) & 3, rot = cid x (K / 2048) x 512 K elements (a whole number of 512-K slots below K)
             let (cxid, cyid) = cl_ids.expect("cluster ids");
@@ -2882,7 +2882,20 @@ for q in 0..8i32 {
     if name.contains("_vsch") {
         // the scheduler recipe measured on the 4-slot loop (backend's order rung): VGPR pressure limit near the file, LDS-read hoisting, reordering, a matrix op's late source reads protected by a 32-cycle load distance; plus in-place fragment loads (phi coalescing)
         f.lower_opts.push("phicoalesce".to_string());
-        f.sched_opts = Some("reorder,ldshoist,limit=1000,wmmawar=32".to_string());
+        let mut so = "reorder,ldshoist,limit=1000,wmmawar=32".to_string();
+        if name.contains("_msbtie") {
+            so.push_str(",msbtie");
+        }
+        f.sched_opts = Some(so);
+    }
+    if name.contains("_mulshl") {
+        f.lower_opts.push("mulshl".to_string());
+    }
+    if name.contains("_whold8") {
+        f.lower_opts.push("wmmahold=8".to_string());
+    }
+    if name.contains("_whold16") {
+        f.lower_opts.push("wmmahold=16".to_string());
     }
     if name.contains("_op1") && !name.contains("_op1b") {
         f.lower_opts.push("tdmsel".to_string());   // one tensor load per wave: the arm select is an if-conversion (s_cselect of the differing words), no branch
@@ -2892,6 +2905,20 @@ for q in 0..8i32 {
     }
     if name.contains("_xb2") {
         f.kd.push(("sched_xdl_nostall".into(), 1));   // SCHED_MODE bit 2 (DISABLE_XDL_ARB_STALL = 1): back-to-back XDL WMMA issue
+    }
+    if name.contains("_cfopt") {
+        f.lower_opts.push("ifskip".to_string());       // inline conditional s_barrier_signal (atomic compare + branch, no block split)
+        f.lower_opts.push("cfclean".to_string());      // merge single-predecessor linear blocks + forward empty jumps
+        f.lower_opts.push("wcse".to_string());         // dominator cross-block SSA CSE on the bweave unit graph
+        f.kd.push(("cfclean".into(), 1));              // elide empty blocks and invert fallthrough conditional branches in emitter
+    }
+    if name.contains("_cfe") {
+        f.lower_opts.push("cfclean".to_string());      // merge single-predecessor linear blocks + forward empty jumps (without inlining `ifskip` inside loops)
+        f.lower_opts.push("wcse".to_string());         // dominator cross-block SSA CSE on the bweave unit graph
+        f.kd.push(("cfclean".into(), 1));              // elide empty blocks and invert fallthrough conditional branches in emitter
+    }
+    if name.contains("_wbatch") {
+        f.kd.push(("wmma_wait_batch".into(), 1));
     }
     if name.contains("_zc") {
         f.lower_opts.push("zeroc".to_string());   // the peeled first step's zero-C WMMAs take src2 = inline 0 and drop accumulator zeroing moves

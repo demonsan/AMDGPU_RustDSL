@@ -63,11 +63,13 @@ pub struct Options {
     /// `wmmawar=L` (relaxed mode 2): a memory load overwriting a register a matrix op reads stays L cycles behind it (depgraph WAR edge;
     /// the matrix op's late source reads are not interlocked, an earlier load costs an `s_wait_alu va_vdst` drain). 0 = off
     pub wmma_war: u32,
+    /// `msbtie`: break ties among ready instructions at equal `(start_cycle, height)` by keeping the destination VGPR window (`RegMark::Window`) unchanged
+    pub msb_tie: bool,
 }
 
 impl Default for Options {
     fn default() -> Self {
-        Options { reorder: true, alu_across_barrier: false, cfg_cleanup: true, max_vgprs: 240, verify: true, stats: false, ldshoist: false, hoist_dist: 64, slotfill: false, ldsink: 0, ldahead32: 0, waitsink: false, regions: Vec::new(), region_of: Vec::new(), hzfill: false, sweave: None, wmma_war: 0 }
+        Options { reorder: true, alu_across_barrier: false, cfg_cleanup: true, max_vgprs: 240, verify: true, stats: false, ldshoist: false, hoist_dist: 64, slotfill: false, ldsink: 0, ldahead32: 0, waitsink: false, regions: Vec::new(), region_of: Vec::new(), hzfill: false, sweave: None, wmma_war: 0, msb_tie: false }
     }
 }
 
@@ -133,6 +135,9 @@ impl Options {
                             if let Ok(n) = v.parse() {
                                 o.wmma_war = n;
                             }
+                        }
+                        if t == "msbtie" {
+                            o.msb_tie = true;
                         }
                         if let Some(v) = t.strip_prefix("limit=") {
                             if let Ok(n) = v.parse() {
@@ -252,7 +257,7 @@ fn schedule_block_runs(m: &mut MFunction, bi: usize, o: &Options, lv: &liveness:
         }
         let t_run = if hi == n { term.clone() } else { Term::Endpgm };
         let g = depgraph::build(m, &run, &t_run, xb);
-        let mut r = list::schedule_best(m, &run, &g, &before[lo], &before[hi], opt.max_vgprs as i64, false);
+        let mut r = list::with_msb_tie(o.msb_tie, || list::schedule_best(m, &run, &g, &before[lo], &before[hi], opt.max_vgprs as i64, false));
         let mut xb = xb;
         if let (Some(p), true) = (o.sweave, sweave::qualifies(&run)) {
             let gw = depgraph::build(m, &run, &t_run, true);

@@ -60,12 +60,12 @@ const PCC_BF16_P_S3H: &str = "gemm_g1250_tdm_stage_f4_256x256_ks4_s2_epit_roles_
 /// (`BPRESHUF=6`, metadata `.amdc_b_preshuffle: 6`): 2-stage carry (`_vcarry_vlite`) with the 2-half `64 x 272` `pad272` epilogue in dead ring slots 2 & 3 (34 KiB A-slot stride), transposed wave order (`_wo2`),
 /// zero-C peeled first step (`_zc` at `K >= 3072`), `SCHED_MODE` bit 2 (`_xb2`), and column-first 16 x 16 block raster walk (`_rastc`) when `M / 256` is a power of two.
 const PCC_BF16_AB_V4: &str = "gemm_g1250_tdm_stage_f4_256x256_ks2_s4_epit_roles_c4x4_lock_bf16_cw128_persist_static_vloop_pre3_vchunk_vfour_mode2_msbg_sshuf_row1_vrow1_nat_vsch_vrg";
-const PCC_BF16_AB_VL: &str = "gemm_g1250_tdm_stage_f4_256x256_ks2_s4_epit_roles_c4x4_lock_bf16_cw128_pad272_persist_static_vloop_pre3_vcarry_vlite_wo2_mode2_msbg_sshuf_row1_vrow1_nat_vsch_vrg_xb2";
-const PCC_BF16_AB_VL_ZC: &str = "gemm_g1250_tdm_stage_f4_256x256_ks2_s4_epit_roles_c4x4_lock_bf16_cw128_pad272_persist_static_vloop_pre3_vcarry_vlite_wo2_mode2_msbg_sshuf_row1_vrow1_nat_vsch_vrg_zc_xb2";
-const PCC_BF16_AB_RASTC: &str = "gemm_g1250_tdm_stage_f4_256x256_ks2_s4_epit_roles_c4x4_lock_bf16_cw128_pad272_persist_static_vloop_pre3_vcarry_vlite_wo2_mode2_msbg_sshuf_row1_vrow1_nat_vsch_vrg_zc_xb2_rastc";
-const PCC_BF16_BNAT_VL: &str = "gemm_g1250_tdm_stage_f4_256x256_ks2_s4_epit_roles_c4x4_lock_bf16_cw128_pad272_persist_static_vloop_pre3_vcarry_vlite_brm_wo2_mode2_msbg_sshuf_row1_vrow1_nat_vsch_vrg_xb2";
-const PCC_BF16_BNAT_VL_ZC: &str = "gemm_g1250_tdm_stage_f4_256x256_ks2_s4_epit_roles_c4x4_lock_bf16_cw128_pad272_persist_static_vloop_pre3_vcarry_vlite_brm_wo2_mode2_msbg_sshuf_row1_vrow1_nat_vsch_vrg_zc_xb2";
-const PCC_BF16_BNAT_RASTC: &str = "gemm_g1250_tdm_stage_f4_256x256_ks2_s4_epit_roles_c4x4_lock_bf16_cw128_pad272_persist_static_vloop_pre3_vcarry_vlite_brm_wo2_mode2_msbg_sshuf_row1_vrow1_nat_vsch_vrg_zc_xb2_rastc";
+const PCC_BF16_AB_VL: &str = "gemm_g1250_tdm_stage_f4_256x256_ks2_s4_epit_roles_c4x4_lock_bf16_cw128_pad272_persist_static_vloop_pre3_vcarry_vlite_wo2_mode2_msbg_sshuf_row1_vrow1_nat_vsch_vrg_xb2_cfe_mulshl_tdmh_whold8_msbtie";
+const PCC_BF16_AB_VL_ZC: &str = "gemm_g1250_tdm_stage_f4_256x256_ks2_s4_epit_roles_c4x4_lock_bf16_cw128_pad272_persist_static_vloop_pre3_vcarry_vlite_wo2_mode2_msbg_sshuf_row1_vrow1_nat_vsch_vrg_zc_xb2_cfe_mulshl_tdmh_whold8_msbtie";
+const PCC_BF16_AB_RASTC: &str = "gemm_g1250_tdm_stage_f4_256x256_ks2_s4_epit_roles_c4x4_lock_bf16_cw128_pad272_persist_static_vloop_pre3_vcarry_vlite_wo2_mode2_msbg_sshuf_row1_vrow1_nat_vsch_vrg_zc_xb2_rastc_cfe_mulshl_tdmh_whold8_msbtie";
+const PCC_BF16_BNAT_VL: &str = "gemm_g1250_tdm_stage_f4_256x256_ks2_s4_epit_roles_c4x4_lock_bf16_cw128_pad272_persist_static_vloop_pre3_vcarry_vlite_brm_wo2_mode2_msbg_sshuf_row1_vrow1_nat_vsch_vrg_xb2_cfe_mulshl_tdmh_whold8_msbtie";
+const PCC_BF16_BNAT_VL_ZC: &str = "gemm_g1250_tdm_stage_f4_256x256_ks2_s4_epit_roles_c4x4_lock_bf16_cw128_pad272_persist_static_vloop_pre3_vcarry_vlite_brm_wo2_mode2_msbg_sshuf_row1_vrow1_nat_vsch_vrg_zc_xb2_cfe_mulshl_tdmh_whold8_msbtie";
+const PCC_BF16_BNAT_RASTC: &str = "gemm_g1250_tdm_stage_f4_256x256_ks2_s4_epit_roles_c4x4_lock_bf16_cw128_pad272_persist_static_vloop_pre3_vcarry_vlite_brm_wo2_mode2_msbg_sshuf_row1_vrow1_nat_vsch_vrg_zc_xb2_rastc_cfe_mulshl_tdmh_whold8_msbtie";
 const PCC_BF16_HV_S: &str = "gemm_g1250_tdm_stage_f4_256x256_ks4_s2_epit_roles_c4x4_lock_persist_carry_bf16_cw128_diag_hv_sshuf_row1";
 
 /// The same table for scales in aiter's `shuffle_scale_f4` layout (host `SCALE_SHUF=1`): the persistent and the 256 x 128 cluster kernels read the scales from 128-byte lines instead of 16-byte rows and run 5 - 17 % faster
@@ -127,17 +127,17 @@ fn pick_vloop_aiter(m: i64, n: i64, k: i64, mode: u8, k_vl: &'static str, k_zc: 
 }
 
 /// The dispatch for callers holding BOTH operands in the vendor's ABpreShuffle layout (aiter): A and B in 16 x 16-byte tiles `[row / 16][byte / 16][row % 16][byte % 16]` in natural row order, both scale matrices
-/// in aiter's `shuffle_scale_f4` layout; host `OUT_BF16=1 BPRESHUF=3 SCALE_SHUF=1 CLUSTER=4,4`; metadata `.amdc_b_preshuffle: 3`. Sustained on MI450-B0 (2.5 kW cap): 4096^3 12.6 vs vendor AB 12.4 us (+2.0 %),
-/// 8192^3 84.4 vs 82.9 (+1.8 %), 16384^2 x 4096 188.7 vs 186.9 (+1.0 %), 16384^2 x 8192 341.3 vs 329.1 (+3.7 %, down from +12.6 %), 16384^3 656.2 vs 627.7 (+4.5 %). `None` = no kernel of ours accepts this layout
-/// for the shape (refuse if `!vendor_ps_safe(k)`).
+/// in aiter's `shuffle_scale_f4` layout; host `OUT_BF16=1 BPRESHUF=3 SCALE_SHUF=1 CLUSTER=4,4`; metadata `.amdc_b_preshuffle: 3`. Sustained on MI450-B0 (2.5 kW cap): 4096^3 12.4 vs vendor AB 12.4 us (0.0 %),
+/// 8192^3 82.9 vs 82.7 (+0.2 %), 16384^2 x 4096 184.3 vs 186.2 (-1.0 %, faster than aiter ASM), 16384^2 x 8192 334.3 vs 327.5 (+2.1 %, down from +12.6 %), 16384^3 642.8 vs 627.7 (+2.4 %). `None` = no kernel of ours
+/// accepts this layout for the shape (refuse if `!vendor_ps_safe(k)`).
 pub fn choose_bf16_ab_shuffled(m: i64, n: i64, k: i64) -> Option<F4Choice> {
     pick_vloop_aiter(m, n, k, 3, PCC_BF16_AB_VL, PCC_BF16_AB_VL_ZC, PCC_BF16_AB_RASTC)
 }
 
 /// The dispatch for callers holding weights in the vendor's BpreShuffle layout (aiter `shuffle_weight_f4`: B in 16 x 16-byte tiles in natural row order, row-major A activations, plain `shuffle_scale_f4` SA and SB);
-/// host `OUT_BF16=1 BPRESHUF=6 SCALE_SHUF=1 CLUSTER=4,4`; metadata `.amdc_b_preshuffle: 6`. Sustained on MI450-B0 (2.5 kW cap): 8192^3 87.8 vs vendor B 89.2 us (-1.5 %, faster than aiter ASM), 16384^2 x 4096 195.0 vs
-/// 191.6 (+1.8 %), 16384^2 x 8192 354.3 vs 343.9 (+3.0 %), 16384^3 679.8 vs 673.1 (+1.0 %); 6.4 - 10.5 % faster than `PCC_BF16_P_S3` while taking aiter's weights directly. `None` = no kernel of ours accepts this
-/// layout for the shape (refuse if `!vendor_ps_safe(k)`).
+/// host `OUT_BF16=1 BPRESHUF=6 SCALE_SHUF=1 CLUSTER=4,4`; metadata `.amdc_b_preshuffle: 6`. Sustained on MI450-B0 (2.5 kW cap): 8192^3 85.0 vs vendor B 89.3 us (-4.8 %, faster than aiter ASM), 16384^2 x 4096 190.1 vs
+/// 191.4 (-0.7 %, faster than aiter ASM), 16384^2 x 8192 344.2 vs 343.6 (+0.2 %, parity), 16384^3 666.9 vs 673.9 (-1.0 %, faster than aiter ASM). `None` = no kernel of ours accepts this layout for the shape (refuse if
+/// `!vendor_ps_safe(k)`).
 pub fn choose_bf16_aiter_b_shuffled(m: i64, n: i64, k: i64) -> Option<F4Choice> {
     pick_vloop_aiter(m, n, k, 6, PCC_BF16_BNAT_VL, PCC_BF16_BNAT_VL_ZC, PCC_BF16_BNAT_RASTC)
 }

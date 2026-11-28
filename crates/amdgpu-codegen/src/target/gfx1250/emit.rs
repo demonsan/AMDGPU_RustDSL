@@ -261,7 +261,7 @@ const VERBATIM_TAG: &str = " ##words ";
 /// `emit` with the author's descriptor directives (`kd`) replacing the emitter's.
 pub fn emit_kd(m: &MFunction, a: &Alloc, kd: &[(String, i64)]) -> Result<String, String> {
     for (k, _) in kd {
-        if !KD_DIRECTIVES.contains(&k.as_str()) && !k.starts_with("g5:") && k != "xnack" && k != "wmma_reuse" && k != "sched_xdl_nostall" && k != "interleave_density" && k != "loop_align" && !k.starts_with("loop_pad:") && k != "exact_release" && !k.starts_with("pramp_") {
+        if !KD_DIRECTIVES.contains(&k.as_str()) && !k.starts_with("g5:") && k != "xnack" && k != "wmma_reuse" && k != "wmma_wait_batch" && k != "sched_xdl_nostall" && k != "cfclean" && k != "interleave_density" && k != "loop_align" && !k.starts_with("loop_pad:") && k != "exact_release" && !k.starts_with("pramp_") {
             return Err(format!("{}: kernel-descriptor directive `{k}` is not settable (known: {})", m.name, KD_DIRECTIVES.join(", ")));
         }
     }
@@ -369,14 +369,19 @@ pub fn emit_kd(m: &MFunction, a: &Alloc, kd: &[(String, i64)]) -> Result<String,
         (0..m.blocks.len()).collect()
     };
     let keyed = order.len() == m.blocks.len() && m.exact && !m.reg_hints.layout_keys.is_empty() && !rel::released(rel::LAYOUT);
-    // keyed layout: blocks without instructions that only jump on are not laid out; every edge goes to its final block
-    let thru: std::collections::HashMap<u32, u32> = if keyed {
+    let cfclean = !m.exact && kdv("cfclean").unwrap_or(0) != 0;
+    // keyed layout / `cfclean`: blocks without instructions (and no block-end waits) that only jump on are not laid out; every edge goes to its final block
+    let thru: std::collections::HashMap<u32, u32> = if keyed || cfclean {
         let has_key: std::collections::HashSet<u32> = m.reg_hints.author_branches.iter().copied().collect();
         m.blocks
             .iter()
-            .filter_map(|b| match (&b.term, b.insts.is_empty() && !has_key.contains(&b.label)) {
-                (Term::Goto(t), true) => Some((b.label, *t)),
-                _ => None,
+            .enumerate()
+            .filter_map(|(bi, b)| {
+                let no_end = plan.end.get(&bi).map_or(true, |v| v.is_empty());
+                match (&b.term, b.insts.is_empty() && no_end && !has_key.contains(&b.label)) {
+                    (Term::Goto(t), true) => Some((b.label, *t)),
+                    _ => None,
+                }
             })
             .collect()
     } else {
@@ -563,8 +568,8 @@ pub fn emit_kd(m: &MFunction, a: &Alloc, kd: &[(String, i64)]) -> Result<String,
                     };
                     out.push_str(&format!("    {inv} BB{fall}\n"));
                     out.push_str(&format!("    s_branch BB{target}\n"));
-                } else if keyed && next_label == Some(*target) && next_label != Some(*fall) {
-                    // the author's layout puts the taken side next: the inverse branch to the other side, nothing else
+                } else if (keyed || (cfclean && m.elide_fallthrough)) && next_label == Some(*target) && next_label != Some(*fall) {
+                    // the layout puts the taken side next: the inverse branch to the other side, nothing else
                     let inv = match on {
                         Pred::Scc0 => "s_cbranch_scc1",
                         Pred::Scc1 => "s_cbranch_scc0",
@@ -877,8 +882,22 @@ pub fn inst_lines(a: &Alloc, inst: &MInst) -> Result<Vec<String>, String> {
         MOp::SBarrierSignalSkip => {
             let id = (inst.imm & 0xffff) as i16;
             let br = ["s_cbranch_scc0", "s_cbranch_scc1", "s_cbranch_vccz", "s_cbranch_vccnz"][((inst.imm >> 16) & 3) as usize];
+            let ck = ((inst.imm >> 20) & 7) as usize;
             let lab = inst.imm >> 32;
-            vec![format!("{br} .Lsk{lab}"), format!("s_barrier_signal {id}"), format!(".Lsk{lab}:")]
+            let mut out = Vec::with_capacity(4);
+            if ck > 0 && inst.srcs.len() == 2 {
+                let sop = |x: &Src| match x {
+                    Src::Reg(r) => sgpr_name(a.phys[*r as usize]),
+                    Src::Imm(k) if (-16..=64).contains(k) => format!("{k}"),
+                    Src::Imm(k) => format!("{:#x}", *k as u32),
+                };
+                let cmn = ["", "s_cmp_lt_i32", "s_cmp_eq_u32", "s_cmp_ge_u32", "s_cmp_le_u32"][ck];
+                out.push(format!("{cmn} {}, {}", sop(&inst.srcs[0]), sop(&inst.srcs[1])));
+            }
+            out.push(format!("{br} .Lsk{lab}"));
+            out.push(format!("s_barrier_signal {id}"));
+            out.push(format!(".Lsk{lab}:"));
+            out
         }
         MOp::SBarrierWait => vec![format!("s_barrier_wait {}", inst.imm)],
         MOp::SBarrierInit => vec![format!("s_mov_b32 m0, {:#x}", inst.imm), "s_barrier_init m0".to_string()],

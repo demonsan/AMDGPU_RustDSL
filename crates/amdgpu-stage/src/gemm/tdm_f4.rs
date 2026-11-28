@@ -165,6 +165,8 @@ pub struct TdmF4Body {
     pub zc: bool,
     /// set while the peeled edge is emitted
     pub zc_first: bool,
+    /// `tdmh`: hoist the steady-loop SGPR descriptor calculation (`stage_prep`) ahead of `s_barrier_wait -1` (into the 4-WMMA barrier shadow) and single-clamp `key`
+    pub tdm_hoist: bool,
     /// `thv`: the vendor's per-operand TDM cache policy: the activations (ring B in the swapped kernels) and their scales `th 2` (high temporal), the weights (ring A) and theirs `th 5` (regular, non-temporal in the MALL); overrides `th_data` / `th_scale`
     pub thv: bool,
     /// discriminators of the op1 race (diagnosis only): 1 = `wait_tensor(0)` before stage 2 and before stage 3 in the vlite prologue; 2 = 1 + a cluster barrier (-3) pair after each of those waits
@@ -307,6 +309,142 @@ fn add_to(b: &mut FnBuilder, var: VarId, delta: ValueId) {
 }
 
 impl TdmF4Body {
+    fn stage_prep(&mut self, b: &mut FnBuilder, role: Role, key0: &amdgpu_dsl::I32, slot: &SlotIdx) -> (Option<ValueId>, Option<ValueId>, Option<ValueId>, Option<ValueId>, Option<ValueId>, Option<ValueId>) {
+        let (do_a, do_b) = match (self.roles, role) {
+            (true, Role::A) => (true, false),
+            (true, Role::B) => (false, true),
+            _ => (true, true),
+        };
+        let key0 = &(if let Some((r, kk)) = self.krot {
+            let kv = b.bind_i32(key0.clone());
+            let s = b.add_i32(Opnd::Val(kv), Opnd::Val(r));
+            let c = b.bind_cond(ev(s).lt(ev(kk)));
+            let negk = b.let_(Op::MulI32(Opnd::Val(kk), Opnd::I32(-1)));
+            let d = b.add_i32(Opnd::Val(s), Opnd::Val(negk));
+            let w = b.let_(Op::Select { ty: DType::I32, cond: Opnd::Val(c), a: Opnd::Val(s), b: Opnd::Val(d) });
+            b.assume_trusted(w, amdgpu_dsl::Ext::c(0), amdgpu_dsl::Ext::ka(40) - amdgpu_dsl::Ext::c(512), "rotated K offset: (key + rot) mod K with key <= K - 512 a multiple of 512 and rot = cid (K / 2048) 512 < K a multiple of 512 (cid <= 3): the sum is < 2 K, one conditional subtraction leaves a multiple of 512 in [0, K - 512]");
+            ev(w)
+        } else {
+            key0.clone()
+        });
+        let kb = b.bind_i32(key0.clone().lshr(1));
+        let ks = if self.scale_shuf { b.bind_i32(key0.clone()) } else { b.bind_i32(key0.clone().lshr(5)) };
+        let kb_a = if self.pre3 { b.let_(Op::ShlI32(Opnd::Val(kb), Opnd::I32(4))) } else { kb };
+        let kb_b = if self.pre3 && self.pre3b { kb_a } else { kb };
+        let (ra, rb, rsa, rsb) = (self.a.at(slot), self.b.at(slot), self.sa.at(slot), self.sb.at(slot));
+        let vl_static = self.vloop;
+        let lds = |b: &mut FnBuilder, r: &amdgpu_tile::shared::SlotRef<'_>| {
+            if let (true, Opnd::I32(c), true) = (vl_static, r.idx.slot, r.sh.slots > 1) {
+                Opnd::Val(b.bind_i32(amdgpu_dsl::I32::c(c * r.sh.slot_stride as i32 + r.sh.base as i32)))
+            } else {
+                Opnd::Val(b.bind_i32(r.base()))
+            }
+        };
+        let wl = self.wl;
+        let g0a = if do_a {
+            let oa = b.add_i32(self.a_org, kb_a);
+            let la = lds(b, &ra);
+            let la = Opnd::Val(b.add_i32(la, wl[0]));
+            Some(tdm_group0(b, self.pa, oa, la))
+        } else {
+            None
+        };
+        let g0b = if do_b {
+            let ob = b.add_i32(self.b_org, kb_b);
+            let lb = lds(b, &rb);
+            let lb = Opnd::Val(b.add_i32(lb, wl[1]));
+            Some(tdm_group0(b, self.pb, ob, lb))
+        } else {
+            None
+        };
+        let g0sa = if do_a && !self.noscale {
+            let osa = b.add_i32(self.sa_org, ks);
+            let lsa = lds(b, &rsa);
+            let lsa = Opnd::Val(b.add_i32(lsa, wl[2]));
+            Some(tdm_group0(b, self.psa, osa, lsa))
+        } else {
+            None
+        };
+        let g0sb = if do_b && !self.noscale {
+            let osb = b.add_i32(self.sb_org, ks);
+            let lsb = lds(b, &rsb);
+            let lsb = Opnd::Val(b.add_i32(lsb, wl[3]));
+            Some(tdm_group0(b, self.psb, osb, lsb))
+        } else {
+            None
+        };
+        let half_bytes = (64 * self.sh.ks) as i32 / 2;
+        let g0a_h = if do_a && self.g1a_h.is_some() {
+            let oa = b.add_i32(self.a_org, kb_a);
+            let oa2 = b.add_i32(oa, Opnd::I32(half_bytes));
+            let la = lds(b, &ra);
+            let la = Opnd::Val(b.add_i32(la, wl[0]));
+            let la2 = Opnd::Val(b.add_i32(la, Opnd::I32(half_bytes)));
+            Some(tdm_group0(b, self.pa, oa2, la2))
+        } else {
+            None
+        };
+        let g0b_h = if do_b && self.g1b_h.is_some() {
+            let ob = b.add_i32(self.b_org, kb_b);
+            let ob2 = b.add_i32(ob, Opnd::I32(half_bytes));
+            let lb = lds(b, &rb);
+            let lb = Opnd::Val(b.add_i32(lb, wl[1]));
+            let lb2 = Opnd::Val(b.add_i32(lb, Opnd::I32(half_bytes)));
+            Some(tdm_group0(b, self.pb, ob2, lb2))
+        } else {
+            None
+        };
+        (g0a, g0b, g0sa, g0sb, g0a_h, g0b_h)
+    }
+
+    fn stage_fire(&mut self, b: &mut FnBuilder, role: Role, slot: &SlotIdx, prep: (Option<ValueId>, Option<ValueId>, Option<ValueId>, Option<ValueId>, Option<ValueId>, Option<ValueId>)) {
+        let (do_a, do_b) = match (self.roles, role) {
+            (true, Role::A) => (true, false),
+            (true, Role::B) => (false, true),
+            _ => (true, true),
+        };
+        let (g0a, g0b, g0sa, g0sb, g0a_h, g0b_h) = prep;
+        let (ra, rb, rsa, rsb) = (self.a.at(slot), self.b.at(slot), self.sa.at(slot), self.sb.at(slot));
+        let mut cp = amdgpu_dsl::TdmCpol::default();
+        cp.th = self.th_data;
+        let mut cps = amdgpu_dsl::TdmCpol::default();
+        cps.th = self.th_scale;
+        let (mut cpa, mut cpb, mut cpsa, mut cpsb) = (cp, cp, cps, cps);
+        if self.thv {
+            cpa.th = 5;
+            cpsa.th = 5;
+            cpb.th = 2;
+            cpsb.th = 2;
+        }
+        let (g1a, g1b, g1sa, g1sb) = (self.g1a, self.g1b, self.g1sa, self.g1sb);
+        if do_a {
+            ra.write(b, |b| {
+                if let Some(h) = self.g1a_h {
+                    b.tensor_load_to_lds(Opnd::Val(g0a.expect("descriptor")), Opnd::Val(h), None, cpa);
+                    b.tensor_load_to_lds(Opnd::Val(g0a_h.expect("half descriptor")), Opnd::Val(h), None, cpa);
+                } else {
+                    b.tensor_load_to_lds(Opnd::Val(g0a.expect("descriptor")), Opnd::Val(g1a), None, cpa);
+                }
+            });
+        }
+        if do_b {
+            rb.write(b, |b| {
+                if let Some(h) = self.g1b_h {
+                    b.tensor_load_to_lds(Opnd::Val(g0b.expect("descriptor")), Opnd::Val(h), None, cpb);
+                    b.tensor_load_to_lds(Opnd::Val(g0b_h.expect("half descriptor")), Opnd::Val(h), None, cpb);
+                } else {
+                    b.tensor_load_to_lds(Opnd::Val(g0b.expect("descriptor")), Opnd::Val(g1b), None, cpb);
+                }
+            });
+        }
+        if do_a && !self.noscale {
+            rsa.write(b, |b| b.tensor_load_to_lds(Opnd::Val(g0sa.expect("descriptor")), Opnd::Val(g1sa), None, cpsa));
+        }
+        if do_b && !self.noscale {
+            rsb.write(b, |b| b.tensor_load_to_lds(Opnd::Val(g0sb.expect("descriptor")), Opnd::Val(g1sb), None, cpsb));
+        }
+    }
+
     fn stage_impl(&mut self, b: &mut FnBuilder, role: Role, key0: &amdgpu_dsl::I32, slot: &SlotIdx) {
         let stamp_t0 = if self.stamps && self.steady { Some(cyc(b)) } else { None };
         if let Some(t0) = stamp_t0 {
@@ -727,6 +865,12 @@ impl TdmF4Body {
         };
         let nsteps_m1 = b.bind_i32(ev(nkv) - 1);
         let nb = b.bind_i32(ev(nkv).lshr(2));
+        let kmax_h = if self.tdm_hoist {
+            let kq = b.let_(Op::KernargI32 { offset: 40 });
+            Some(b.bind_i32(ev(kq) - (ks_stage as i32)))
+        } else {
+            None
+        };
         // one back edge (4 steps of 64 WMMAs). kind: 0 = the special first edge of a persistent tile (straight-line code: the ring is refilled behind the carried stages and the stores), 1 = a steady edge (`e_op` is the
         // loop counter), 2 = the last edge of a persistent tile (carries the next tile's stages 0 and 1), 3 = a steady edge of a non-persistent kernel (stage indices clamped to the last stage)
         let edge = |this: &mut TdmF4Body, b: &mut FnBuilder, kind: u8, e_op: Opnd, e_x: amdgpu_dsl::I32| {
@@ -834,6 +978,19 @@ impl TdmF4Body {
                 }
                 b.wait_lds(0);
                 b.barrier_signal(-1);
+                // `tdmh`: prepare the step's SGPR descriptor words right after `s_barrier_signal -1`, so the SALU address math executes in the 4-WMMA shadow before `s_barrier_wait -1`
+                let op1_active = this.op1 && this.roles && !this.noscale && this.g1f.iter().all(|g| g.is_some());
+                let prepped = if this.tdm_hoist && !op1_active && this.stamp_vars.is_empty() && matches!((kind, j), (1 | 3, _) | (0, 3)) {
+                    let kmax = kmax_h.expect("kmax");
+                    let raw = b.bind_i32((e_x.clone() * 4 + (j + 4)) * ks_stage);
+                    let key = b.bind_i32(ev(raw).min(ev(kmax)).max(0));
+                    let gen1 = b.bind_i32(e_x.clone() + 1);
+                    let sj = SlotIdx::new(Opnd::I32(j), Opnd::Val(gen1));
+                    let pr = this.stage_prep(b, role, &ev(key), &sj);
+                    Some((sj, pr))
+                } else {
+                    None
+                };
                 let skip_next = (kind == 2 || kind == 4 || kind == 5 || kind == 6 || this.vburst) && j == 3;   // the last step of a persistent tile: the next tile's first fragments are read by the next tile (its prologue), nothing of this tile reads a carried stage
                 let mut nextp = new_pend();
                 let mut n_next = 0usize;
@@ -846,57 +1003,26 @@ impl TdmF4Body {
                 for (wi, &(i, jj)) in order.iter().enumerate() {
                     if wi == 4 {
                         b.barrier_wait(-1);
-                        // the step's stage issue right after the workgroup barrier
-                        let first_c = this.first_tile;
-                        let normal = |this: &mut TdmF4Body, b: &mut FnBuilder| {
-                            let st = b.bind_i32(e_x.clone() * 4 + (j + 4));
-                            // the stage index and its offset are CLAMPED into the tensor (GV-ASSUME-COMPUTED: no range claims about computed values; the steady edges of a persistent tile issue at most the last stage, so the clamp never fires there)
-                            let stc = b.bind_i32(ev(st).min(ev(nsteps_m1)).max(0));
-                            let kq = b.let_(Op::KernargI32 { offset: 40 });
-                            let kmax = b.bind_i32(ev(kq) - (ks_stage as i32));
-                            let key = b.bind_i32((ev(stc) * ks_stage).min(ev(kmax)).max(0));
-                            let gen1 = b.bind_i32(e_x.clone() + 1);
-                            this.stage_impl(b, role, &ev(key), &SlotIdx::new(Opnd::I32(j), Opnd::Val(gen1)));
-                        };
-                        match kind {
-                            4 => {}   // the last edge of a vnocarry2 tile issues nothing (the next tile refills its own ring)
-                            6 if j >= 2 => {}   // vlite: only the steps 0 and 1 of the last edge carry a stage
-                            5 | 6 => {
-                                // vfour / vlite: the next tile's stage j (its origins) into the static slot j; behind the last tile a dummy (the origins are clamped to the last tile row), both arms issue it
-                                let n = this.next_orgs.expect("carry: the next tile's origins");
-                                let saved = (this.a_org, this.b_org, this.sa_org, this.sb_org);
-                                (this.a_org, this.b_org, this.sa_org, this.sb_org) = (n[0], n[1], n[2], n[3]);
-                                let gen_c = b.bind_i32(e_x.clone() + 1);
-                                let sj = SlotIdx::new(Opnd::I32(j), Opnd::Val(gen_c));
-                                let key = amdgpu_dsl::I32::c(j * ks_stage);
-                                if let Some(live) = this.next_live {
-                                    b.begin_if(Opnd::Val(live));
-                                    this.stage_impl(b, role, &key, &sj);
-                                    b.else_();
-                                    this.stage_impl(b, role, &key, &sj);
-                                    b.end_if();
-                                } else {
-                                    this.stage_impl(b, role, &key, &sj);
-                                }
-                                (this.a_org, this.b_org, this.sa_org, this.sb_org) = saved;
-                            }
-                            0 => match j {
-                                0 | 1 => {
-                                    // stage 2 / 3 of this tile into the slot the previous tile's staging half used (every tile: the first tile has only stages 0 and 1 from its prologue)
-                                    let _ = first_c;
-                                    this.stage_impl(b, role, &amdgpu_dsl::I32::c((2 + j) * ks_stage), &SlotIdx::new(Opnd::I32(2 + j), Opnd::I32(0)));
-                                }
-                                2 => {
-                                    for s4 in 0..3i32 {
-                                        this.stage_impl(b, role, &amdgpu_dsl::I32::c((4 + s4) * ks_stage), &SlotIdx::new(Opnd::I32(s4), Opnd::I32(1)));
-                                    }
-                                }
-                                _ => normal(this, b),
-                            },
-                            2 => {
-                                if j <= 1 {
-                                    // the next tile's stage j (its origins) into the static slot j; behind the last tile a dummy (the origins are clamped to the last tile row); both arms issue it (the tensor-op counts the
-                                    // following waits rely on are the same on every path)
+                        if let Some((ref sj, prep)) = prepped {
+                            this.stage_fire(b, role, sj, prep);
+                        } else {
+                            // the step's stage issue right after the workgroup barrier
+                            let first_c = this.first_tile;
+                            let normal = |this: &mut TdmF4Body, b: &mut FnBuilder| {
+                                let st = b.bind_i32(e_x.clone() * 4 + (j + 4));
+                                // the stage index and its offset are CLAMPED into the tensor (GV-ASSUME-COMPUTED: no range claims about computed values; the steady edges of a persistent tile issue at most the last stage, so the clamp never fires there)
+                                let stc = b.bind_i32(ev(st).min(ev(nsteps_m1)).max(0));
+                                let kq = b.let_(Op::KernargI32 { offset: 40 });
+                                let kmax = b.bind_i32(ev(kq) - (ks_stage as i32));
+                                let key = b.bind_i32((ev(stc) * ks_stage).min(ev(kmax)).max(0));
+                                let gen1 = b.bind_i32(e_x.clone() + 1);
+                                this.stage_impl(b, role, &ev(key), &SlotIdx::new(Opnd::I32(j), Opnd::Val(gen1)));
+                            };
+                            match kind {
+                                4 => {}   // the last edge of a vnocarry2 tile issues nothing (the next tile refills its own ring)
+                                6 if j >= 2 => {}   // vlite: only the steps 0 and 1 of the last edge carry a stage
+                                5 | 6 => {
+                                    // vfour / vlite: the next tile's stage j (its origins) into the static slot j; behind the last tile a dummy (the origins are clamped to the last tile row), both arms issue it
                                     let n = this.next_orgs.expect("carry: the next tile's origins");
                                     let saved = (this.a_org, this.b_org, this.sa_org, this.sb_org);
                                     (this.a_org, this.b_org, this.sa_org, this.sb_org) = (n[0], n[1], n[2], n[3]);
@@ -914,8 +1040,43 @@ impl TdmF4Body {
                                     }
                                     (this.a_org, this.b_org, this.sa_org, this.sb_org) = saved;
                                 }
+                                0 => match j {
+                                    0 | 1 => {
+                                        // stage 2 / 3 of this tile into the slot the previous tile's staging half used (every tile: the first tile has only stages 0 and 1 from its prologue)
+                                        let _ = first_c;
+                                        this.stage_impl(b, role, &amdgpu_dsl::I32::c((2 + j) * ks_stage), &SlotIdx::new(Opnd::I32(2 + j), Opnd::I32(0)));
+                                    }
+                                    2 => {
+                                        for s4 in 0..3i32 {
+                                            this.stage_impl(b, role, &amdgpu_dsl::I32::c((4 + s4) * ks_stage), &SlotIdx::new(Opnd::I32(s4), Opnd::I32(1)));
+                                        }
+                                    }
+                                    _ => normal(this, b),
+                                },
+                                2 => {
+                                    if j <= 1 {
+                                        // the next tile's stage j (its origins) into the static slot j; behind the last tile a dummy (the origins are clamped to the last tile row); both arms issue it (the tensor-op counts the
+                                        // following waits rely on are the same on every path)
+                                        let n = this.next_orgs.expect("carry: the next tile's origins");
+                                        let saved = (this.a_org, this.b_org, this.sa_org, this.sb_org);
+                                        (this.a_org, this.b_org, this.sa_org, this.sb_org) = (n[0], n[1], n[2], n[3]);
+                                        let gen_c = b.bind_i32(e_x.clone() + 1);
+                                        let sj = SlotIdx::new(Opnd::I32(j), Opnd::Val(gen_c));
+                                        let key = amdgpu_dsl::I32::c(j * ks_stage);
+                                        if let Some(live) = this.next_live {
+                                            b.begin_if(Opnd::Val(live));
+                                            this.stage_impl(b, role, &key, &sj);
+                                            b.else_();
+                                            this.stage_impl(b, role, &key, &sj);
+                                            b.end_if();
+                                        } else {
+                                            this.stage_impl(b, role, &key, &sj);
+                                        }
+                                        (this.a_org, this.b_org, this.sa_org, this.sb_org) = saved;
+                                    }
+                                }
+                                _ => normal(this, b),
                             }
-                            _ => normal(this, b),
                         }
                     }
                     let acc = accs[(i * tn + jj) as usize];

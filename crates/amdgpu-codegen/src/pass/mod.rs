@@ -309,8 +309,20 @@ fn run_bweave_order(s: &mut MirState, cx: &PassCtx) -> Result<(), String> {
             eprintln!("bweave {}: {fell_back} interleave hint(s) kept their order (a dependence forbids the merge)", cx.f.name);
         }
     }
+    // gfx1250: cross-block CFG linear-chain merge (`cfclean`) and dominator SSA value numbering (`wcse`), before block-local CSE / scheduling
+    if crate::target::cur().name == "gfx1250" && !s.m.exact {
+        if cx.f.lower_opts.iter().any(|o| o == "cfclean") || cx.f.kd.iter().any(|(k, v)| k == "cfclean" && *v != 0) {
+            crate::bweave::merge_linear_blocks(&mut s.m);
+        }
+        if cx.f.lower_opts.iter().any(|o| o == "wcse") {
+            crate::bweave::cross_block_cse(&mut s.m);
+        }
+    }
     // gfx1250: value numbering of the per-load address arithmetic (target/gfx1250/cse.rs; off with AMDC_NO_CSE for A/B)
     if crate::target::cur().name == "gfx1250" && !s.m.exact && std::env::var("AMDC_NO_CSE").is_err() {
+        if cx.f.lower_opts.iter().any(|o| o == "mulshl") {
+            crate::target::gfx1250::cse::fold_shifts(&mut s.m);
+        }
         crate::target::gfx1250::cse::fold_zero_adds(&mut s.m);
         crate::target::gfx1250::cse::cse(&mut s.m);
     }

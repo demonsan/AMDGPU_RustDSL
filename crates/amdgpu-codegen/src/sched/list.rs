@@ -26,6 +26,14 @@ struct Bufs {
 
 thread_local! {
     static POOL: std::cell::RefCell<Vec<Bufs>> = const { std::cell::RefCell::new(Vec::new()) };
+    static MSB_TIE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+pub fn with_msb_tie<R>(on: bool, f: impl FnOnce() -> R) -> R {
+    let was = MSB_TIE.with(|c| c.replace(on));
+    let r = f();
+    MSB_TIE.with(|c| c.set(was));
+    r
 }
 
 struct Pressure {
@@ -173,6 +181,7 @@ pub struct Pre {
     costs: Vec<OpCost>,
     rd: Vec<Vec<VReg>>,
     wr: Vec<Vec<VReg>>,
+    dst_win: Vec<Option<u8>>,
     height: Vec<u32>,
     est_before: u32,
     peak_before: i64,
@@ -183,6 +192,8 @@ pub fn prepare(m: &MFunction, insts: &[MInst], g: &Graph, live_in: &HashSet<VReg
     let costs: Vec<OpCost> = insts.iter().map(|i| model::cost(i.op)).collect();
     let rd: Vec<Vec<VReg>> = g.eff.iter().map(|e| vregs_of(m, &e.reads)).collect();
     let wr: Vec<Vec<VReg>> = g.eff.iter().map(|e| vregs_of(m, &e.writes)).collect();
+    let win_map: HashMap<VReg, u8> = m.reg_hints.windows.iter().copied().collect();
+    let dst_win: Vec<Option<u8>> = insts.iter().map(|i| i.dst.and_then(|d| win_map.get(&m.canon(d)).copied())).collect();
     // original order: estimate and pressure peak
     let ident: Vec<usize> = (0..n).collect();
     let est_before = estimate(g, &costs, &ident);
@@ -204,7 +215,7 @@ pub fn prepare(m: &MFunction, insts: &[MInst], g: &Graph, live_in: &HashSet<VReg
         }
         height[i] = h;
     }
-    Pre { costs, rd, wr, height, est_before, peak_before }
+    Pre { costs, rd, wr, dst_win, height, est_before, peak_before }
 }
 
 pub fn schedule(
@@ -222,8 +233,9 @@ pub fn schedule(
 
 fn schedule_with(m: &MFunction, g: &Graph, live_in: &HashSet<VReg>, live_out: &HashSet<VReg>, pre: &Pre, limit: i64, window: usize) -> ListResult {
     let n = g.n;
-    let (costs, rd, wr, height, est_before, peak_before) = (&pre.costs, &pre.rd, &pre.wr, &pre.height, pre.est_before, pre.peak_before);
+    let (costs, rd, wr, dst_win, height, est_before, peak_before) = (&pre.costs, &pre.rd, &pre.wr, &pre.dst_win, &pre.height, pre.est_before, pre.peak_before);
     let limit_eff = limit.max(peak_before);
+    let msb_tie = MSB_TIE.with(|c| c.get()) && !m.reg_hints.windows.is_empty();
 
     let mut pr = Pressure::new(m, rd, wr, live_in, live_out);
     let mut peak_after = pr.cur;
@@ -236,6 +248,7 @@ fn schedule_with(m: &MFunction, g: &Graph, live_in: &HashSet<VReg>, live_out: &H
     let mut done = vec![false; n];
     let mut lowest = 0usize;
     let mut start = vec![0u32; n];
+    let mut cur_dst_win: Option<u8> = None;
     // candidate pool: (index in ready, start time, delta, fits); the buffer is reused across the steps
     let mut pool: Vec<(usize, u32, i64, bool)> = Vec::new();
     while order.len() < n {
@@ -253,15 +266,17 @@ fn schedule_with(m: &MFunction, g: &Graph, live_in: &HashSet<VReg>, live_out: &H
             pool.push((k, t, d, fits));
         }
         let pick_best = |sel: &dyn Fn(&(usize, u32, i64, bool)) -> bool| -> Option<usize> {
-            let mut best: Option<(u32, std::cmp::Reverse<usize>, usize)> = None;
+            let mut best: Option<(u32, std::cmp::Reverse<u32>, u8, std::cmp::Reverse<usize>, usize)> = None;
             for p in pool.iter().filter(|p| sel(p)) {
                 let c = ready[p.0];
-                let key = (height[c], std::cmp::Reverse(c), p.0);
-                if best.map_or(true, |b| (key.0, key.1) > (b.0, b.1)) {
+                let same_w = u8::from(msb_tie && cur_dst_win.is_some() && dst_win[c] == cur_dst_win);
+                let st_tie = if msb_tie { p.1 } else { 0 };
+                let key = (height[c], std::cmp::Reverse(st_tie), same_w, std::cmp::Reverse(c), p.0);
+                if best.map_or(true, |b| (key.0, key.1, key.2, key.3) > (b.0, b.1, b.2, b.3)) {
                     best = Some(key);
                 }
             }
-            best.map(|b| b.2)
+            best.map(|b| b.4)
         };
         let k = if let Some(k) = pick_best(&|p| p.1 == tmin && p.3) {
             k
@@ -276,6 +291,9 @@ fn schedule_with(m: &MFunction, g: &Graph, live_in: &HashSet<VReg>, live_out: &H
             let dmin = pool.iter().map(|p| p.2).min().unwrap();
             pick_best(&|p| p.2 == dmin).unwrap()
         };        let c = ready.swap_remove(k);
+        if msb_tie && dst_win[c].is_some() {
+            cur_dst_win = dst_win[c];
+        }
         let t = ready_time[c].max(pipe_free[costs[c].pipe.index()]).max(cycle);
         start[c] = t;
         pipe_free[costs[c].pipe.index()] = t + costs[c].issue;

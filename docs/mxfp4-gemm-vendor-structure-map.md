@@ -301,3 +301,22 @@ Sustained paired measurements on MI450-B0 (docker, 2 s x 2 rounds, >= 10 s cool-
 | 16384^3 | 753.85 | 741.93 | **679.75** | 673.06 | **+1.0 %** | — | **656.15** | 627.67 | **+4.5 %** |
 
 (*`P_S3 + _zc` prior to `_xb2`.) `choose_bf16_aiter_b_shuffled` (`BPRESHUF=6`) accepts aiter's `BpreShuffle` weights directly, beats `P_S3` by 6.4 - 10.5 %, ties/beats vendor `BpreShuffle` at `8192^3` (-1.5 %), and stays within 1.0 - 3.0 % at `16384^2`; `choose_bf16_ab_shuffled` (`BPRESHUF=3`) cuts the `16384^2 x 8192` gap from +12.6 % down to +3.7 % (+1.0 % at K = 4096).
+
+### 10.17 Compiler codegen & weaver pass optimizations: eliminating redundant branches, multiplies, MSB switches, and WAR drains (MI450-B0 node, docker, 2026-11-28)
+
+Auditing the emitted assembly of `PCC_BF16_AB_RASTC` (6,839 instruction lines, 58 basic blocks, 34 `s_branch`, 73 `s_mul_i32`, 16 `v_mul_lo_u32`, 674 `s_set_vgpr_msb`, 291 `s_wait_alu` incl. 38 full `va_vdst == 0` drains) and `PCC_BF16_BNAT_RASTC` (6,921 lines, 85 `s_mul_i32`, 48 `va_vdst == 0` drains) exposed five compiler/codegen redundancies, fixed behind opt-in tokens (`_cfe`, `_cfopt`, `_mulshl`, `_tdmh`, `_whold8`, `_msbtie`):
+
+1. **Empty-block forwarding, fallthrough branch inversion, and `bweave` cross-block passes (`kd` `cfclean`, `bweave::merge_linear_blocks`, `bweave::cross_block_cse`, atomic `SBarrierSignalSkip`)**: `gfx1250/emit.rs` previously gated empty-block forwarding (`thru`) and `CondGoto` fallthrough inversion (`next_label == Some(*target)`) on `exact` mode only, leaving 12 empty `else` blocks and 29 redundant `s_branch` instructions (`34 -> 5` `s_branch`, `-85.3 %`), while `bweave::cross_block_cse` eliminates duplicate pure single-def SSA operations across strictly dominating blocks on the unit graph.
+2. **Power-of-two multiply strength-reduction & shift-chain folding (lowering token `mulshl`, `gfx1250::cse::fold_shifts`)**: `Op::MulI32` by $2^k$ lowers to 1-cycle `s_lshl_b32` / `v_lshlrev_b32` (`s_mul_i32` `73 -> 21` on mode 3 and `85 -> 30` on mode 6; `v_mul_lo_u32` `16 -> 6/7`) and consecutive constant left shifts `(x << k1) << k2` (`k1 + k2 < 32`, dead `SCC`) fold into one shift.
+3. **Hoisting steady-loop TDM SGPR descriptor math ahead of `s_barrier_wait -1` (`_tdmh`)**: splitting `stage_prep` (before `s_barrier_wait -1`, inside the 4-WMMA barrier shadow) from `stage_fire` (immediately after `s_barrier_wait -1`) and single-clamping `key` removes ~20 SALU instructions from the post-barrier critical path (-2.0 % sustained time on both mode 3 and mode 6).
+4. **Holding WMMA source registers (`wmmahold=8` / `_whold8`) + scheduler VGPR-window tie-breaking (`msbtie` / `_msbtie`)**: holding matrix source VGPRs across 8 WMMAs prevents LIFO scale-VGPR reuse (`va_vdst == 0` full matrix-core drains cut from `38 -> 22` on mode 3 and `48 -> 26` on mode 6), while `msbtie` clusters same-window `ds_load`s at equal `(start_cycle, height)` (`s_set_vgpr_msb` `694 -> 642` on mode 6, `674 -> 656` on mode 3; total lines `-167` on mode 3, `-257` on mode 6).
+
+Sustained paired measurements on MI450-B0 (docker, 2.5 kW socket power cap, 2 s x 2 rounds, >= 10 s cool-down, microseconds per launch and nJ/WMMA; 512-row x 16384-col band checks at `16384^2 x 8192` = 0 wrong elements):
+
+| shape | `choose_bf16_aiter_b_shuffled` (mode 6) | vendor `BpreShuffle` | **mode 6 vs vendor B** | `choose_bf16_ab_shuffled` (mode 3) | vendor `ABpreShuffle` | **mode 3 vs vendor AB** |
+|---|---:|---:|---:|---:|---:|---:|
+| 4096^3 | 13.30 us | 12.74 us | +4.4 % | **12.39 us** | 12.42 us | **-0.2 %** |
+| 8192^3 | **85.01 us (24.98 nJ)** | 89.31 us (26.39 nJ) | **-4.8 % (faster)** | **82.90 us (24.37 nJ)** | 82.75 us (24.42 nJ) | **+0.2 % (-0.2 % nJ)** |
+| 16384^2 x 4096 | **190.13 us (27.97 nJ)** | 191.41 us (28.20 nJ) | **-0.7 % (faster)** | **184.34 us (27.23 nJ)** | 186.15 us (27.51 nJ) | **-1.0 % (faster)** |
+| 16384^2 x 8192 | **344.20 us (25.46 nJ)** | 343.58 us (25.41 nJ) | **+0.2 % (parity)** | **334.28 us (24.68 nJ)** | 327.49 us (24.18 nJ) | **+2.1 %** |
+| 16384^3 | **666.86 us (24.71 nJ)** | 673.90 us (24.91 nJ) | **-1.0 % (faster)** | **642.83 us (23.87 nJ)** | 627.70 us (23.24 nJ) | **+2.4 %** |

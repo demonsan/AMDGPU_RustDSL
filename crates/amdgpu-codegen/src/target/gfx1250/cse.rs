@@ -203,3 +203,166 @@ pub fn fold_zero_adds(m: &mut MFunction) -> usize {
     }
     n
 }
+
+/// Fold consecutive constant left shifts on single-definition SSA registers: `(x << k1) << k2` -> `x << (k1 + k2)` when `k1 + k2 < 32`
+/// (and `SCC` is dead after `s_lshl_b32`). Note: `(x << k1) >> k2` is intentionally NOT folded because `<< k1` truncates top bits.
+pub fn fold_shifts(m: &mut MFunction) -> usize {
+    if m.exact {
+        return 0;
+    }
+    let mut ndefs: HashMap<VReg, u32> = HashMap::new();
+    for b in &m.blocks {
+        for inst in &b.insts {
+            let mut wr: std::collections::HashSet<VReg> = inst.dst.into_iter().map(|r| m.canon(r)).collect();
+            for s in crate::sched::effects::effects(m, inst).writes {
+                if s < u32::MAX - 1 {
+                    wr.insert(m.canon(s / 16));
+                }
+            }
+            for r in wr {
+                *ndefs.entry(r).or_insert(0) += 1;
+            }
+        }
+    }
+    let aliased: std::collections::HashSet<VReg> = m.alias.keys().copied().chain(m.alias.values().map(|x| x.0)).collect();
+    let plain = |r: VReg| ndefs.get(&canon_of(&m.alias, r)).copied() == Some(1) && !aliased.contains(&r);
+    let plain_src = |s: &Src| match s { Src::Reg(r) => plain(*r), Src::Imm(_) => true };
+    // Map each single-def left-shift destination -> (op, immutable SSA base_src, shift_amt)
+    let mut shl_defs: HashMap<VReg, (MOp, Src, i64)> = HashMap::new();
+    for b in &m.blocks {
+        for i in &b.insts {
+            let Some(d) = i.dst else { continue };
+            if !plain(d) || i.pin {
+                continue;
+            }
+            match (i.op, i.srcs.as_slice()) {
+                (MOp::SShlB32, [base, Src::Imm(k)]) if (0..32).contains(k) && plain_src(base) => {
+                    shl_defs.insert(d, (MOp::SShlB32, *base, *k));
+                }
+                (MOp::VLshlB32, [Src::Imm(k), base]) if (0..32).contains(k) && plain_src(base) => {
+                    shl_defs.insert(d, (MOp::VLshlB32, *base, *k));
+                }
+                _ => {}
+            }
+        }
+    }
+    let mut folded = 0usize;
+    for b in m.blocks.iter_mut() {
+        for k in 0..b.insts.len() {
+            let i = &b.insts[k];
+            if i.pin {
+                continue;
+            }
+            match (i.op, i.srcs.as_slice()) {
+                (MOp::SShlB32, [Src::Reg(r), Src::Imm(k2)]) if (0..32).contains(k2) && plain(*r) => {
+                    let Some(&(MOp::SShlB32, base, k1)) = shl_defs.get(r) else { continue };
+                    if k1 + *k2 >= 32 {
+                        continue;
+                    }
+                    // Keep if SCC is not provably dead (must see a later SCC overwrite before any SCC read, or Endpgm with no read)
+                    let mut scc_dead = matches!(b.term, Term::Endpgm);
+                    for j in &b.insts[k + 1..] {
+                        let a = crate::op_attrs::attrs(j.op);
+                        if a.scc_read { scc_dead = false; break; }
+                        if a.scc_write { scc_dead = true; break; }
+                    }
+                    if !scc_dead {
+                        continue;
+                    }
+                    let tot = k1 + *k2;
+                    let d = i.dst;
+                    b.insts[k].srcs = vec![base, Src::Imm(tot)];
+                    if let Some(d) = d {
+                        if plain(d) && plain_src(&base) {
+                            shl_defs.insert(d, (MOp::SShlB32, base, tot));
+                        }
+                    }
+                    folded += 1;
+                }
+                (MOp::VLshlB32, [Src::Imm(k2), Src::Reg(r)]) if (0..32).contains(k2) && plain(*r) => {
+                    let Some(&(MOp::VLshlB32, base, k1)) = shl_defs.get(r) else { continue };
+                    if k1 + *k2 >= 32 {
+                        continue;
+                    }
+                    let tot = k1 + *k2;
+                    let d = i.dst;
+                    b.insts[k].srcs = vec![Src::Imm(tot), base];
+                    if let Some(d) = d {
+                        if plain(d) && plain_src(&base) {
+                            shl_defs.insert(d, (MOp::VLshlB32, base, tot));
+                        }
+                    }
+                    folded += 1;
+                }
+                _ => {}
+            }
+        }
+    }
+    folded
+}
+
+#[cfg(test)]
+mod shift_tests {
+    use super::*;
+
+    #[test]
+    fn fold_shifts_combines_consecutive_constant_left_shifts_when_scc_dead() {
+        let mut b = Block::new(0);
+        b.insts.push(MInst::new(MOp::SMovB32).def(0).imm(1));
+        b.insts.push(MInst::new(MOp::SShlB32).def(1).srcreg(0).src(Src::Imm(8)));
+        b.insts.push(MInst::new(MOp::SShlB32).def(2).srcreg(1).src(Src::Imm(3)));
+        b.insts.push(MInst::new(MOp::VMovB32).def(3).imm(1));
+        b.insts.push(MInst::new(MOp::VLshlB32).def(4).src(Src::Imm(2)).srcreg(3));
+        b.insts.push(MInst::new(MOp::VLshlB32).def(5).src(Src::Imm(4)).srcreg(4));
+        b.term = Term::Endpgm;
+        let mut m = MFunction {
+            name: "sh".into(), args: vec![], kernarg_size: 0, workgroup_size: 32, lds_bytes: 0, fp_mode: None, exact: false,
+            blocks: vec![b], vregs: vec![RClass::S1, RClass::S1, RClass::S1, RClass::V1, RClass::V1, RClass::V1],
+            loops: vec![], alias: HashMap::new(), elide_fallthrough: false, edge_pad: false, ra_dword: false, ra_compact: false,
+            vopd: false, vopd_cnd: false, vopd_cnd_regions: vec![], msb_group: false, mode2: false, ra_lru: false,
+            agpr_pin: Default::default(), reg_hints: Default::default(),
+        };
+        assert_eq!(fold_shifts(&mut m), 2);
+        assert_eq!(m.blocks[0].insts[2].srcs, vec![Src::Reg(0), Src::Imm(11)]);
+        assert_eq!(m.blocks[0].insts[5].srcs, vec![Src::Imm(6), Src::Reg(3)]);
+    }
+
+    #[test]
+    fn fold_shifts_refuses_mutated_base_register() {
+        let mut b = Block::new(0);
+        b.insts.push(MInst::new(MOp::SMovB32).def(0).imm(1));
+        b.insts.push(MInst::new(MOp::SShlB32).def(1).srcreg(0).src(Src::Imm(2)));
+        b.insts.push(MInst::new(MOp::SMovB32).def(0).imm(9)); // mutates r0 (ndefs[0] == 2)
+        b.insts.push(MInst::new(MOp::SShlB32).def(2).srcreg(1).src(Src::Imm(3)));
+        b.term = Term::Endpgm;
+        let mut m = MFunction {
+            name: "shm".into(), args: vec![], kernarg_size: 0, workgroup_size: 32, lds_bytes: 0, fp_mode: None, exact: false,
+            blocks: vec![b], vregs: vec![RClass::S1, RClass::S1, RClass::S1],
+            loops: vec![], alias: HashMap::new(), elide_fallthrough: false, edge_pad: false, ra_dword: false, ra_compact: false,
+            vopd: false, vopd_cnd: false, vopd_cnd_regions: vec![], msb_group: false, mode2: false, ra_lru: false,
+            agpr_pin: Default::default(), reg_hints: Default::default(),
+        };
+        assert_eq!(fold_shifts(&mut m), 0);
+        assert_eq!(m.blocks[0].insts[3].srcs, vec![Src::Reg(1), Src::Imm(3)]);
+    }
+
+    #[test]
+    fn fold_shifts_refuses_vswap_mutated_base_register() {
+        let mut b = Block::new(0);
+        b.insts.push(MInst::new(MOp::VMovB32).def(0).imm(1));
+        b.insts.push(MInst::new(MOp::VMovB32).def(3).imm(9));
+        b.insts.push(MInst::new(MOp::VLshlB32).def(1).src(Src::Imm(2)).srcreg(0));
+        b.insts.push(MInst::new(MOp::VSwapB32).def(3).srcreg(0)); // mutates r0 via effects.writes!
+        b.insts.push(MInst::new(MOp::VLshlB32).def(2).src(Src::Imm(3)).srcreg(1));
+        b.term = Term::Endpgm;
+        let mut m = MFunction {
+            name: "shv".into(), args: vec![], kernarg_size: 0, workgroup_size: 32, lds_bytes: 0, fp_mode: None, exact: false,
+            blocks: vec![b], vregs: vec![RClass::V1; 4],
+            loops: vec![], alias: HashMap::new(), elide_fallthrough: false, edge_pad: false, ra_dword: false, ra_compact: false,
+            vopd: false, vopd_cnd: false, vopd_cnd_regions: vec![], msb_group: false, mode2: false, ra_lru: false,
+            agpr_pin: Default::default(), reg_hints: Default::default(),
+        };
+        assert_eq!(fold_shifts(&mut m), 0);
+        assert_eq!(m.blocks[0].insts[4].srcs, vec![Src::Imm(3), Src::Reg(1)]);
+    }
+}
