@@ -4008,10 +4008,6 @@ impl FnBuilder {
     /// late in the body) and the first tile's under its prologue `if` (the first top-level `if` with tile markers); gpu_protocol checks that
     /// the two stages produce the same slots (versions shifted by a constant), that nothing of the body precedes the prologue, that the
     /// carried stage's bytes are untouched after its issue, and that the rest of the body ends quiescent (GV-TILE-CARRY).
-    /// Launch fact `g5:lds_top_probe`: the kernel is the LDS-top hardware probe and is exempt from the GV-1250-TDM-DESC LDS-top rule it tests
-    pub fn lds_top_probe(&mut self) {
-        self.f.kd.push(("g5:lds_top_probe".to_string(), 1));
-    }
     pub fn persistent_tile_carry(&mut self) {
         self.f.kd.push(("g5:persistent_tile_carry".to_string(), 1));
     }

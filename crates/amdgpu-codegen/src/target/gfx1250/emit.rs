@@ -261,7 +261,7 @@ const VERBATIM_TAG: &str = " ##words ";
 /// `emit` with the author's descriptor directives (`kd`) replacing the emitter's.
 pub fn emit_kd(m: &MFunction, a: &Alloc, kd: &[(String, i64)]) -> Result<String, String> {
     for (k, _) in kd {
-        if !KD_DIRECTIVES.contains(&k.as_str()) && !k.starts_with("g5:") && k != "xnack" && k != "wmma_reuse" && k != "interleave_density" && k != "loop_align" && !k.starts_with("loop_pad:") && k != "exact_release" && !k.starts_with("pramp_") {
+        if !KD_DIRECTIVES.contains(&k.as_str()) && !k.starts_with("g5:") && k != "xnack" && k != "wmma_reuse" && k != "sched_xdl_nostall" && k != "interleave_density" && k != "loop_align" && !k.starts_with("loop_pad:") && k != "exact_release" && !k.starts_with("pramp_") {
             return Err(format!("{}: kernel-descriptor directive `{k}` is not settable (known: {})", m.name, KD_DIRECTIVES.join(", ")));
         }
     }
@@ -310,6 +310,9 @@ pub fn emit_kd(m: &MFunction, a: &Alloc, kd: &[(String, i64)]) -> Result<String,
         // the relaxed scheduling mode 2 (token `mode2` / AMDC_MODE2): the program owns the va_vdst / vm_vsrc waits (check.rs mode2_plan)
         if super::mode2_enabled(m) {
             out.push_str("    s_setreg_imm32_b32 hwreg(HW_REG_WAVE_SCHED_MODE, 0, 2), 2\n");
+            if kdv("sched_xdl_nostall").unwrap_or(0) != 0 {
+                out.push_str("    s_setreg_imm32_b32 hwreg(HW_REG_WAVE_SCHED_MODE, 2, 1), 1\n");
+            }
         }
         // EXPERIMENT (opt-in, never default): extra mode-register writes at the entry of every wave, `AMDC_SETREG_EXTRA=REG:off:size:value[,..]`
         // with REG = SCHED_MODE | MODE (e.g. `SCHED_MODE:2:1:1` = the vendor GEMM's scheduling-mode bit 2): for power / energy A/B runs.

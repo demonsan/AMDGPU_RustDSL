@@ -16,12 +16,18 @@ fn gemms_declare_their_output_type() {
 /// The pre-tiled-A dispatch kernel (`choose_bf16_ab_shuffled`): bf16 C, B pre-shuffle mode 3 (A and B tiled in natural row order: the aiter ABpreShuffle layout), shuffled scales: the metadata the hosts check.
 #[test]
 fn the_ab_shuffled_kernel_declares_its_layouts() {
-    let name = "gemm_g1250_tdm_stage_f4_256x256_ks2_s4_epit_roles_c4x4_lock_bf16_cw128_persist_static_vloop_pre3_vchunk_vfour_mode2_msbg_sshuf_row1_vrow1_nat_vsch_vrg";
-    assert_eq!(meta(name), ".amdc_out_type: bf16");
-    let f = amdgpu_kernels::kernel_by_name(name).unwrap();
-    let c = amdgpu_codegen::compile_target(&f, "gfx1250").unwrap();
-    let has = |k: &str| c.asm.lines().any(|l| l.trim() == k);
-    assert!(has(".amdc_b_preshuffle: 3"), "B pre-shuffle mode 3 (the aiter ABpreShuffle layout: A and B tiled, natural rows)");
-    assert!(has(".amdc_scale_preshuffle: 1"), "scales in the vendor layout");
+    for (name, mode_line, has_xb2) in [
+        ("gemm_g1250_tdm_stage_f4_256x256_ks2_s4_epit_roles_c4x4_lock_bf16_cw128_persist_static_vloop_pre3_vchunk_vfour_mode2_msbg_sshuf_row1_vrow1_nat_vsch_vrg", ".amdc_b_preshuffle: 3", false),
+        ("gemm_g1250_tdm_stage_f4_256x256_ks2_s4_epit_roles_c4x4_lock_bf16_cw128_pad272_persist_static_vloop_pre3_vcarry_vlite_wo2_mode2_msbg_sshuf_row1_vrow1_nat_vsch_vrg_zc_xb2_rastc", ".amdc_b_preshuffle: 3", true),
+        ("gemm_g1250_tdm_stage_f4_256x256_ks2_s4_epit_roles_c4x4_lock_bf16_cw128_pad272_persist_static_vloop_pre3_vcarry_vlite_brm_wo2_mode2_msbg_sshuf_row1_vrow1_nat_vsch_vrg_zc_xb2_rastc", ".amdc_b_preshuffle: 6", true),
+    ] {
+        assert_eq!(meta(name), ".amdc_out_type: bf16");
+        let f = amdgpu_kernels::kernel_by_name(name).unwrap();
+        let c = amdgpu_codegen::compile_target(&f, "gfx1250").unwrap();
+        let has = |k: &str| c.asm.lines().any(|l| l.trim() == k);
+        assert!(has(mode_line), "{name}: missing {mode_line}");
+        assert!(has(".amdc_scale_preshuffle: 1"), "{name}: scales in the vendor layout");
+        assert_eq!(has("s_setreg_imm32_b32 hwreg(HW_REG_WAVE_SCHED_MODE, 2, 1), 1"), has_xb2, "{name}: xb2 setreg");
+    }
 }
 

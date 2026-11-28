@@ -566,6 +566,15 @@ fn dead_moves_local(m: &mut MFunction) -> usize {
                         continue;
                     }
                 }
+            } else if inst.op == MOp::VWriteSub {
+                if let Some(d) = inst.dst {
+                    let (rt, off) = root(d);
+                    if dead.contains(&(rt, off + inst.imm as u32)) {
+                        keep[k] = false;
+                        removed += 1;
+                        continue;
+                    }
+                }
             }
             // (a full rewrite: only defs known to write all their dwords - moves and the WMMAs; a partial writer, e.g. a 16-bit load into a
             // half, keeps the earlier value live)

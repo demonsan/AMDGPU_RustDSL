@@ -317,14 +317,8 @@ impl Pipeline {
                 self.iter_static(b, role, body, Opnd::I32(0), 0, true);
                 body.set_zc_first(false);
                 let one = b.c_i32(1);
-                let mut inits2 = inits.clone();
-                inits2[0] = (DType::I32, Opnd::Val(one));
-                for k in 0..ns {
-                    inits2[1 + k].1 = Opnd::Var(vs[k]);
-                }
-                let vars = b.begin_loop(&inits2);
-                let (it, _idx) = (vars[0], vars[1 + ns]);
-                body.bind_state(&vars[1..1 + ns]);
+                let vars = b.begin_loop(&[(DType::I32, Opnd::Val(one))]);
+                let it = vars[0];
                 b.assume_trusted(
                     it,
                     Ext::c(1),

@@ -79,3 +79,15 @@ fn an_accumulating_wmma_keeps_its_c_operand() {
     assert!(w[0].contains("], 0, "), "{}", w[0]);
     assert!(!w[1].contains("], 0, "), "{}", w[1]);
 }
+
+#[test]
+fn zeroinit_plus_zeroc_eliminates_subreg_zeroing_moves() {
+    let mut f_on = kernel(true, false);
+    f_on.lower_opts.push("zeroinit".to_string());
+    let mut f_off = kernel(false, false);
+    f_off.lower_opts.push("zeroinit".to_string());
+    let (on, off) = (asm(&f_on), asm(&f_off));
+    assert!(wmmas(&on)[0].contains("], 0, "));
+    let zeros = |s: &str| s.lines().filter(|l| l.contains("v_mov_b32") || l.contains("v_dual_mov")).count();
+    assert!(zeros(&on) + 8 <= zeros(&off), "zeroinit + zeroc left zeroing moves: on {} off {}", zeros(&on), zeros(&off));
+}

@@ -885,7 +885,8 @@ pub fn gemm_tdm_stage_f4_ring(name: &str, sh: F4Shape, coop: bool, grouped: bool
     // K = 128 * K128 (K128 a multiple of ks, at least two K slots so the prologue's second stage is a real tile): the extents below are polynomials, no divisions
     // carry: K = 2 ks KQ x 128 (an even number of K slots: the carried stage lands in the static slot 0, the epilogue stages in the consumed slot 1)
     let k128e: Ext = if ring.carry {
-        b.sym_range("KQ", 2, 1 << 12);   // K >= 4 slots: the loop runs (nkv - 2) / 2 >= 1 pairs of windows
+        let min_kq = if name.contains("_vloop") && (name.contains("_zc") || (name.contains("_vcarry") && !name.contains("_vlite"))) { 3 } else { 2 };
+        b.sym_range("KQ", min_kq, 1 << 12);   // K >= 4 slots (6 slots = 3072 for vloop with peeled first + last edges)
         Ext::sym("KQ") * Ext::c((if ring.rcarry { ring.slots as i64 } else { 2 }) * sh.ks as i64)
     } else if splitk > 0 {
         // split-K: K = S x KS128 x 128, every split at least `slots - 1` K slots
@@ -938,33 +939,36 @@ pub fn gemm_tdm_stage_f4_ring(name: &str, sh: F4Shape, coop: bool, grouped: bool
     let sega = name.contains("_sega");   // the A ring starts at 30,720: measured to lower the LDS stall (the two row halves of slot 0 at these offsets)
     let segs = name.contains("_segs");
     let segv = name.contains("_segv");   // the 4-slot ks 2 ring: the A ring starts at 10,240 (the same experiment for slot 1; 16 KiB of slack in the 320 KiB)
+    let vcarry_pad = (name.contains("_vcarry") || name.contains("_vnocarry")) && (name.contains("_pad272") || name.contains("_pad272b"));
+    let a_slot = ((bm * row_l) as i64).max(if vcarry_pad { 2 * 64 * 272 } else { 0 });
+    let b_slot = ((bn * row_l_b) as i64).max(if vcarry_pad { 2 * 64 * 272 } else { 0 });
     let (ra, rb, rsa, rsb) = if segs {
-        let slot_bytes = (bm * row_l + bn * row_l_b + (bm + bn) * 4 * sh.ks) as i64;
+        let slot_bytes = a_slot + b_slot + ((bm + bn) * 4 * sh.ks) as i64;
         assert!(slot_bytes <= 163840, "_segs: a slot must fit in 160 KiB");
-        let [ra, rb, rsa, rsb, _pad] = lds.ring_group(ring.slots as u32, [("A", (bm * row_l) as i64, Layout::Linear), ("B", (bn * row_l_b) as i64, Layout::Linear), ("SA", (bm * 4 * sh.ks) as i64, Layout::Linear), ("SB", (bn * 4 * sh.ks) as i64, Layout::Linear), ("SEGPAD", 163840 - slot_bytes, Layout::Linear)]);
+        let [ra, rb, rsa, rsb, _pad] = lds.ring_group(ring.slots as u32, [("A", a_slot, Layout::Linear), ("B", b_slot, Layout::Linear), ("SA", (bm * 4 * sh.ks) as i64, Layout::Linear), ("SB", (bn * 4 * sh.ks) as i64, Layout::Linear), ("SEGPAD", 163840 - slot_bytes, Layout::Linear)]);
         (ra, rb, rsa, rsb)
     } else if segb || sega || segv {
         let lead: i64 = if sega { 30720 } else if segv { 10240 } else { 0 };
         if lead > 0 {
             let _ = lds.ring("SEGPAD0", lead, 1, Layout::Linear);
         }
-        let ra = lds.ring("A", (bm * row_l) as i64, ring.slots as u32, Layout::Linear);
-        let a_bytes = (bm * row_l) as i64 * ring.slots as i64 + lead;
+        let ra = lds.ring("A", a_slot, ring.slots as u32, Layout::Linear);
+        let a_bytes = a_slot * ring.slots as i64 + lead;
         if segb {
             assert!(a_bytes <= 163840, "_segb: the A ring must fit in 160 KiB");
             let _ = lds.ring("SEGPAD", 163840 - a_bytes, 1, Layout::Linear);
         }
-        let rb = lds.ring("B", (bn * row_l_b) as i64, ring.slots as u32, Layout::Linear);
+        let rb = lds.ring("B", b_slot, ring.slots as u32, Layout::Linear);
         let rsa = lds.ring("SA", (bm * 4 * sh.ks) as i64, ring.slots as u32, Layout::Linear);
         let rsb = lds.ring("SB", (bn * 4 * sh.ks) as i64, ring.slots as u32, Layout::Linear);
         (ra, rb, rsa, rsb)
     } else if grouped {
-        let [ra, rb, rsa, rsb] = lds.ring_group(ring.slots as u32, [("A", (bm * row_l) as i64, Layout::Linear), ("B", (bn * row_l_b) as i64, Layout::Linear), ("SA", (bm * 4 * sh.ks) as i64, Layout::Linear), ("SB", (bn * 4 * sh.ks) as i64, Layout::Linear)]);
+        let [ra, rb, rsa, rsb] = lds.ring_group(ring.slots as u32, [("A", a_slot, Layout::Linear), ("B", b_slot, Layout::Linear), ("SA", (bm * 4 * sh.ks) as i64, Layout::Linear), ("SB", (bn * 4 * sh.ks) as i64, Layout::Linear)]);
         (ra, rb, rsa, rsb)
     } else {
         (
-            lds.ring("A", (bm * row_l) as i64, ring.slots as u32, Layout::Linear),
-            lds.ring("B", (bn * row_l_b) as i64, ring.slots as u32, Layout::Linear),
+            lds.ring("A", a_slot, ring.slots as u32, Layout::Linear),
+            lds.ring("B", b_slot, ring.slots as u32, Layout::Linear),
             lds.ring("SA", (bm * 4 * sh.ks) as i64, ring.slots as u32, Layout::Linear),
             lds.ring("SB", (bn * 4 * sh.ks) as i64, ring.slots as u32, Layout::Linear),
         )
@@ -984,7 +988,7 @@ pub fn gemm_tdm_stage_f4_ring(name: &str, sh: F4Shape, coop: bool, grouped: bool
     // so its staging rows are unpadded)
     let epi_rs = if epi == 3 || epi == 4 || epi == 5 || epi == 6 || epi == 7 { wcols * 2 } else if epi == 2 { wcols * 4 } else { wcols * 4 + 16 };
     if epi > 0 {
-        let ring_bytes = ring.slots as i64 * ((bm * row_l + bn * row_l_b + bm * 4 * sh.ks + bn * 4 * sh.ks) as i64);
+        let ring_bytes = ring.slots as i64 * (a_slot + b_slot + (bm * 4 * sh.ks + bn * 4 * sh.ks) as i64);
         let need = (sh.waves() * wrows * epi_rs) as i64;
         if ring.lds_pad > 0 {
             let _ = lds.ring("PADLDS", ring.lds_pad as i64, 1, Layout::Linear);
@@ -1005,8 +1009,8 @@ pub fn gemm_tdm_stage_f4_ring(name: &str, sh: F4Shape, coop: bool, grouped: bool
                 let (pw, nsl) = if name.contains("_vcarry") || name.contains("_vnocarry") { (18432i64, 4u32) } else if epi == 3 && name.contains("_hv") { (64 * 256, 4u32) } else if epi == 3 && (name.contains("_pad272") || name.contains("_pad272b")) { (64 * 272, 4u32) } else if epi == 3 || epi == 7 { ((wrows * epi_rs) as i64, 2u32) } else { (32 * epi_rs as i64, 4u32) };
                 if name.contains("_vcarry") || name.contains("_vnocarry") {
                     // the vendor-shaped loop: slots 0 and 1 hold the carried stages; the two halves of the staging live in the A / B regions of slots 2 (half 0) and 3 (half 1): slice 2 h + wave
-                    epi_a = Some(lds.private_over_slots("EPIA", pw, nsl, &[(&ra, 2), (&ra, 3)]));
-                    epi_b = Some(lds.private_over_slots("EPIB", pw, nsl, &[(&rb, 2), (&rb, 3)]));
+                    epi_a = Some(lds.private_over_slots("EPIA", a_slot / 2, nsl, &[(&ra, 2), (&ra, 3)]));
+                    epi_b = Some(lds.private_over_slots("EPIB", b_slot / 2, nsl, &[(&rb, 2), (&rb, 3)]));
                 } else {
                     epi_a = Some(lds.private_over_slots("EPIA", pw, nsl, &[(&ra, 1)]));
                     epi_b = Some(lds.private_over_slots("EPIB", pw, nsl, &[(&rb, 1)]));
@@ -1405,7 +1409,10 @@ pub fn gemm_tdm_stage_f4_ring(name: &str, sh: F4Shape, coop: bool, grouped: bool
     let (mask_row, mask_col) = if ring.swap { (mask_col, mask_row) } else { (mask_row, mask_col) };
     let k128 = b.let_(Op::LshrI32(Opnd::Val(kk), Opnd::I32(7)));
     let rpad = (row_pad > 0).then(|| if padp { ((32 * sh.ks) as u16, 4u16) } else { ((16 * sh.ks) as u16, (row_pad / 4) as u16) });
-    let (g1a, g1b) = if ring.pre3 && ring.b_rowmajor {
+    let defer_g1_role = rast && ring.roles && !op1 && ring.pre3 && !ring.b_rowmajor;
+    let (g1a, g1b) = if defer_g1_role {
+        (pa, pb)
+    } else if ring.pre3 && ring.b_rowmajor {
         let p16 = b.mul_i32(pitch, Opnd::I32(16));
         let slice = 64 * sh.ks * 16;
         (
@@ -1433,7 +1440,9 @@ pub fn gemm_tdm_stage_f4_ring(name: &str, sh: F4Shape, coop: bool, grouped: bool
     assert!(!(hreq_a || hreq_b) || (!ring.pre3 && row_pad > 0), "hreq: row-major padded rings");
     let g1a_h = if hreq_a { Some(g1(&mut b, pa, a_org, 1, Opnd::I32(64 * sh.ks), rpa, Opnd::Val(pitch), (32 * sh.ks) as u16, mask_row, half_pad)) } else { None };
     let g1b_h = if hreq_b { Some(g1(&mut b, pb, b_org, 1, Opnd::I32(64 * sh.ks), rpb, Opnd::Val(pitch), (32 * sh.ks) as u16, mask_col, half_pad)) } else { None };
-    let (g1sa, g1sb) = if ring.scale_shuf {
+    let (g1sa, g1sb) = if defer_g1_role {
+        (psa, psb)
+    } else if ring.scale_shuf {
         // preshuffled scales: rows of a 32-row block are K / 4 dwords (K / 128 tiles of 32 dwords); the slice is rows / 32 of them, 32 ks
         // dwords each
         assert!(rpa % 32 == 0 && rpb % 32 == 0, "the scale slices are whole 32-row blocks");
@@ -1595,6 +1604,25 @@ pub fn gemm_tdm_stage_f4_ring(name: &str, sh: F4Shape, coop: bool, grouped: bool
     };
     let org_off: [ValueId; 4] = [rowa_w; 4];   // (unused: the origins are already whole-tile)
     let mut emit = |b: &mut FnBuilder, role: Role| {
+        let (g1a, g1b, g1sa, g1sb) = if defer_g1_role {
+            let p16 = b.mul_i32(pitch, Opnd::I32(16));
+            let slice = 64 * sh.ks * 16;
+            let k4 = b.let_(Op::LshrI32(Opnd::Val(kk), Opnd::I32(2)));
+            match role {
+                Role::A => {
+                    let ga = g1(b, pa, a_org, 1, Opnd::I32(slice), rpa / 16, Opnd::Val(p16), slice as u16, mask_row, None);
+                    let gsa = g1(b, psa, sa_org, 4, Opnd::I32(32 * sh.ks), rpa / 32, Opnd::Val(k4), (32 * sh.ks) as u16, mask_row, None);
+                    (ga, ga, gsa, gsa)
+                }
+                _ => {
+                    let gb = g1(b, pb, b_org, 1, Opnd::I32(slice), rpb / 16, Opnd::Val(p16), slice as u16, mask_col, None);
+                    let gsb = g1(b, psb, sb_org, 4, Opnd::I32(32 * sh.ks), rpb / 32, Opnd::Val(k4), (32 * sh.ks) as u16, mask_col, None);
+                    (gb, gb, gsb, gsb)
+                }
+            }
+        } else {
+            (g1a, g1b, g1sa, g1sb)
+        };
         let mut body = TdmF4Body { sh, a: ra.clone(), b: rb.clone(), sa: rsa.clone(), sb: rsb.clone(), pa, pb, psa, psb, a_org, b_org, sa_org, sb_org, g1a, g1a_h, g1b_h, g1b, g1sa, g1sb, abase, bbase, sabase, sbbase, wl, acc: Vec::new(), steady: false, leader, depth: 3, roles: ring.roles, stamps: ring.stamps, nopf: ring.nopf, hoist: ring.hoist, nowin: ring.nowin, ahead2: ring.ahead2, defer: name.contains("_defer"), natural: ring.natural, zc: name.contains("_zc"), zc_first: false, thv: name.contains("_thv"), disc: if name.contains("_dsc2") { 2 } else if name.contains("_dsc1") { 1 } else { 0 }, op1, op1m: name.contains("_op1m"), xmut_wait: name.contains("_xmutwait"), wsel: Opnd::Val(wsl), org_off, g1f, pending: None, dov: name.contains("_dov"), pre3: ring.pre3, pre3b: ring.pre3 && !ring.b_rowmajor, row1: ring.row1, xpipe: name.contains("_xpipe"), xbub: name.contains("_xbub"), spread: name.contains("_spread"), spread_ord: name.contains("_spreadord"), vloop: name.contains("_vloop"), vipf: name.contains("_vipf"), vnocarry2: name.contains("_vnocarry2"), sp3: name.contains("_sp3"), vfour: name.contains("_vfour"), vburst: name.contains("_vburst"), skew: name.contains("_skew"), vrg: name.contains("_vrg"), vrg_mode: if name.contains("_vrgy") { 1 } else if name.contains("_vrgx") { 2 } else { 0 }, tdmq: name.find("_tdmq").map(|p| name[p + 5..].chars().take_while(|c| c.is_ascii_digit()).collect::<String>().parse::<i32>().unwrap_or(16)).unwrap_or(-1), pending_q: None, jit0: name.find("_jit").map(|p| name[p + 4..].chars().take_while(|c| c.is_ascii_digit()).collect::<String>().parse::<i32>().unwrap_or(6)).unwrap_or(-1), scw: name.contains("_scw"), scf: name.contains("_scf"), abl_l: name.contains("_abll"), role_b: false, vlite: name.contains("_vlite"), rcarry: ring.rcarry, xnocopy: name.contains("_xnocopy"), xnowmma: name.contains("_xnowmma"), xnoload: name.contains("_xnoload"), xpair: name.contains("_xpipe2"), xpar: 2, xnext: Vec::new(), xvars: Vec::new(), noscale: name.contains("_noscale"), wsc: name.contains("_wsc"), krot: None, th_data: name_th(name).0, th_scale: name_th(name).1, wmma_order: if name.contains("_ord1") { 1 } else if name.contains("_ord2") { 2 } else if name.contains("_ord3") { 3 } else { 0 }, dov_stores: if name.contains("_bf16") { 128 / (if name.contains("_cw128") { 128 } else if name.contains("_cw64") { 64 } else { 32 }) } else { sh.tm }, first_win: None, slot_bases: Vec::new(), ovl: ovl_ctx.clone(), pc_c: pc, perm: ring.perm(), stamp_vars: Vec::new(), st_t1: None, st_t2: None, carry: ring.carry, first_tile: first_cond, next_orgs: carry_next, next_live: next_live_c, row_pad, scale_shuf: ring.scale_shuf };
         if name.contains("_krot") && clustered {
             // per-cluster K start: cid = (3 x cluster column + cluster row) & 3, rot = cid x (K / 2048) x 512 K elements (a whole number of 512-K slots below K)
@@ -2861,6 +2889,12 @@ for q in 0..8i32 {
     }
     if name.contains("_mode2") {
         f.lower_opts.push("mode2".to_string());   // the relaxed scheduling mode 2 with the compiler's verified s_wait_alu waits (GV-1250-MODE2-WAIT)
+    }
+    if name.contains("_xb2") {
+        f.kd.push(("sched_xdl_nostall".into(), 1));   // SCHED_MODE bit 2 (DISABLE_XDL_ARB_STALL = 1): back-to-back XDL WMMA issue
+    }
+    if name.contains("_zc") {
+        f.lower_opts.push("zeroc".to_string());   // the peeled first step's zero-C WMMAs take src2 = inline 0 and drop accumulator zeroing moves
     }
     if persistent {
         // the launch-grid contract (tests/gpu/g1250_launch_grid.h): 1 = persistent cluster (grid (TX, GYS)), 2 = persistent without cluster

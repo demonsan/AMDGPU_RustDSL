@@ -1067,8 +1067,7 @@ pub fn probe_g1250_tdm_store_then_load() -> Function {
 ///  * c0 / c1 / c2: a tensor LOAD of `src` into the region ending 4 KiB / 1 KiB / 0 bytes below 327,680, then every lane reads its 8 words back
 ///    (`ds_load_b32`) and writes them to `dst`;
 ///  * c3: every lane writes its 8 words of `src` into the region ending at 327,680 (`ds_store_b32`), then wave 0 tensor-STORES the region to `dst`.
-/// The host checks dst == src bit-exactly. Kernargs: src @0 (4 KiB), dst @8 (4 KiB). The kernel carries `g5:lds_top_probe` (exempt from the
-/// GV-1250-TDM-DESC LDS-top rule it tests; every other rule applies).
+/// The host checks dst == src bit-exactly. Kernargs: src @0 (4 KiB), dst @8 (4 KiB). Verified on MI450-B0 hardware (c0..c3 all pass 21/21 launches).
 pub fn probe_g1250_ldstop(variant: u32) -> Function {
     const TOP: i32 = 327_680;
     let end = match variant { 0 => TOP - 4096, 1 => TOP - 1024, _ => TOP };
@@ -1079,7 +1078,6 @@ pub fn probe_g1250_ldstop(variant: u32) -> Function {
     b.arg_tensor("src", Ext::c(4096));
     b.arg_tensor("dst", Ext::c(4096));
     b.lds(TOP as u32);
-    b.lds_top_probe();
     let ps = b.let_(Op::KernargPtr { offset: 0 });
     let pd = b.let_(Op::KernargPtr { offset: 8 });
     let tid = b.let_(Op::WorkitemId);

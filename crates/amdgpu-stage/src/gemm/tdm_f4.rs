@@ -590,7 +590,7 @@ impl TdmF4Body {
                 b.prefetch_inst_len(pc, k * 4096, Opnd::I32(0), 31);
             }
         }
-        b.assume_trusted(nkv, amdgpu_dsl::Ext::c(if persist { 12 } else if self.vnocarry2 || v4 || vl { 8 } else { 4 }), nkv_bound.clone(), "vloop launch contract: K a multiple of 1024 and at least 1024 (persistent: at least 3072, the special first and the carrying last edge are peeled): nkv = K / 256 is a multiple of 4, >= 4 (12)");
+        b.assume_trusted(nkv, amdgpu_dsl::Ext::c(if persist || self.zc { 12 } else if self.vnocarry2 || v4 || vl { 8 } else { 4 }), nkv_bound.clone(), "vloop launch contract: K a multiple of 1024 and at least 1024 (persistent / zc: at least 3072, the first and the last edge are peeled): nkv = K / 256 is a multiple of 4, >= 4 (12)");
         let ks_stage = 128 * sh.ks;
         // ---- prologue. Non-persistent: the four stages of the ring (stages 0 .. 3 into slots 0 .. 3). Persistent (carry): the first tile issues its stages 0 .. 3 (two top-level markers `if`: stages 0 + 2, 1 + 3), a later tile finds stages 0 and 1
         // carried (issued in steps 0 and 1 of the previous tile's last edge) and, behind them in the tensor queue, the previous tile's two bf16 store halves; either way `wait_tensor(2)` leaves two tensor operations of the wave in flight
@@ -793,13 +793,10 @@ impl TdmF4Body {
                     b.end_if();
                 }
                 let zfirst = this.zc_first && j == 0;
-                let zfrag = if zfirst { Some(b.let_(Op::FragZero { ty: DType::Frag16 })) } else { None };
                 for (wi, &(i, jj)) in order.iter().enumerate() {
                     let acc = accs[(i * tn + jj) as usize];
-                    if let Some(z) = zfrag {
-                        b.set_var(acc, Opnd::Val(z));   // (zc: the first WMMA of every accumulator of the tile takes C = 0)
-                    }
-                    let d = b.wmma_scaled(WmmaKind::ScaleF4_32x16x128, cur.fa[i as usize], cur.fb[jj as usize], Some(Opnd::Var(acc)), WmmaScale { sa: cur.sa[i as usize], sb: cur.sb[if row1 { (jj / 2) as usize } else { jj as usize }], b_row1: row1 && jj % 2 == 1 });
+                    let c_op = if zfirst { None } else { Some(Opnd::Var(acc)) };
+                    let d = b.wmma_scaled(WmmaKind::ScaleF4_32x16x128, cur.fa[i as usize], cur.fb[jj as usize], c_op, WmmaScale { sa: cur.sa[i as usize], sb: cur.sb[if row1 { (jj / 2) as usize } else { jj as usize }], b_row1: row1 && jj % 2 == 1 });
                     b.set_var(acc, Opnd::Val(d));
                     let due = if wi < 8 { ((wi + 1) * half + 7) / 8 } else if wi < 16 { half } else if wi < 24 { half + ((wi + 1 - 16) * (nitems - half) + 7) / 8 } else { nitems };
                     while y_next < due.min(nitems) {
@@ -955,12 +952,9 @@ impl TdmF4Body {
         };
         if v2 || v4 || vl {
             // ---- carry-less persistent, vendor-style boundary: the steady edges 0 .. nb - 2 (a loop of kind 1), then the last edge (straight-line, kind 4: no stage issue, no drain)
-            let zc = self.zc;
-            let z = b.c_i32(if zc { 1 } else { 0 });
-            let mut inits: Vec<(DType, Opnd)> = vec![(DType::I32, Opnd::Val(z))];
-            if zc {
-                // the peeled first steady edge (edge 0): straight-line, its first WMMAs with C = 0; the loop then runs the steady edges 1 .. nb - 2 from the peeled result
-                // the accumulators are declared WITHOUT an initial value (declare_vars_undef): the peeled edge defines every one with a zero-C WMMA before any read (no zeroing moves)
+            if self.zc {
+                // the peeled first steady edge (edge 0): straight-line, its first WMMAs with C = 0; the loop then runs the steady edges 1 .. nb - 2 in place on `vs0` (needs nb >= 3: K >= 3072)
+                // the accumulators are declared WITHOUT an initial value (declare_vars_undef): the peeled edge defines every one with a zero-C WMMA before any read (no zeroing moves, no loop copies)
                 let acc_tys: Vec<DType> = state[..nacc].iter().map(|s| s.0).collect();
                 let mut vs0 = b.declare_vars_undef(&acc_tys);
                 vs0.extend(b.declare_vars(&state[nacc..]));
@@ -968,30 +962,41 @@ impl TdmF4Body {
                 self.zc_first = true;
                 edge(self, b, 1, Opnd::I32(0), amdgpu_dsl::I32::c(0));
                 self.zc_first = false;
-                for k in 0..ns {
-                    inits.push((state[k].0, Opnd::Var(vs0[k])));
-                }
+                let one = b.c_i32(1);
+                let vars = b.begin_loop(&[(DType::I32, Opnd::Val(one))]);
+                let ev_ = vars[0];
+                b.assume_trusted(ev_, amdgpu_dsl::Ext::c(1), nkv_bound.clone(), "back-edge counter (vloop, zc): the steady edges 1 .. nkv / 4 - 2 (K >= 3072)");
+                edge(self, b, 1, Opnd::Var(ev_), varx(ev_));
+                let e1 = b.bind_i32(varx(ev_) + 1);
+                b.set_var(ev_, Opnd::Val(e1));
+                let nbm1 = b.bind_i32(ev(nb) - 1);
+                let stop = b.bind_cond(!ev(e1).lt(ev(nbm1)));
+                b.break_if(stop);
+                b.end_loop();
+                edge(self, b, if v4 { 5 } else if vl { 6 } else { 4 }, Opnd::Var(ev_), varx(ev_));
             } else {
+                let z = b.c_i32(0);
+                let mut inits: Vec<(DType, Opnd)> = vec![(DType::I32, Opnd::Val(z))];
                 inits.extend(state.iter().cloned());
+                let vars = b.begin_loop(&inits);
+                let ev_ = vars[0];
+                self.bind_state(&vars[1..1 + ns]);
+                b.assume_trusted(ev_, amdgpu_dsl::Ext::c(0), nkv_bound.clone(), "back-edge counter (vloop, vnocarry2): the steady edges 0 .. nkv / 4 - 2");
+                edge(self, b, 1, Opnd::Var(ev_), varx(ev_));
+                let e1 = b.bind_i32(varx(ev_) + 1);
+                b.set_var(ev_, Opnd::Val(e1));
+                let nbm1 = b.bind_i32(ev(nb) - 1);
+                let stop = b.bind_cond(!ev(e1).lt(ev(nbm1)));
+                b.break_if(stop);
+                b.end_loop();
+                let mut inits2: Vec<(DType, Opnd)> = Vec::new();
+                for k in 0..ns {
+                    inits2.push((state[k].0, Opnd::Var(vars[1 + k])));
+                }
+                let vs2 = b.declare_vars(&inits2);
+                self.bind_state(&vs2);
+                edge(self, b, if v4 { 5 } else if vl { 6 } else { 4 }, Opnd::Var(ev_), varx(ev_));
             }
-            let vars = b.begin_loop(&inits);
-            let ev_ = vars[0];
-            self.bind_state(&vars[1..1 + ns]);
-            b.assume_trusted(ev_, amdgpu_dsl::Ext::c(0), nkv_bound.clone(), "back-edge counter (vloop, vnocarry2): the steady edges 0 .. nkv / 4 - 2");
-            edge(self, b, 1, Opnd::Var(ev_), varx(ev_));
-            let e1 = b.bind_i32(varx(ev_) + 1);
-            b.set_var(ev_, Opnd::Val(e1));
-            let nbm1 = b.bind_i32(ev(nb) - 1);
-            let stop = b.bind_cond(!ev(e1).lt(ev(nbm1)));
-            b.break_if(stop);
-            b.end_loop();
-            let mut inits2: Vec<(DType, Opnd)> = Vec::new();
-            for k in 0..ns {
-                inits2.push((state[k].0, Opnd::Var(vars[1 + k])));
-            }
-            let vs2 = b.declare_vars(&inits2);
-            self.bind_state(&vs2);
-            edge(self, b, if v4 { 5 } else if vl { 6 } else { 4 }, Opnd::Var(ev_), varx(ev_));
         } else if !persist {
             // ---- the loop over back edges (a steady edge each; the dummy stages past the end are drained afterwards)
             let z = b.c_i32(0);
@@ -1011,9 +1016,19 @@ impl TdmF4Body {
             b.wait_tensor(0);
         } else {
             // ---- persistent: the special first edge (straight-line), the steady edges 1 .. nb - 2 (a loop), the last edge (straight-line, carries the next tile's stages 0 and 1)
-            let vs = b.declare_vars(&state);
+            let zc = self.zc;
+            let vs = if zc {
+                let acc_tys: Vec<DType> = state[..nacc].iter().map(|s| s.0).collect();
+                let mut v = b.declare_vars_undef(&acc_tys);
+                v.extend(b.declare_vars(&state[nacc..]));
+                v
+            } else {
+                b.declare_vars(&state)
+            };
             self.bind_state(&vs);
+            self.zc_first = zc;
             edge(self, b, 0, Opnd::I32(0), amdgpu_dsl::I32::c(0));
+            self.zc_first = false;
             if self.vipf {
                 // the last edge and the epilogue come after the steady loop body (~9 KiB): 8 .. 40 KiB ahead of the program counter
                 let pc = b.get_pc();
@@ -1022,29 +1037,43 @@ impl TdmF4Body {
                 }
             }
             let one = b.c_i32(1);
-            let mut inits: Vec<(DType, Opnd)> = vec![(DType::I32, Opnd::Val(one))];
-            for (k, v) in vs.iter().enumerate() {
-                inits.push((state[k].0, Opnd::Var(*v)));
+            if zc {
+                let vars = b.begin_loop(&[(DType::I32, Opnd::Val(one))]);
+                let ev_ = vars[0];
+                b.assume_trusted(ev_, amdgpu_dsl::Ext::c(1), nkv_bound.clone(), "back-edge counter (vloop, persistent, zc): the steady edges 1 .. nkv / 4 - 2");
+                edge(self, b, 1, Opnd::Var(ev_), varx(ev_));
+                let e1 = b.bind_i32(varx(ev_) + 1);
+                b.set_var(ev_, Opnd::Val(e1));
+                let nbm1 = b.bind_i32(ev(nb) - 1);
+                let stop = b.bind_cond(!ev(e1).lt(ev(nbm1)));
+                b.break_if(stop);
+                b.end_loop();
+                edge(self, b, 2, Opnd::Var(ev_), varx(ev_));
+            } else {
+                let mut inits: Vec<(DType, Opnd)> = vec![(DType::I32, Opnd::Val(one))];
+                for (k, v) in vs.iter().enumerate() {
+                    inits.push((state[k].0, Opnd::Var(*v)));
+                }
+                let vars = b.begin_loop(&inits);
+                let ev_ = vars[0];
+                self.bind_state(&vars[1..1 + ns]);
+                b.assume_trusted(ev_, amdgpu_dsl::Ext::c(1), nkv_bound.clone(), "back-edge counter (vloop, persistent): the steady edges 1 .. nkv / 4 - 2");
+                edge(self, b, 1, Opnd::Var(ev_), varx(ev_));
+                let e1 = b.bind_i32(varx(ev_) + 1);
+                b.set_var(ev_, Opnd::Val(e1));
+                let nbm1 = b.bind_i32(ev(nb) - 1);
+                let stop = b.bind_cond(!ev(e1).lt(ev(nbm1)));
+                b.break_if(stop);
+                b.end_loop();
+                let mut inits2: Vec<(DType, Opnd)> = Vec::new();
+                for k in 0..ns {
+                    inits2.push((state[k].0, Opnd::Var(vars[1 + k])));
+                }
+                let vs2 = b.declare_vars(&inits2);
+                self.bind_state(&vs2);
+                // the counter after the loop is nb - 1 (the loop leaves when e + 1 >= nb - 1 at e = nb - 2): the last edge's version is an affine function of the loop counter
+                edge(self, b, 2, Opnd::Var(ev_), varx(ev_));
             }
-            let vars = b.begin_loop(&inits);
-            let ev_ = vars[0];
-            self.bind_state(&vars[1..1 + ns]);
-            b.assume_trusted(ev_, amdgpu_dsl::Ext::c(1), nkv_bound.clone(), "back-edge counter (vloop, persistent): the steady edges 1 .. nkv / 4 - 2");
-            edge(self, b, 1, Opnd::Var(ev_), varx(ev_));
-            let e1 = b.bind_i32(varx(ev_) + 1);
-            b.set_var(ev_, Opnd::Val(e1));
-            let nbm1 = b.bind_i32(ev(nb) - 1);
-            let stop = b.bind_cond(!ev(e1).lt(ev(nbm1)));
-            b.break_if(stop);
-            b.end_loop();
-            let mut inits2: Vec<(DType, Opnd)> = Vec::new();
-            for k in 0..ns {
-                inits2.push((state[k].0, Opnd::Var(vars[1 + k])));
-            }
-            let vs2 = b.declare_vars(&inits2);
-            self.bind_state(&vs2);
-            // the counter after the loop is nb - 1 (the loop leaves when e + 1 >= nb - 1 at e = nb - 2): the last edge's version is an affine function of the loop counter
-            edge(self, b, 2, Opnd::Var(ev_), varx(ev_));
         }
     }
 }
@@ -1860,12 +1889,8 @@ impl PipeBody for TdmF4Body {
                     jit_next += 1;
                 }
                 let acc = self.acc[(i * sh.tn + j) as usize];
-                if self.zc_first && s == 0 {
-                    // (zc: the peeled first window: the first WMMA of every accumulator takes C = 0)
-                    let z = b.let_(Op::FragZero { ty: DType::Frag16 });
-                    b.set_var(acc, Opnd::Val(z));
-                }
-                let d = b.wmma_scaled(WmmaKind::ScaleF4_32x16x128, cur.fa[i as usize], cur.fb[j as usize], Some(Opnd::Var(acc)), WmmaScale { sa: cur.sa[i as usize], sb: cur.sb[if row1_c { (j / 2) as usize } else { j as usize }], b_row1: row1_c && j % 2 == 1 });
+                let c_op = if self.zc_first && s == 0 { None } else { Some(Opnd::Var(acc)) };
+                let d = b.wmma_scaled(WmmaKind::ScaleF4_32x16x128, cur.fa[i as usize], cur.fb[j as usize], c_op, WmmaScale { sa: cur.sa[i as usize], sb: cur.sb[if row1_c { (j / 2) as usize } else { j as usize }], b_row1: row1_c && j % 2 == 1 });
                 b.set_var(acc, Opnd::Val(d));
                 if s == 0 && wi as i32 == self.tdmq {
                     if let Some((key, slot, role)) = self.pending_q.take() {

@@ -509,12 +509,6 @@ fn lds_extent_check(f: &Function, cx: &EvCtx, marker: Option<(&str, &Opnd)>, pos
     let decl = marker.and_then(|(name, _)| f.contract.tiles.iter().find(|t| t.name == name));
     let slot = marker.zip(decl).map(|((_, so), d)| (so, d.slots as i64));
     let Some((lo, hi)) = range_i(lds, cx, f.workgroup_size as i64, slot, 0) else { return };
-    // the top of the LDS: no tensor operation's LDS footprint within the last KiB of the 320 KiB (the TDM computes addresses past a tile's
-    // end - padding past the allocation is ignored, CDNA5 ISA 10.11.2; `_vchunkd`'s last stores ended exactly at 327,680 and hung)
-    const LDS_TOP: i64 = 327_680 - 1024;
-    if hi + bytes > LDS_TOP && !f.kd.iter().any(|(k, v)| k == "g5:lds_top_probe" && *v != 0) {
-        viol(v, "GV-1250-TDM-DESC", format!("statement {pos}: the LDS tile [{lo}.. {hi}] + {bytes} bytes reaches the last KiB of the 320 KiB LDS (beyond {LDS_TOP}): tensor operations at the very top of the LDS are not verified on hardware (the `_vchunkd` hang)"));
-    }
     if f.lds_bytes > 0 && hi + bytes > f.lds_bytes as i64 {
         viol(v, "GV-1250-TDM-DESC", format!("statement {pos}: the LDS tile [{lo}.. {hi}] + {bytes} bytes can end beyond the {} bytes of LDS the kernel declares: an address at or beyond the allocation is silently dropped", f.lds_bytes));
     }

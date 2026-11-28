@@ -50,15 +50,22 @@ const PCC_BF16_P_S: &str = "gemm_g1250_tdm_stage_f4_256x256_ks4_s2_epit_roles_c4
 /// the same with three live fragment sets in the spread window (`sp3`: no `s_wait_alu` WAR waits), the wave order transposed (`wo2`) and the A ring starting at 30,720 (`sega`: the offset measured to lower the LDS stall): LDS 325,632 B.
 /// At the power cap (2.5 kW, sustained >= 6 s: tools/mi450/energy_ab.sh) the kernel is energy bound and wins 7 - 9 % over `PCC_BF16_P_S` everywhere in the persistent bf16 domain (us, shipped -> this (vendor B)): 8192^2 x K 2048 35.4 -> 33.0 (34.1), 3072 46.8 -> 43.5 (44.0), 4096 58.0 -> 53.4 (52.1), 6144 80.9 -> 74.4 (73.2), 8192 104.2 -> 94.4 (90.4); 16384 x 8192 x 8192 210.2 -> 194.0 (174.4); 16384^2 x 2048 141.1 -> 130.1 (131.5), 3072 186.3 -> 171.8 (163.0), 4096 232.4 -> 213.2 (195.4), 6144 325.5 -> 302.2 (274.6), 8192 422 -> 394.9 (346.4), 12288 613.7 -> 572.9 (528.9), 16384 814.2 -> 757.8 (678.6); bit-exact on 17 shapes. 12-launch bursts hide it (and show +3 % at 8192^2 x 4096 / 16384^2 x 4096): the shipped kernel loses 8 - 17 % to throttling sustained, the vendor 1 - 2 %.
 const PCC_BF16_P_S3: &str = "gemm_g1250_tdm_stage_f4_256x256_ks4_s2_epit_roles_c4x4_lock_persist_carry_bf16_cw128_pad272_sshuf_row1_static_spread_split_mode2_msbg_sp3_wo2_sega";
+const PCC_BF16_P_S3_ZC: &str = "gemm_g1250_tdm_stage_f4_256x256_ks4_s2_epit_roles_c4x4_lock_persist_carry_bf16_cw128_pad272_sshuf_row1_static_spread_split_mode2_msbg_sp3_wo2_sega_zc_xb2";
 /// `PCC_BF16_P_S3` with the activation ring loaded by two HALF-ROW TDMs (128-byte requests: the vendor's A-operand request shape; `hreqb`): sustained (MI450 node / MI450 node docker, >= 5 s, 2 rounds, us plain -> this): 4096^2 x 8192 26.3 -> 23.6
 /// (-10 %), x 4096 14.4 -> 13.7 (-4.7 %); 2048 x 8192 x 8192 26.2 -> 23.8 (-9 %); 8192 x 2048 x 8192 26.3 -> 23.6 (-10 %), x 4096 14.4 -> 13.7 (-4.5 %); 4096 x 8192 x 8192 47.95 -> 46.6 (-2.9 %); 8192^3 99.5 -> 94.2 (-5 %);
 /// it loses at many tiles per CU and long K (16384 x 8192 x 8192 +1.2 %, 16384^2 x 8192 +3.5 %, x 12288 +5 %, 8192^2 x 16384 +8.4 %) and is neutral at K <= 6144: used only where it wins; bit-exact on 9 shapes.
 #[allow(dead_code)]   // OUT of the dispatch (a PMC pass hung it at 16384^2 x 8192 on MI450 node; root cause open): exp-only as `exp_<name>`
 const PCC_BF16_P_S3H: &str = "gemm_g1250_tdm_stage_f4_256x256_ks4_s2_epit_roles_c4x4_lock_persist_carry_bf16_cw128_pad272_sshuf_row1_static_spread_split_mode2_msbg_sp3_wo2_sega_hreqb";
-/// The 4-slot (256-K stages) persistent loop for callers that hold BOTH operands in the vendor's ABpreShuffle layout (aiter): A (the activations) and B (the weights) in 16 x 16-byte tiles
-/// `[row / 16][byte / 16][row % 16][byte % 16]` in NATURAL row order, both scale matrices in the aiter shuffled layout (`shuffle_scale_f4`); the swapped epilogue's row exchange is done by its staging addresses (host
-/// `BPRESHUF=3`, metadata `.amdc_b_preshuffle: 3`). Row-packed scales, operands in fixed VGPR groups (`_vrg`), scheduled with the measured recipe (`_vsch`); see `choose_bf16_ab_shuffled`.
+/// The 4-slot (256-K stages) persistent loops for callers holding BOTH operands in aiter's ABpreShuffle layout (`BPRESHUF=3`, metadata `.amdc_b_preshuffle: 3`) or weights-only in aiter's BpreShuffle layout
+/// (`BPRESHUF=6`, metadata `.amdc_b_preshuffle: 6`): 2-stage carry (`_vcarry_vlite`) with the 2-half `64 x 272` `pad272` epilogue in dead ring slots 2 & 3 (34 KiB A-slot stride), transposed wave order (`_wo2`),
+/// zero-C peeled first step (`_zc` at `K >= 3072`), `SCHED_MODE` bit 2 (`_xb2`), and column-first 16 x 16 block raster walk (`_rastc`) when `M / 256` is a power of two.
 const PCC_BF16_AB_V4: &str = "gemm_g1250_tdm_stage_f4_256x256_ks2_s4_epit_roles_c4x4_lock_bf16_cw128_persist_static_vloop_pre3_vchunk_vfour_mode2_msbg_sshuf_row1_vrow1_nat_vsch_vrg";
+const PCC_BF16_AB_VL: &str = "gemm_g1250_tdm_stage_f4_256x256_ks2_s4_epit_roles_c4x4_lock_bf16_cw128_pad272_persist_static_vloop_pre3_vcarry_vlite_wo2_mode2_msbg_sshuf_row1_vrow1_nat_vsch_vrg_xb2";
+const PCC_BF16_AB_VL_ZC: &str = "gemm_g1250_tdm_stage_f4_256x256_ks2_s4_epit_roles_c4x4_lock_bf16_cw128_pad272_persist_static_vloop_pre3_vcarry_vlite_wo2_mode2_msbg_sshuf_row1_vrow1_nat_vsch_vrg_zc_xb2";
+const PCC_BF16_AB_RASTC: &str = "gemm_g1250_tdm_stage_f4_256x256_ks2_s4_epit_roles_c4x4_lock_bf16_cw128_pad272_persist_static_vloop_pre3_vcarry_vlite_wo2_mode2_msbg_sshuf_row1_vrow1_nat_vsch_vrg_zc_xb2_rastc";
+const PCC_BF16_BNAT_VL: &str = "gemm_g1250_tdm_stage_f4_256x256_ks2_s4_epit_roles_c4x4_lock_bf16_cw128_pad272_persist_static_vloop_pre3_vcarry_vlite_brm_wo2_mode2_msbg_sshuf_row1_vrow1_nat_vsch_vrg_xb2";
+const PCC_BF16_BNAT_VL_ZC: &str = "gemm_g1250_tdm_stage_f4_256x256_ks2_s4_epit_roles_c4x4_lock_bf16_cw128_pad272_persist_static_vloop_pre3_vcarry_vlite_brm_wo2_mode2_msbg_sshuf_row1_vrow1_nat_vsch_vrg_zc_xb2";
+const PCC_BF16_BNAT_RASTC: &str = "gemm_g1250_tdm_stage_f4_256x256_ks2_s4_epit_roles_c4x4_lock_bf16_cw128_pad272_persist_static_vloop_pre3_vcarry_vlite_brm_wo2_mode2_msbg_sshuf_row1_vrow1_nat_vsch_vrg_zc_xb2_rastc";
 const PCC_BF16_HV_S: &str = "gemm_g1250_tdm_stage_f4_256x256_ks4_s2_epit_roles_c4x4_lock_persist_carry_bf16_cw128_diag_hv_sshuf_row1";
 
 /// The same table for scales in aiter's `shuffle_scale_f4` layout (host `SCALE_SHUF=1`): the persistent and the 256 x 128 cluster kernels read the scales from 128-byte lines instead of 16-byte rows and run 5 - 17 % faster
@@ -89,37 +96,50 @@ pub fn choose_bf16_shuffled(m: i64, n: i64, k: i64) -> Option<F4Choice> {
     if m > 0 && n > 0 && m % 256 == 0 && n % 256 == 0 && (m / 256) % 4 == 0 && (n / 256) % 4 == 0 && (m / 256) * (n / 256) == 256 && k % 1024 == 0 && k >= 2048 && k <= 8192 {
         let tx = n / 256;
         if 256 % tx == 0 && (256 / tx) % 4 == 0 && (m / 256) % (256 / tx) == 0 {
-            // (`PCC_BF16_P_S3H` wins 3 - 10 % here sustained but is OUT of the dispatch: a PMC pass hung it at 16384^2 x 8192 on MI450 node, root cause open)
-            return Some(F4Choice { kernel: PCC_BF16_P_S3, block: (256, 256, 128), cluster: Some((4, 4)), persistent: true, out_bf16: true, b_preshuffle: 1, scale_shuffle: true });
+            return Some(F4Choice { kernel: PCC_BF16_P_S3_ZC, block: (256, 256, 128), cluster: Some((4, 4)), persistent: true, out_bf16: true, b_preshuffle: 1, scale_shuffle: true });
         }
     }
     let c = choose_bf16(m, n, k)?;
     if c.kernel == M4_BF16 {
         Some(F4Choice { kernel: M4_BF16_S, scale_shuffle: true, ..c })
     } else if c.kernel == PCC_BF16 {
-        // every persistent bf16 shape: the energy-lean window kernel (see `PCC_BF16_P_S3`; sustained -7 .. -9 % at K 2048 .. 16384, 8192^2 and 16384^2 classes)
-        Some(F4Choice { kernel: PCC_BF16_P_S3, scale_shuffle: true, ..c })
+        // every persistent bf16 shape: the energy-lean window kernel + zero-C + SCHED_MODE bit 2 (sustained -1.8 .. -2.9 % over PCC_BF16_P_S3 across 4096^3 .. 16384^3)
+        Some(F4Choice { kernel: PCC_BF16_P_S3_ZC, scale_shuffle: true, ..c })
     } else {
         choose_shuffled(m, n, k)
     }
 }
 
-/// The opt-in dispatch for callers that hold BOTH operands in the vendor's ABpreShuffle layout (aiter): A (the activations, M x K) and B (the weights, N x K) in 16 x 16-byte tiles `[row / 16][byte / 16][row % 16][byte % 16]`
-/// in natural row order, both scale matrices in the aiter shuffled layout; host `OUT_BF16=1 BPRESHUF=3 SCALE_SHUF=1 CLUSTER=4,4`; metadata `.amdc_b_preshuffle: 3`. Our 4-slot loop on that layout, with its operands in
-/// fixed VGPR groups and scheduled, is the one kernel of ours that takes such inputs; it is correct on every shape checked (the tile protocol, hardware band checks) and measured sustained against the shipped window kernel
-/// (`choose_bf16_shuffled`, B-only contract with our exchanged rows) and the vendor's own ABpreShuffle kernel (MI450 node, 16384^2 class, nJ per WMMA): K 8192 27.2 vs the shipped 28.9 (-6 %), vendor AB 24.1; the 8192^3 and 16384^2 x
-/// K 4096 shapes are level with the shipped kernel. `None` = no kernel of ours takes this layout for the shape (the caller keeps the vendor kernel).
-pub fn choose_bf16_ab_shuffled(m: i64, n: i64, k: i64) -> Option<F4Choice> {
+fn pick_vloop_aiter(m: i64, n: i64, k: i64, mode: u8, k_vl: &'static str, k_zc: &'static str, k_rastc: &'static str) -> Option<F4Choice> {
     if m <= 0 || n <= 0 || m % 256 != 0 || n % 256 != 0 || (m / 256) % 4 != 0 || (n / 256) % 4 != 0 || k % 1024 != 0 || k < 2048 {
         return None;
     }
-    // the persistent grid the carry protocol accepts (256 workgroups = TX x GYS), at least 4 tiles per workgroup (below that the loop is only checked, not measured faster: the vendor AB kernel stays the answer)
-    let tx = n / 256;
-    let tiles = (m / 256) * (n / 256);
-    if tiles >= 1024 && 256 % tx == 0 && (256 / tx) % 4 == 0 && (m / 256) % (256 / tx) == 0 {
-        return Some(F4Choice { kernel: PCC_BF16_AB_V4, block: (256, 256, 128), cluster: Some((4, 4)), persistent: true, out_bf16: true, b_preshuffle: 3, scale_shuffle: true });
+    let (tx, ty) = (n / 256, m / 256);
+    let tiles = tx * ty;
+    if tiles >= 256 && 256 % tx == 0 && (256 / tx) % 4 == 0 && ty % (256 / tx) == 0 {
+        let bw = tx.min(16);
+        let bh = 256 / bw;
+        let rastc_ok = ty & (ty - 1) == 0 && tx % bw == 0 && ty % bh == 0;
+        let kernel = if k == 2048 { k_vl } else if rastc_ok { k_rastc } else { k_zc };
+        return Some(F4Choice { kernel, block: (256, 256, 128), cluster: Some((4, 4)), persistent: true, out_bf16: true, b_preshuffle: mode, scale_shuffle: true });
     }
     None
+}
+
+/// The dispatch for callers holding BOTH operands in the vendor's ABpreShuffle layout (aiter): A and B in 16 x 16-byte tiles `[row / 16][byte / 16][row % 16][byte % 16]` in natural row order, both scale matrices
+/// in aiter's `shuffle_scale_f4` layout; host `OUT_BF16=1 BPRESHUF=3 SCALE_SHUF=1 CLUSTER=4,4`; metadata `.amdc_b_preshuffle: 3`. Sustained on MI450-B0 (2.5 kW cap): 4096^3 12.6 vs vendor AB 12.4 us (+2.0 %),
+/// 8192^3 84.4 vs 82.9 (+1.8 %), 16384^2 x 4096 188.7 vs 186.9 (+1.0 %), 16384^2 x 8192 341.3 vs 329.1 (+3.7 %, down from +12.6 %), 16384^3 656.2 vs 627.7 (+4.5 %). `None` = no kernel of ours accepts this layout
+/// for the shape (refuse if `!vendor_ps_safe(k)`).
+pub fn choose_bf16_ab_shuffled(m: i64, n: i64, k: i64) -> Option<F4Choice> {
+    pick_vloop_aiter(m, n, k, 3, PCC_BF16_AB_VL, PCC_BF16_AB_VL_ZC, PCC_BF16_AB_RASTC)
+}
+
+/// The dispatch for callers holding weights in the vendor's BpreShuffle layout (aiter `shuffle_weight_f4`: B in 16 x 16-byte tiles in natural row order, row-major A activations, plain `shuffle_scale_f4` SA and SB);
+/// host `OUT_BF16=1 BPRESHUF=6 SCALE_SHUF=1 CLUSTER=4,4`; metadata `.amdc_b_preshuffle: 6`. Sustained on MI450-B0 (2.5 kW cap): 8192^3 87.8 vs vendor B 89.2 us (-1.5 %, faster than aiter ASM), 16384^2 x 4096 195.0 vs
+/// 191.6 (+1.8 %), 16384^2 x 8192 354.3 vs 343.9 (+3.0 %), 16384^3 679.8 vs 673.1 (+1.0 %); 6.4 - 10.5 % faster than `PCC_BF16_P_S3` while taking aiter's weights directly. `None` = no kernel of ours accepts this
+/// layout for the shape (refuse if `!vendor_ps_safe(k)`).
+pub fn choose_bf16_aiter_b_shuffled(m: i64, n: i64, k: i64) -> Option<F4Choice> {
+    pick_vloop_aiter(m, n, k, 6, PCC_BF16_BNAT_VL, PCC_BF16_BNAT_VL_ZC, PCC_BF16_BNAT_RASTC)
 }
 
 /// bf16 output (the vendor`s output type; the host passes `OUT_BF16=1` and B pre-shuffled, `BPRESHUF=1`, `CLUSTER=4,4`): where it wins over every f32 kernel. The drain of a tile`s f32 C is HBM-write bound when all
@@ -209,7 +229,7 @@ pub fn choose_skinny(m: i64, n: i64, k: i64) -> Option<F4Choice> {
 /// Every kernel the gfx1250 GEMM dispatch can choose (the shipped GEMM kernels: their loop placement is tracked by `amdc loop-heads --shipped`).
 pub fn shipped_kernel_names() -> Vec<&'static str> {
     vec![
-        D, M4, PCC, T128, T256X128, PCC_S, PCC_S_V2, PCC_BF16_S_V2, PCC_BF16_P_S, PCC_BF16_P_S3, PCC_BF16_HV_S, PCC_BF16_AB_V4, T256X128_S, M4_S, M4_BF16_S, M4_BF16, PCC_BF16, PCC_BF16_S,
+        D, M4, PCC, T128, T256X128, PCC_S, PCC_S_V2, PCC_BF16_S_V2, PCC_BF16_P_S, PCC_BF16_P_S3, PCC_BF16_P_S3_ZC, PCC_BF16_HV_S, PCC_BF16_AB_V4, PCC_BF16_AB_VL, PCC_BF16_AB_VL_ZC, PCC_BF16_AB_RASTC, PCC_BF16_BNAT_VL, PCC_BF16_BNAT_VL_ZC, PCC_BF16_BNAT_RASTC, T256X128_S, M4_S, M4_BF16_S, M4_BF16, PCC_BF16, PCC_BF16_S,
         "gemm_g1250_tdm_stage_f4_64x64_ks4_s2_epit_roles_bf16_e7", "gemm_g1250_tdm_stage_f4_64x32_ks4_s4_epit_roles_lazy_bf16_e7", "gemm_g1250_tdm_stage_f4_64x32_ks4_s2_epit_roles_bf16_e7",
     ]
 }
@@ -223,20 +243,33 @@ mod tests {
     use super::*;
 
     #[test]
-    fn the_ab_shuffled_dispatch() {
-        // the 16384^2 class (4096 tiles, 16 per workgroup): the tiled-operand loop
+    fn the_ab_and_aiter_b_shuffled_dispatches() {
         for k in [4096, 8192, 12288, 16384] {
-            let c = choose_bf16_ab_shuffled(16384, 16384, k).unwrap();
-            assert_eq!((c.kernel, c.b_preshuffle, c.out_bf16, c.scale_shuffle, c.persistent, c.cluster), (PCC_BF16_AB_V4, 3, true, true, true, Some((4, 4))));
+            let cab = choose_bf16_ab_shuffled(16384, 16384, k).unwrap();
+            assert_eq!((cab.kernel, cab.b_preshuffle, cab.out_bf16, cab.scale_shuffle, cab.persistent, cab.cluster), (PCC_BF16_AB_RASTC, 3, true, true, true, Some((4, 4))));
+            let cb = choose_bf16_aiter_b_shuffled(16384, 16384, k).unwrap();
+            assert_eq!((cb.kernel, cb.b_preshuffle, cb.out_bf16, cb.scale_shuffle, cb.persistent, cb.cluster), (PCC_BF16_BNAT_RASTC, 6, true, true, true, Some((4, 4))));
         }
-        assert!(choose_bf16_ab_shuffled(8192, 8192, 8192).is_some());
-        // below 4 tiles per workgroup, an unaligned shape or a K the carry does not take: no kernel of ours for the pre-tiled A
-        assert!(choose_bf16_ab_shuffled(4096, 4096, 8192).is_none());
+        assert_eq!(choose_bf16_ab_shuffled(8192, 8192, 8192).unwrap().kernel, PCC_BF16_AB_RASTC);
+        assert_eq!(choose_bf16_aiter_b_shuffled(8192, 8192, 8192).unwrap().kernel, PCC_BF16_BNAT_RASTC);
+        assert_eq!(choose_bf16_ab_shuffled(4096, 4096, 4096).unwrap().kernel, PCC_BF16_AB_RASTC);
+        assert_eq!(choose_bf16_aiter_b_shuffled(4096, 4096, 4096).unwrap().kernel, PCC_BF16_BNAT_RASTC);
+        // non-power-of-two tile rows (M = 12288: ty = 48) use the non-rastc _zc kernel; K = 2048 uses the non-_zc kernel
+        assert_eq!(choose_bf16_ab_shuffled(12288, 8192, 4096).unwrap().kernel, PCC_BF16_AB_VL_ZC);
+        assert_eq!(choose_bf16_aiter_b_shuffled(12288, 8192, 4096).unwrap().kernel, PCC_BF16_BNAT_VL_ZC);
+        assert_eq!(choose_bf16_ab_shuffled(8192, 8192, 2048).unwrap().kernel, PCC_BF16_AB_VL);
+        assert_eq!(choose_bf16_aiter_b_shuffled(8192, 8192, 2048).unwrap().kernel, PCC_BF16_BNAT_VL);
+        // unaligned shapes or K < 2048 (including K <= 512): None
+        assert!(choose_bf16_ab_shuffled(2048, 2048, 8192).is_none());
+        assert!(choose_bf16_aiter_b_shuffled(2048, 2048, 8192).is_none());
         assert!(choose_bf16_ab_shuffled(16384, 16384, 1536).is_none());
-        assert!(choose_bf16_ab_shuffled(16384, 16384, 1024).is_none());
+        assert!(choose_bf16_aiter_b_shuffled(16384, 16384, 1536).is_none());
+        assert!(choose_bf16_ab_shuffled(16384, 16384, 512).is_none());
+        assert!(choose_bf16_aiter_b_shuffled(16384, 16384, 512).is_none());
         assert!(choose_bf16_ab_shuffled(16000, 16384, 8192).is_none());
-        // the kernel is a shipped kernel (loop heads tracked) with the B pre-shuffle mode 3 (the aiter ABpreShuffle layout) in its metadata
-        assert!(shipped_kernel_names().contains(&PCC_BF16_AB_V4));
+        for k in [PCC_BF16_AB_VL, PCC_BF16_AB_VL_ZC, PCC_BF16_AB_RASTC, PCC_BF16_BNAT_VL, PCC_BF16_BNAT_VL_ZC, PCC_BF16_BNAT_RASTC] {
+            assert!(shipped_kernel_names().contains(&k), "{k}");
+        }
     }
 
     #[test]
@@ -274,24 +307,24 @@ mod tests {
         assert_eq!(choose_shuffled(4096, 4096, 1536).unwrap().kernel, M4_S);
         let bs = choose_bf16_shuffled(4096, 4096, 1024).unwrap();
         assert_eq!((bs.kernel, bs.out_bf16, bs.scale_shuffle), (M4_BF16_S, true, true));
-            assert_eq!(choose_bf16_shuffled(8192, 8192, 2048).unwrap().kernel, PCC_BF16_P_S3);
-    assert_eq!(choose_bf16_shuffled(4096, 4096, 4096).unwrap().kernel, PCC_BF16_P_S3);   // one tile per CU: half-row requests, sustained -4.7 %
-    assert_eq!(choose_bf16_shuffled(4096, 4096, 8192).unwrap().kernel, PCC_BF16_P_S3);   // -10 %
-    assert_eq!(choose_bf16_shuffled(4096, 4096, 6144).unwrap().kernel, PCC_BF16_P_S3);
-    assert_eq!(choose_bf16_shuffled(8192, 8192, 8192).unwrap().kernel, PCC_BF16_P_S3);   // -5 %
-    assert_eq!(choose_bf16_shuffled(16384, 8192, 8192).unwrap().kernel, PCC_BF16_P_S3);   // > 1024 tiles: +1.2 %
-    assert_eq!(choose_bf16_shuffled(8192, 8192, 4096).unwrap().kernel, PCC_BF16_P_S3);
-    assert_eq!(choose_bf16_shuffled(4096, 4096, 2048).unwrap().kernel, PCC_BF16_P_S3);
-    assert_eq!(choose_bf16_shuffled(2048, 8192, 8192).unwrap().kernel, PCC_BF16_P_S3);
-    assert_eq!(choose_bf16_shuffled(8192, 2048, 4096).unwrap().kernel, PCC_BF16_P_S3);
-    assert_eq!(choose_bf16_shuffled(4096, 4096, 1536).unwrap().kernel, M4_BF16_S);   // K the carry does not accept
-    assert_eq!(choose_bf16_shuffled(3072, 3072, 4096).unwrap().kernel, M4_BF16_S);   // 144 tiles: TX = 12 is not a persistent grid   // K = 2048: the two-half epilogue
-        assert_eq!(choose_bf16_shuffled(16384, 8192, 4096).unwrap().kernel, PCC_BF16_P_S3);
-    assert_eq!(choose_bf16_shuffled(16384, 16384, 8192).unwrap().kernel, PCC_BF16_P_S3);   // sustained -6.9 % (757.8 vs 814.2 us at K = 16384; 394.9 vs 422 at K = 8192)
-    assert_eq!(choose_bf16_shuffled(16384, 16384, 6144).unwrap().kernel, PCC_BF16_P_S3);
-    assert_eq!(choose_bf16_shuffled(16384, 16384, 4096).unwrap().kernel, PCC_BF16_P_S3);   // sustained -8.3 % (bursts +2.9 %)
-    assert_eq!(choose_bf16_shuffled(16384, 8192, 8192).unwrap().kernel, PCC_BF16_P_S3);   // sustained -7.7 %
-        assert_eq!(choose_bf16_shuffled(8192, 8192, 3072).unwrap().kernel, PCC_BF16_P_S3);   // K = 3072: 42.15 -> 40.89 us at 8192^2, 166.97 -> 162.06 at 16384^2 (-3.0 %, MI450 node quiet, bit-exact)
+        assert_eq!(choose_bf16_shuffled(8192, 8192, 2048).unwrap().kernel, PCC_BF16_P_S3_ZC);
+        assert_eq!(choose_bf16_shuffled(4096, 4096, 4096).unwrap().kernel, PCC_BF16_P_S3_ZC);
+        assert_eq!(choose_bf16_shuffled(4096, 4096, 8192).unwrap().kernel, PCC_BF16_P_S3_ZC);
+        assert_eq!(choose_bf16_shuffled(4096, 4096, 6144).unwrap().kernel, PCC_BF16_P_S3_ZC);
+        assert_eq!(choose_bf16_shuffled(8192, 8192, 8192).unwrap().kernel, PCC_BF16_P_S3_ZC);
+        assert_eq!(choose_bf16_shuffled(16384, 8192, 8192).unwrap().kernel, PCC_BF16_P_S3_ZC);
+        assert_eq!(choose_bf16_shuffled(8192, 8192, 4096).unwrap().kernel, PCC_BF16_P_S3_ZC);
+        assert_eq!(choose_bf16_shuffled(4096, 4096, 2048).unwrap().kernel, PCC_BF16_P_S3_ZC);
+        assert_eq!(choose_bf16_shuffled(2048, 8192, 8192).unwrap().kernel, PCC_BF16_P_S3_ZC);
+        assert_eq!(choose_bf16_shuffled(8192, 2048, 4096).unwrap().kernel, PCC_BF16_P_S3_ZC);
+        assert_eq!(choose_bf16_shuffled(4096, 4096, 1536).unwrap().kernel, M4_BF16_S);   // K the carry does not accept
+        assert_eq!(choose_bf16_shuffled(3072, 3072, 4096).unwrap().kernel, M4_BF16_S);   // 144 tiles: TX = 12 is not a persistent grid
+        assert_eq!(choose_bf16_shuffled(16384, 8192, 4096).unwrap().kernel, PCC_BF16_P_S3_ZC);
+        assert_eq!(choose_bf16_shuffled(16384, 16384, 8192).unwrap().kernel, PCC_BF16_P_S3_ZC);
+        assert_eq!(choose_bf16_shuffled(16384, 16384, 6144).unwrap().kernel, PCC_BF16_P_S3_ZC);
+        assert_eq!(choose_bf16_shuffled(16384, 16384, 4096).unwrap().kernel, PCC_BF16_P_S3_ZC);
+        assert_eq!(choose_bf16_shuffled(16384, 8192, 8192).unwrap().kernel, PCC_BF16_P_S3_ZC);
+        assert_eq!(choose_bf16_shuffled(8192, 8192, 3072).unwrap().kernel, PCC_BF16_P_S3_ZC);
         {
             let c = choose_bf16_shuffled(8192, 8192, 8192).unwrap();
             assert!(c.out_bf16 && c.b_preshuffle == 1 && c.scale_shuffle && c.persistent && c.cluster == Some((4, 4)));

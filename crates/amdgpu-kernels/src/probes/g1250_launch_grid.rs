@@ -109,9 +109,9 @@ mod tests {
     #[test]
     fn the_shipped_dispatch_choices_are_legal_launches() {
         // every kernel of the dispatch module on its documented host options launches a legal grid (default PERSIST = min(256, tiles) for the persistent ones)
-        use crate::probes::g1250_gemm_dispatch::{choose, choose_bf16_shuffled, choose_shuffled};
-        for &(m, n, k) in &[(2048i64, 2048i64, 2048i64), (4096, 2048, 2048), (3072, 3072, 4096), (4096, 4096, 1024), (4096, 4096, 4096), (8192, 8192, 2048), (8192, 8192, 8192), (16384, 16384, 4096), (5120, 5120, 2048)] {
-            for c in [choose(m, n, k), choose_shuffled(m, n, k), choose_bf16_shuffled(m, n, k)].into_iter().flatten() {
+        use crate::probes::g1250_gemm_dispatch::{choose, choose_bf16_ab_shuffled, choose_bf16_aiter_b_shuffled, choose_bf16_shuffled, choose_shuffled};
+        for &(m, n, k) in &[(2048i64, 2048i64, 2048i64), (4096, 2048, 2048), (3072, 3072, 4096), (4096, 4096, 1024), (4096, 4096, 4096), (8192, 8192, 2048), (8192, 8192, 8192), (12288, 8192, 4096), (16384, 16384, 4096), (5120, 5120, 2048)] {
+            for c in [choose(m, n, k), choose_shuffled(m, n, k), choose_bf16_shuffled(m, n, k), choose_bf16_ab_shuffled(m, n, k), choose_bf16_aiter_b_shuffled(m, n, k)].into_iter().flatten() {
                 let (bm, bn) = (c.block.0 as i64, c.block.1 as i64);
                 let (tx, ty) = (n / bn, m / bm);
                 let (cx, cy) = c.cluster.map(|(x, y)| (x as i64, y as i64)).unwrap_or((1, 1));
