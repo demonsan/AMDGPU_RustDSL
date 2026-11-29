@@ -2645,7 +2645,56 @@ pub fn permpk16_safe_follower(mn: &str, ops: &str) -> bool {
 mod mode2 {
     use super::*;
 
-    #[derive(Clone, PartialEq, Debug)]
+    #[derive(Clone, Copy, PartialEq, Eq, Debug)]
+    pub struct VgprBits([u64; 18]);
+
+    impl Default for VgprBits {
+        fn default() -> Self {
+            Self([0; 18])
+        }
+    }
+
+    impl VgprBits {
+        #[inline]
+        fn set_range(&mut self, lo: u32, hi: u32, w: Option<u8>) {
+            match w {
+                Some(w) => {
+                    let base = 256 * (w as u32);
+                    for r in lo..=hi {
+                        let idx = (base + r) as usize;
+                        if idx < 18 * 64 {
+                            self.0[idx >> 6] |= 1u64 << (idx & 63);
+                        }
+                    }
+                }
+                None => {
+                    for w in 0..4u32 {
+                        let base = 256 * w;
+                        for r in lo..=hi {
+                            let idx = (base + r) as usize;
+                            if idx < 18 * 64 {
+                                self.0[idx >> 6] |= 1u64 << (idx & 63);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        #[inline]
+        fn is_empty(&self) -> bool {
+            self.0.iter().all(|&x| x == 0)
+        }
+        #[inline]
+        fn hits(&self, o: &Self) -> bool {
+            let mut acc = 0u64;
+            for i in 0..18 {
+                acc |= self.0[i] & o.0[i];
+            }
+            acc != 0
+        }
+    }
+
+    #[derive(Clone, Copy, PartialEq, Debug)]
     pub struct It {
         pub alu: bool,
         pub class: u8,
@@ -2653,8 +2702,8 @@ mod mode2 {
         /// (vm items) the memory counter: 0 load, 1 store, 2 LDS; and the younger operations of that counter
         pub ctr: u8,
         pub cy: u32,
-        pub dst: Vec<u32>,
-        pub src: Vec<u32>,
+        pub dst: VgprBits,
+        pub src: VgprBits,
     }
 
     #[derive(Clone, PartialEq, Debug, Default)]
@@ -2674,7 +2723,7 @@ mod mode2 {
                     x.cy = x.cy.min(v.cy);
                 }
                 None => {
-                    r.items.insert(*k, v.clone());
+                    r.items.insert(*k, *v);
                 }
             }
         }
@@ -2687,29 +2736,150 @@ mod mode2 {
         r
     }
 
-    /// The absolute VGPRs of an operand in slot `s` (None window: every window, a wildcard).
-    fn vregs(tok: &str, w: Option<u8>) -> Vec<u32> {
+    fn parse_vreg_range(tok: &str) -> Option<(u32, u32)> {
         let t = tok.trim().trim_start_matches('-').trim_start_matches('|').trim_end_matches('|');
-        let (lo, hi) = if let Some(r) = t.strip_prefix("v[") {
-            match r.trim_end_matches(']').split_once(':').and_then(|(a, b)| Some((a.trim().parse::<u32>().ok()?, b.trim().parse::<u32>().ok()?))) {
-                Some(x) => x,
-                None => return Vec::new(),
-            }
+        if let Some(r) = t.strip_prefix("v[") {
+            let (a, b) = r.trim_end_matches(']').split_once(':')?;
+            Some((a.trim().parse::<u32>().ok()?, b.trim().parse::<u32>().ok()?))
         } else {
-            match t.strip_prefix('v').and_then(|x| x.parse::<u32>().ok()) {
-                Some(r) => (r, r),
-                None => return Vec::new(),
-            }
-        };
-        let ws: Vec<u32> = match w {
-            Some(w) => vec![w as u32],
-            None => (0..4).collect(),
-        };
-        ws.iter().flat_map(|w| (lo..=hi).map(move |r| r + 256 * w)).collect()
+            let r = t.strip_prefix('v')?.parse::<u32>().ok()?;
+            Some((r, r))
+        }
     }
 
     fn trans(mn: &str) -> bool {
         ["v_exp_", "v_log_", "v_rcp_", "v_rsq_", "v_sqrt_", "v_sin_", "v_cos_", "v_rcp_iflag"].iter().any(|p| mn.starts_with(p))
+    }
+
+    #[derive(Clone, Copy)]
+    struct OpRole {
+        lo: u16,
+        hi: u16,
+        slot: Option<u8>,
+        wr: bool,
+        rd: bool,
+    }
+
+    enum M2Action {
+        None,
+        SetMode(Option<u8>),
+        SetMsb([Option<u8>; 4]),
+        WaitAlu(u32, u32),
+        WaitMem(u8, i64),
+        Op {
+            valu: bool,
+            val_class: u8,
+            val_w: u32,
+            mem_ctr: u8,
+            mem_class: u8,
+            roles: Vec<OpRole>,
+        },
+    }
+
+    struct PreM2 {
+        act: M2Action,
+        fall: bool,
+        br_target: Option<usize>,
+    }
+
+    fn predecode_asm(insts: &[Inst], labels: &HashMap<String, usize>) -> Vec<PreM2> {
+        insts
+            .iter()
+            .map(|ins| {
+                let mn = ins.mn.as_str();
+                let branch = mn == "s_branch" || mn.starts_with("s_cbranch");
+                let fall = !(mn == "s_branch" || mn == "s_endpgm" || mn == "s_setpc_b64");
+                let br_target = if branch {
+                    let target = ins.ops.split(',').next().unwrap_or("").trim();
+                    labels.get(target).copied()
+                } else {
+                    None
+                };
+                let act = if mn.starts_with("s_setreg") && ins.ops.to_ascii_uppercase().contains("SCHED_MODE") {
+                    let val = ins.ops.rsplit(',').next().and_then(parse_int);
+                    M2Action::SetMode(val.map(|x| (x & 3) as u8))
+                } else if mn == "s_set_vgpr_msb" {
+                    if let Some(x) = parse_int(&ins.ops) {
+                        let x = x as u32;
+                        M2Action::SetMsb([Some(((x >> 6) & 3) as u8), Some((x & 3) as u8), Some(((x >> 2) & 3) as u8), Some(((x >> 4) & 3) as u8)])
+                    } else {
+                        M2Action::None
+                    }
+                } else if mn == "s_wait_alu" || mn == "s_wait_idle" {
+                    let (vd, vm) = if mn == "s_wait_idle" {
+                        (0, 0)
+                    } else if let Some(x) = parse_int(&ins.ops) {
+                        (((x >> 12) & 0xf) as u32, ((x >> 2) & 7) as u32)
+                    } else {
+                        let f = |name: &str, dflt: u32| ins.ops.split_whitespace().find_map(|t| t.strip_prefix(name).and_then(|r| r.trim_start_matches('(').trim_end_matches(')').parse::<u32>().ok())).unwrap_or(dflt);
+                        (f("depctr_va_vdst", 15), f("depctr_vm_vsrc", 7))
+                    };
+                    M2Action::WaitAlu(vd, vm)
+                } else if let Some(c) = match mn {
+                    "s_wait_loadcnt" => Some(0u8),
+                    "s_wait_storecnt" => Some(1),
+                    "s_wait_dscnt" => Some(2),
+                    _ => None,
+                } {
+                    match parse_int(&ins.ops) {
+                        Some(x) => M2Action::WaitMem(c, x),
+                        None => M2Action::None,
+                    }
+                } else if mn.starts_with("v_") || mn.starts_with("global_") || mn.starts_with("buffer_") || mn.starts_with("scratch_") || mn.starts_with("flat_") || mn.starts_with("ds_") {
+                    let full;
+                    let chunks: Vec<(&str, &str)> = if ins.ops.contains("::") {
+                        full = format!("{} {}", ins.mn, ins.ops);
+                        full.split("::")
+                            .map(|h| {
+                                let h = h.trim();
+                                h.split_once(char::is_whitespace).unwrap_or((h, ""))
+                            })
+                            .collect()
+                    } else {
+                        vec![(mn, ins.ops.as_str())]
+                    };
+                    let mut roles = Vec::with_capacity(4);
+                    for (m, rest) in chunks {
+                        let ops: Vec<&str> = rest.split(',').map(|x| x.trim().split_whitespace().next().unwrap_or("")).filter(|x| !x.is_empty()).collect();
+                        let sl = crate::target::gfx1250::msb::slots(m, ops.len());
+                        let valu_m = m.starts_with("v_");
+                        let load = !valu_m && (m.contains("load") || m.contains("_read") || (m.contains("atomic") && m.contains("rtn")));
+                        let is_cmp = m.starts_with("v_cmp");
+                        let first_is_dst = (valu_m && !is_cmp && m != "v_readfirstlane_b32" && !m.starts_with("v_readlane")) || load;
+                        let dst_also_rd = m.starts_with("v_fmac") || m.starts_with("v_wmma") || m.starts_with("v_swmmac");
+                        for (k, o) in ops.iter().enumerate() {
+                            let Some((lo, hi)) = parse_vreg_range(o) else { continue };
+                            let s = match &sl {
+                                Some(v) => v.get(k).copied().flatten(),
+                                None => Some(1),
+                            };
+                            let slot = match s {
+                                Some(s @ 0..=3) => Some(s as u8),
+                                _ => None,
+                            };
+                            if k == 0 && first_is_dst {
+                                roles.push(OpRole { lo: lo as u16, hi: hi as u16, slot, wr: true, rd: dst_also_rd });
+                            } else {
+                                roles.push(OpRole { lo: lo as u16, hi: hi as u16, slot, wr: false, rd: true });
+                            }
+                        }
+                    }
+                    let valu = mn.starts_with("v_");
+                    let val_class = if valu {
+                        if mn.starts_with("v_wmma") || mn.starts_with("v_swmmac") { 2 } else if trans(mn) { 1 } else { 0 }
+                    } else {
+                        0
+                    };
+                    let val_w = if valu && mn.starts_with("v_wmma_scale") && mn.ends_with("_f4") { 2 } else { 1 };
+                    let mem_ctr = if !valu { if mn.starts_with("ds_") { 2 } else if mn.contains("store") { 1 } else { 0 } } else { 0 };
+                    let mem_class = if !valu { if mn.starts_with("ds_") { 1 } else if mn.starts_with("buffer_") { 2 } else { 0 } } else { 0 };
+                    M2Action::Op { valu, val_class, val_w, mem_ctr, mem_class, roles }
+                } else {
+                    M2Action::None
+                };
+                PreM2 { act, fall, br_target }
+            })
+            .collect()
     }
 
     pub fn check(insts: &[Inst], labels: &HashMap<String, usize>, v: &mut Vec<Violation>) {
@@ -2719,172 +2889,168 @@ mod mode2 {
 
     /// `check`, also returning per instruction index the waits it lacks: (va_vdst count, vm_vsrc count) (15 / 7: none).
     pub fn check_needs(insts: &[Inst], labels: &HashMap<String, usize>, v: &mut Vec<Violation>, needs: &mut BTreeMap<usize, (u32, u32)>) {
-        let sets_mode2 = insts.iter().any(|i| i.mn.starts_with("s_setreg") && i.ops.to_uppercase().contains("SCHED_MODE"));
-        if !sets_mode2 {
+        let sets_mode2 = insts.iter().any(|i| i.mn.starts_with("s_setreg") && i.ops.to_ascii_uppercase().contains("SCHED_MODE"));
+        if !sets_mode2 || insts.is_empty() {
             return;
         }
         let n = insts.len();
+        let pre = predecode_asm(insts, labels);
+        let mut is_join = vec![false; n + 1];
+        is_join[0] = true;
+        for &t in labels.values() {
+            if t <= n {
+                is_join[t] = true;
+            }
+        }
+        for p in &pre {
+            if let Some(t) = p.br_target {
+                if t <= n {
+                    is_join[t] = true;
+                }
+            }
+        }
+        let m2_llvm = crate::target::gfx1250::check::mode2_llvm();
+        let ns_va = crate::target::gfx1250::check::mode2_nosat(false);
+        let ns_vm = crate::target::gfx1250::check::mode2_nosat(true);
         let mut at: Vec<Option<St>> = vec![None; n + 1];
         at[0] = Some(St { items: BTreeMap::new(), msb: [Some(0); 4], mode: Some(0) });
-        let mut work = vec![0usize];
+        let mut in_q = vec![false; n + 1];
+        let mut work = std::collections::VecDeque::new();
+        in_q[0] = true;
+        work.push_back(0usize);
         let mut reported: std::collections::BTreeSet<(usize, usize)> = Default::default();
         let mut steps = 0usize;
-        while let Some(i) = work.pop() {
-            steps += 1;
-            if i >= n || steps > 4_000_000 {
+        while let Some(start) = work.pop_front() {
+            in_q[start] = false;
+            if start >= n {
                 continue;
             }
-            let ins = &insts[i];
-            let mut st = at[i].clone().unwrap_or_default();
-            let mn = ins.mn.as_str();
-            // mode, windows, waits
-            if mn.starts_with("s_setreg") && ins.ops.to_uppercase().contains("SCHED_MODE") {
-                let val = ins.ops.rsplit(',').next().and_then(|x| parse_int(x));
-                st.mode = val.map(|x| (x & 3) as u8);
-            } else if mn == "s_set_vgpr_msb" {
-                if let Some(x) = parse_int(&ins.ops) {
-                    let x = x as u32;
-                    st.msb = [Some(((x >> 6) & 3) as u8), Some((x & 3) as u8), Some(((x >> 2) & 3) as u8), Some(((x >> 4) & 3) as u8)];
+            let Some(mut st) = at[start].clone() else { continue };
+            let mut i = start;
+            loop {
+                steps += 1;
+                if steps > 4_000_000 {
+                    return;
                 }
-            } else if mn == "s_wait_alu" || mn == "s_wait_idle" {
-                let (vd, vm) = if mn == "s_wait_idle" {
-                    (0, 0)
-                } else if let Some(x) = parse_int(&ins.ops) {
-                    (((x >> 12) & 0xf) as u32, ((x >> 2) & 7) as u32)
-                } else {
-                    // symbolic: depctr_va_vdst(n) depctr_vm_vsrc(n)
-                    let f = |name: &str, dflt: u32| ins.ops.split_whitespace().find_map(|t| t.strip_prefix(name).and_then(|r| r.trim_start_matches('(').trim_end_matches(')').parse::<u32>().ok())).unwrap_or(dflt);
-                    (f("depctr_va_vdst", 15), f("depctr_vm_vsrc", 7))
-                };
-                // (AMDC_MODE2_LLVM: VALU classes mixed -> out of order: only va_vdst 0 completes a VALU operation)
-                let mixed = crate::target::gfx1250::check::mode2_llvm() && {
-                    let mut cl = st.items.values().filter(|x| x.alu).map(|x| x.class);
-                    cl.next().map_or(false, |c0| cl.any(|c| c != c0))
-                };
-                st.items.retain(|_, it| if it.alu { !(vd == 0 || (!mixed && it.same >= vd)) || vd == 15 } else { !(vm == 0 || it.same >= vm) || vm == 7 });
-            } else if let Some(c) = match mn {
-                "s_wait_loadcnt" => Some(0u8),
-                "s_wait_storecnt" => Some(1),
-                "s_wait_dscnt" => Some(2),
-                _ => None,
-            } {
-                if let Some(x) = parse_int(&ins.ops) {
-                    st.items.retain(|_, it| !(!it.alu && it.ctr == c && (x == 0 || it.cy >= x as u32)));
-                }
-            } else if mn.starts_with("v_") || mn.starts_with("global_") || mn.starts_with("buffer_") || mn.starts_with("scratch_") || mn.starts_with("flat_") || mn.starts_with("ds_") {
-                let relaxed = st.mode != Some(0);
-                let duals: Vec<(String, Vec<String>)> = {
-                    let full = format!("{} {}", ins.mn, ins.ops);
-                    full.split("::").map(|h| {
-                        let h = h.trim();
-                        let (m, r) = h.split_once(char::is_whitespace).unwrap_or((h, ""));
-                        (m.to_string(), r.split(',').map(|x| x.trim().split_whitespace().next().unwrap_or("").to_string()).filter(|x| !x.is_empty()).collect())
-                    }).collect()
-                };
-                let mut reads: Vec<u32> = Vec::new();
-                let mut writes: Vec<u32> = Vec::new();
-                for (m, ops) in &duals {
-                    let sl = crate::target::gfx1250::msb::slots(m, ops.len()).unwrap_or_else(|| vec![Some(1); ops.len()]);
-                    let valu = m.starts_with("v_");
-                    let load = !valu && (m.contains("load") || m.contains("_read") || (m.contains("atomic") && m.contains("rtn")));
-                    let is_cmp = m.starts_with("v_cmp");
-                    for (k, o) in ops.iter().enumerate() {
-                        let s = sl.get(k).copied().flatten();
-                        let w = match s {
-                            Some(s @ 0..=3) => st.msb[s],
-                            _ => Some(0),
+                let p = &pre[i];
+                match &p.act {
+                    M2Action::None => {}
+                    M2Action::SetMode(md) => st.mode = *md,
+                    M2Action::SetMsb(msb) => st.msb = *msb,
+                    M2Action::WaitAlu(vd, vm) => {
+                        let (vd, vm) = (*vd, *vm);
+                        let mixed = m2_llvm && {
+                            let mut cl = st.items.values().filter(|x| x.alu).map(|x| x.class);
+                            cl.next().map_or(false, |c0| cl.any(|c| c != c0))
                         };
-                        let r = vregs(o, w);
-                        let first_is_dst = (valu && !is_cmp && m != "v_readfirstlane_b32" && !m.starts_with("v_readlane")) || load;
-                        if k == 0 && first_is_dst {
-                            writes.extend(r.iter().copied());
-                            if m.starts_with("v_fmac") || m.starts_with("v_wmma") || m.starts_with("v_swmmac") {
-                                reads.extend(r.iter().copied());
+                        st.items.retain(|_, it| if it.alu { !(vd == 0 || (!mixed && it.same >= vd)) || vd == 15 } else { !(vm == 0 || it.same >= vm) || vm == 7 });
+                    }
+                    M2Action::WaitMem(c, x) => {
+                        let (c, x) = (*c, *x);
+                        st.items.retain(|_, it| !(!it.alu && it.ctr == c && (x == 0 || it.cy >= x as u32)));
+                    }
+                    M2Action::Op { valu, val_class, val_w, mem_ctr, mem_class, roles } => {
+                        let relaxed = st.mode != Some(0);
+                        let mut reads = VgprBits::default();
+                        let mut writes = VgprBits::default();
+                        for r in roles {
+                            let w = match r.slot {
+                                Some(s) => st.msb[s as usize],
+                                None => Some(0),
+                            };
+                            if r.wr {
+                                writes.set_range(r.lo as u32, r.hi as u32, w);
+                            }
+                            if r.rd {
+                                reads.set_range(r.lo as u32, r.hi as u32, w);
+                            }
+                        }
+                        let valu = *valu;
+                        if relaxed {
+                            let mixed = m2_llvm && {
+                                let mut cl = st.items.values().filter(|x| x.alu).map(|x| x.class);
+                                cl.next().map_or(false, |c0| cl.any(|c| c != c0))
+                            };
+                            for (k, it) in &st.items {
+                                let dep = if it.alu { !valu && (reads.hits(&it.dst) || writes.hits(&it.dst) || writes.hits(&it.src)) } else { writes.hits(&it.src) };
+                                if dep {
+                                    let e = needs.entry(i).or_insert((15, 7));
+                                    if it.alu {
+                                        e.0 = e.0.min(if mixed { 0 } else if ns_va { it.same.min(14) } else { it.same });
+                                    } else {
+                                        e.1 = e.1.min(if ns_vm { it.same.min(6) } else { it.same });
+                                    }
+                                }
+                                if dep && reported.insert((i, *k)) {
+                                    let ins = &insts[i];
+                                    viol(v, "GV-1250-MODE2-WAIT", format!("line {}: `{} {}` needs `s_wait_alu` {} for line {} (`{}`) on some path (relaxed scheduling mode 2)", ins.line, ins.mn, ins.ops, if it.alu { "va_vdst" } else { "vm_vsrc" }, insts[*k].line, insts[*k].mn));
+                                }
+                            }
+                        }
+                        if valu {
+                            let (class, w) = (*val_class, *val_w);
+                            for it in st.items.values_mut().filter(|x| x.alu && x.class == class) {
+                                it.same = (it.same + w).min(64);
+                            }
+                            if !ns_va {
+                                st.items.retain(|_, x| !(x.alu && x.same >= 15));
+                            }
+                            if !writes.is_empty() || !reads.is_empty() {
+                                st.items.insert(i, It { alu: true, class, same: 0, ctr: 0, cy: 0, dst: writes, src: reads });
                             }
                         } else {
-                            reads.extend(r.iter().copied());
-                        }
-                    }
-                }
-                let valu = mn.starts_with("v_");
-                if relaxed {
-                    let hit = |xs: &[u32], ys: &[u32]| xs.iter().any(|x| ys.contains(x));
-                    let mixed = crate::target::gfx1250::check::mode2_llvm() && {
-                        let mut cl = st.items.values().filter(|x| x.alu).map(|x| x.class);
-                        cl.next().map_or(false, |c0| cl.any(|c| c != c0))
-                    };
-                    for (k, it) in &st.items {
-                        let dep = if it.alu { !valu && (hit(&reads, &it.dst) || hit(&writes, &it.dst) || hit(&writes, &it.src)) } else { hit(&writes, &it.src) };
-                        if dep {
-                            let e = needs.entry(i).or_insert((15, 7));
-                            // (AMDC_MODE2_NOSAT: at most 14 / 6 - a count the counter can express: see check.rs)
-                            if it.alu {
-                                e.0 = e.0.min(if mixed { 0 } else if crate::target::gfx1250::check::mode2_nosat(false) { it.same.min(14) } else { it.same });
-                            } else {
-                                e.1 = e.1.min(if crate::target::gfx1250::check::mode2_nosat(true) { it.same.min(6) } else { it.same });
+                            let (ctr, class) = (*mem_ctr, *mem_class);
+                            for it in st.items.values_mut().filter(|x| !x.alu) {
+                                if it.class == class {
+                                    it.same = (it.same + 1).min(64);
+                                }
+                                if it.ctr == ctr {
+                                    it.cy = (it.cy + 1).min(64);
+                                }
+                            }
+                            if !ns_vm {
+                                st.items.retain(|_, x| !(!x.alu && x.same >= 7));
+                            }
+                            if !reads.is_empty() {
+                                st.items.insert(i, It { alu: false, class, same: 0, ctr, cy: 0, dst: VgprBits::default(), src: reads });
                             }
                         }
-                        if dep && reported.insert((i, *k)) {
-                            viol(v, "GV-1250-MODE2-WAIT", format!("line {}: `{} {}` needs `s_wait_alu` {} for line {} (`{}`) on some path (relaxed scheduling mode 2)", ins.line, ins.mn, ins.ops, if it.alu { "va_vdst" } else { "vm_vsrc" }, insts[*k].line, insts[*k].mn));
+                    }
+                }
+                if let Some(t) = p.br_target {
+                    if t <= n {
+                        let m = match &at[t] {
+                            None => st.clone(),
+                            Some(x) => merge(x, &st),
+                        };
+                        if at[t].as_ref() != Some(&m) {
+                            at[t] = Some(m);
+                            if !in_q[t] {
+                                in_q[t] = true;
+                                work.push_back(t);
+                            }
                         }
                     }
                 }
-                // the new operation
-                if valu {
-                    let class = if mn.starts_with("v_wmma") || mn.starts_with("v_swmmac") { 2 } else if trans(mn) { 1 } else { 0 };
-                    let w = if mn.starts_with("v_wmma_scale") && mn.ends_with("_f4") { 2 } else { 1 };
-                    for it in st.items.values_mut().filter(|x| x.alu && x.class == class) {
-                        it.same = (it.same + w).min(64);
-                    }
-                    if !crate::target::gfx1250::check::mode2_nosat(false) {
-                        st.items.retain(|_, x| !(x.alu && x.same >= 15));
-                    }
-                    if !writes.is_empty() || !reads.is_empty() {
-                        st.items.insert(i, It { alu: true, class, same: 0, ctr: 0, cy: 0, dst: writes, src: reads });
-                    }
-                } else {
-                    let ctr = if mn.starts_with("ds_") { 2 } else if mn.contains("store") { 1 } else { 0 };
-                    let class = if mn.starts_with("ds_") { 1 } else if mn.starts_with("buffer_") { 2 } else { 0 };
-                    for it in st.items.values_mut().filter(|x| !x.alu) {
-                        if it.class == class {
-                            it.same = (it.same + 1).min(64);
-                        }
-                        if it.ctr == ctr {
-                            it.cy = (it.cy + 1).min(64);
+                if !p.fall || i + 1 >= n {
+                    break;
+                }
+                let next = i + 1;
+                if is_join[next] {
+                    let m = match &at[next] {
+                        None => st,
+                        Some(x) => merge(x, &st),
+                    };
+                    if at[next].as_ref() != Some(&m) {
+                        at[next] = Some(m);
+                        if !in_q[next] {
+                            in_q[next] = true;
+                            work.push_back(next);
                         }
                     }
-                    if !crate::target::gfx1250::check::mode2_nosat(true) {
-                        st.items.retain(|_, x| !(!x.alu && x.same >= 7));
-                    }
-                    if !reads.is_empty() {
-                        st.items.insert(i, It { alu: false, class, same: 0, ctr, cy: 0, dst: Vec::new(), src: reads });
-                    }
+                    break;
                 }
-            }
-            // successors
-            let mut succ: Vec<usize> = Vec::new();
-            let branch = mn == "s_branch" || mn.starts_with("s_cbranch");
-            if !(mn == "s_branch" || mn == "s_endpgm" || mn == "s_setpc_b64") {
-                succ.push(i + 1);
-            }
-            if branch {
-                let target = ins.ops.split(',').next().unwrap_or("").trim();
-                if let Some(t) = labels.get(target) {
-                    succ.push(*t);
-                }
-            }
-            for t in succ {
-                if t > n {
-                    continue;
-                }
-                let m = match &at[t] {
-                    None => st.clone(),
-                    Some(x) => merge(x, &st),
-                };
-                if at[t].as_ref() != Some(&m) {
-                    at[t] = Some(m);
-                    work.push(t);
-                }
+                i = next;
             }
         }
     }

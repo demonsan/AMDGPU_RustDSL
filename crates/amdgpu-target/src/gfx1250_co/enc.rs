@@ -499,8 +499,13 @@ pub fn encode_line(line: &str, pc: usize, label: &dyn Fn(&str) -> Option<usize>)
                 }
                 Some(Op::Label(l)) => {
                     let tgt = label(l).ok_or_else(|| format!("`{t}`: unknown label {l}"))?;
-                    let d = (tgt as i64 - (pc as i64 + 4)) / 4;
-                    (d as u32) & 0xffff
+                    let diff = tgt as i64 - (pc as i64 + 4);
+                    if diff % 4 != 0 {
+                        return Err(format!("`{t}`: misaligned branch target {l} (byte delta {diff})"));
+                    }
+                    let d = diff / 4;
+                    let d16 = i16::try_from(d).map_err(|_| format!("`{t}`: branch displacement {d} dwords to {l} overflows i16"))?;
+                    (d16 as u16) as u32
                 }
                 Some(x) => return Err(format!("`{t}`: {x:?}")),
             };

@@ -1998,6 +1998,8 @@ pub struct Function {
     /// Compile-time hint: the first rung of the retry ladders (`amdgpu_codegen::pass::OUTER_LADDER` x the inner ladder) that this kernel compiles at, so a compile can skip the rungs known to run out of registers
     /// (docs/compile-time.md). Output-neutral by construction (the skipped rungs fail) and checked by `crates/amdgpu-kernels/tests/ladder_hints.rs`; None for every kernel without an entry, cleared by specialization.
     pub ladder_hint: Option<(u8, u8)>,
+    /// Output-neutral gfx1250 kernarg-preload hint (`Some(0)` skips the `PRELOAD > 0` attempt when it runs out of SGPRs); cleared by specialization.
+    pub preload_hint: Option<u32>,
     /// Exact authored mode (docs/exact-mode.md): the instruction order, every register, the wait states and waits are the author's; the
     /// back end only verifies. false for every kernel that does not ask for it.
     pub exact: bool,
@@ -2185,7 +2187,7 @@ impl Function {
         reg_plan: Vec<RegMark>,
         regions: Vec<RegionDecl>,
     ) -> Function {
-        let mut f = Function { name, args, kernarg_size, workgroup_size, lds_bytes, contract, body: Vec::new(), flat: Vec::new(), var_tys, value_tys, agpr, src_locs: SrcLocs::default(), compile_profile, lower_opts, sched_opts, reg_plan, regions, plan: None, ladder_hint: None, exact: false, fp_mode: None, kd: Vec::new() };
+        let mut f = Function { name, args, kernarg_size, workgroup_size, lds_bytes, contract, body: Vec::new(), flat: Vec::new(), var_tys, value_tys, agpr, src_locs: SrcLocs::default(), compile_profile, lower_opts, sched_opts, reg_plan, regions, plan: None, ladder_hint: None, preload_hint: None, exact: false, fp_mode: None, kd: Vec::new() };
         f.set_body(body);
         f
     }
@@ -2270,6 +2272,7 @@ impl FnBuilder {
             reg_plan: Vec::new(),
             plan: None,
             ladder_hint: None,
+            preload_hint: None,
             exact: false,
             fp_mode: None,
             kd: Vec::new(),

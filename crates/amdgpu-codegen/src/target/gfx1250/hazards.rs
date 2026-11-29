@@ -8,12 +8,38 @@ use crate::regalloc::Alloc;
 use crate::sched::effects::{effects, VCC};
 use std::collections::HashMap;
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+struct VgprBits([u64; 17]);
+
+impl Default for VgprBits {
+    fn default() -> Self {
+        Self([0; 17])
+    }
+}
+
+impl VgprBits {
+    #[inline]
+    fn set(&mut self, bit: usize) {
+        if bit < 17 * 64 {
+            self.0[bit >> 6] |= 1u64 << (bit & 63);
+        }
+    }
+    #[inline]
+    fn hits(&self, o: &Self) -> bool {
+        let mut acc = 0u64;
+        for i in 0..17 {
+            acc |= self.0[i] & o.0[i];
+        }
+        acc != 0
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
 struct Producer {
     /// None: TRANS; Some((next-WMMA window, next-VALU window)): an XDL WMMA
     wmma: Option<(u32, u32)>,
-    dst: Vec<u32>,
-    srcs: Vec<u32>,
+    dst: VgprBits,
+    srcs: VgprBits,
     /// for a WMMA consumer: its A / B registers are `srcs[..ab]`
     dist: u32,
 }
@@ -29,24 +55,39 @@ pub fn wmma_windows(op: MOp) -> Option<(u32, u32)> {
     })
 }
 
-fn keys(m: &MFunction, a: &Alloc, slots: &[u32]) -> Vec<u32> {
-    let mut out = Vec::new();
+fn keys(m: &MFunction, a: &Alloc, slots: &[u32]) -> VgprBits {
+    let mut out = VgprBits::default();
     for &s in slots {
         if s == VCC || s >= u32::MAX - 1 {
             continue;
         }
         let (t, off) = (s / 16, s % 16);
         let Some(&p) = a.phys.get(t as usize) else { continue };
+        if p == u32::MAX {
+            continue;
+        }
         let c = m.vreg_class(t);
         if c.is_vector() {
-            out.push(p + off);
+            out.set((p + off) as usize);
         }
     }
     out
 }
 
-fn regs_of(m: &MFunction, a: &Alloc, r: VReg) -> Vec<u32> {
-    keys(m, a, &crate::sched::effects::reg_slots(m, r))
+fn regs_of_into(m: &MFunction, a: &Alloc, r: VReg, out: &mut VgprBits) {
+    for s in crate::sched::effects::reg_slots(m, r) {
+        if s == VCC || s >= u32::MAX - 1 {
+            continue;
+        }
+        let (t, off) = (s / 16, s % 16);
+        let Some(&p) = a.phys.get(t as usize) else { continue };
+        if p == u32::MAX {
+            continue;
+        }
+        if m.vreg_class(t).is_vector() {
+            out.set((p + off) as usize);
+        }
+    }
 }
 
 fn is_valu(op: MOp) -> bool {
@@ -58,6 +99,20 @@ fn is_valu(op: MOp) -> bool {
 pub struct Plan {
     /// `v_nop` count / extra lines before instruction (block, index)
     pub before: HashMap<(usize, usize), Vec<String>>,
+}
+
+#[derive(Clone, Copy)]
+struct PreHz {
+    is_tdm: bool,
+    wait_tdm: Option<u32>,
+    valu: bool,
+    reads: VgprBits,
+    writes: VgprBits,
+    ab: VgprBits,
+    wmma: Option<(u32, u32)>,
+    me_trans: bool,
+    proven_raw: bool,
+    proven_war: bool,
 }
 
 pub fn plan(m: &MFunction, a: &Alloc) -> Plan {
@@ -72,100 +127,133 @@ pub fn plan(m: &MFunction, a: &Alloc) -> Plan {
             Term::Endpgm => vec![],
         })
         .collect();
-    let has_tdm = m.blocks.iter().flat_map(|b| b.insts.iter()).any(|i| matches!(i.op, MOp::TensorLoadToLds | MOp::TensorStoreFromLds));
-    // entry states: pending producers, and "a tensor op may be in flight beyond the drain bound"
-    let mut entry: Vec<Option<(Vec<Producer>, u32)>> = vec![None; n];
-    entry[0] = Some((Vec::new(), 0));
-    let mut plan = Plan::default();
-    // VOPD: a pair issues as ONE VALU instruction (its second instruction sees the distances of the first and adds none); a pair whose second
-    // instruction would need padding is broken (the plan is then recomputed with the two instructions issued separately)
-    let mut broken = false;
-    for _round in 0..64 {
-        let mut changed = false;
-        plan.before.clear();
-        for bi in 0..n {
-            let Some((mut pend, mut tdm)) = entry[bi].clone() else { continue };
-            for (ii, inst) in m.blocks[bi].insts.iter().enumerate() {
-                let mut lines = Vec::new();
-                // TDM drain: at most 10 tensor operations outstanding before another one
-                if matches!(inst.op, MOp::TensorLoadToLds | MOp::TensorStoreFromLds) {
-                    if tdm > 10 {
-                        lines.push("s_wait_tensorcnt 0xa".to_string());
-                        tdm = 10;
+    let pre: Vec<Vec<PreHz>> = m
+        .blocks
+        .iter()
+        .map(|b| {
+            b.insts
+                .iter()
+                .map(|inst| {
+                    let is_tdm = matches!(inst.op, MOp::TensorLoadToLds | MOp::TensorStoreFromLds);
+                    let wait_tdm = if inst.op == MOp::SWaitTensor || (inst.op == MOp::SWaitCtr && inst.imm >> 8 == 6) {
+                        Some((inst.imm & 0xff) as u32)
+                    } else {
+                        None
+                    };
+                    let valu = is_valu(inst.op);
+                    if !valu {
+                        return PreHz { is_tdm, wait_tdm, valu: false, reads: VgprBits::default(), writes: VgprBits::default(), ab: VgprBits::default(), wmma: None, me_trans: false, proven_raw: false, proven_war: false };
                     }
-                    tdm += 1;
-                }
-                if inst.op == MOp::SWaitTensor || (inst.op == MOp::SWaitCtr && inst.imm >> 8 == 6) {
-                    tdm = tdm.min((inst.imm & 0xff) as u32);
-                }
-                let second = super::vopd::is_second(bi, ii);
-                if second && is_valu(inst.op) {
-                    for p in pend.iter_mut() {
-                        p.dist = p.dist.saturating_sub(1);
-                    }
-                }
-                if is_valu(inst.op) {
                     let e = effects(m, inst);
                     let reads = keys(m, a, &e.reads);
                     let writes = keys(m, a, &e.writes);
-                    let me_wmma = wmma_windows(inst.op).is_some();
+                    let wmma = wmma_windows(inst.op);
                     let me_trans = crate::op_attrs::attrs(inst.op).transcendental;
-                    let ab: Vec<u32> = if me_wmma {
-                        inst.srcs.iter().take(2).filter_map(|s| if let Src::Reg(r) = s { Some(regs_of(m, a, *r)) } else { None }).flatten().collect()
-                    } else {
-                        Vec::new()
-                    };
-                    let mut need = 0u32;
-                    for p in &pend {
-                        let hit = |xs: &[u32], ys: &[u32]| xs.iter().any(|x| ys.contains(x));
-                        match p.wmma {
-                            None if !me_trans && p.dist == 0 && ((hit(&reads, &p.dst) && !trans_coexec_proven(inst.op, false)) || (hit(&writes, &p.srcs) && !trans_coexec_proven(inst.op, true))) => need = need.max(1),
-                            Some((ww, _)) if me_wmma => {
-                                if hit(&ab, &p.dst) && p.dist < ww {
-                                    need = need.max(ww - p.dist);
-                                }
+                    let mut ab = VgprBits::default();
+                    if wmma.is_some() {
+                        for s in inst.srcs.iter().take(2) {
+                            if let Src::Reg(r) = s {
+                                regs_of_into(m, a, *r, &mut ab);
                             }
-                            Some((_, vw)) => {
-                                if p.dist < vw && (hit(&reads, &p.dst) || hit(&writes, &p.dst) || hit(&writes, &p.srcs)) {
-                                    need = need.max(vw - p.dist);
-                                }
-                            }
-                            None => {}
                         }
                     }
-                    if need > 0 && second {
-                        super::vopd::break_pair(bi, ii - 1);
-                        broken = true;
+                    PreHz {
+                        is_tdm,
+                        wait_tdm,
+                        valu: true,
+                        reads,
+                        writes,
+                        ab,
+                        wmma,
+                        me_trans,
+                        proven_raw: trans_coexec_proven(inst.op, false),
+                        proven_war: trans_coexec_proven(inst.op, true),
                     }
-                    if need > 0 {
-                        lines.push(if need == 1 { "v_nop".to_string() } else { format!("v_nop ; x{need}") });
-                        for p in pend.iter_mut() {
-                            p.dist += need;
-                        }
-                    }
-                    for p in pend.iter_mut() {
-                        p.dist += 1;
-                    }
-                    pend.retain(|p| p.dist < p.wmma.map_or(1, |(w, v)| w.max(v)));
-                    if me_trans || me_wmma {
-                        pend.push(Producer { wmma: wmma_windows(inst.op), dst: writes.clone(), srcs: reads.clone(), dist: 0 });
-                    }
+                })
+                .collect()
+        })
+        .collect();
+    let mut entry: Vec<Option<(Vec<Producer>, u32)>> = vec![None; n];
+    if n > 0 {
+        entry[0] = Some((Vec::new(), 0));
+    }
+    let mut plan = Plan::default();
+    let mut broken = false;
+    let step_block = |bi: usize, mut pend: Vec<Producer>, mut tdm: u32, mut rec: Option<&mut Plan>, brk: &mut bool| -> (Vec<Producer>, u32) {
+        for (ii, ph) in pre[bi].iter().enumerate() {
+            let mut add_tdm = false;
+            if ph.is_tdm {
+                if tdm > 10 {
+                    add_tdm = true;
+                    tdm = 10;
                 }
-                if !lines.is_empty() {
-                    // a v_nop run is spelled once per instruction
-                    let mut out = Vec::new();
-                    for l in lines {
-                        if let Some(k) = l.strip_prefix("v_nop ; x") {
-                            for _ in 0..k.parse::<u32>().unwrap_or(1) {
-                                out.push("v_nop".to_string());
-                            }
-                        } else {
-                            out.push(l);
-                        }
-                    }
-                    plan.before.insert((bi, ii), out);
+                tdm += 1;
+            }
+            if let Some(w) = ph.wait_tdm {
+                tdm = tdm.min(w);
+            }
+            let second = super::vopd::is_second(bi, ii);
+            if second && ph.valu {
+                for p in pend.iter_mut() {
+                    p.dist = p.dist.saturating_sub(1);
                 }
             }
+            let mut need = 0u32;
+            if ph.valu {
+                let me_wmma = ph.wmma.is_some();
+                for p in &pend {
+                    match p.wmma {
+                        None if !ph.me_trans && p.dist == 0 && ((ph.reads.hits(&p.dst) && !ph.proven_raw) || (ph.writes.hits(&p.srcs) && !ph.proven_war)) => need = need.max(1),
+                        Some((ww, _)) if me_wmma => {
+                            if ph.ab.hits(&p.dst) && p.dist < ww {
+                                need = need.max(ww - p.dist);
+                            }
+                        }
+                        Some((_, vw)) => {
+                            if p.dist < vw && (ph.reads.hits(&p.dst) || ph.writes.hits(&p.dst) || ph.writes.hits(&p.srcs)) {
+                                need = need.max(vw - p.dist);
+                            }
+                        }
+                        None => {}
+                    }
+                }
+                if need > 0 && second {
+                    super::vopd::break_pair(bi, ii - 1);
+                    *brk = true;
+                }
+                if need > 0 {
+                    for p in pend.iter_mut() {
+                        p.dist += need;
+                    }
+                }
+                for p in pend.iter_mut() {
+                    p.dist += 1;
+                }
+                pend.retain(|p| p.dist < p.wmma.map_or(1, |(w, v)| w.max(v)));
+                if ph.me_trans || me_wmma {
+                    pend.push(Producer { wmma: ph.wmma, dst: ph.writes, srcs: ph.reads, dist: 0 });
+                }
+            }
+            if (add_tdm || need > 0) && rec.is_some() {
+                let mut out = Vec::with_capacity((need as usize) + usize::from(add_tdm));
+                if add_tdm {
+                    out.push("s_wait_tensorcnt 0xa".to_string());
+                }
+                for _ in 0..need {
+                    out.push("v_nop".to_string());
+                }
+                if let Some(p) = rec.as_mut() {
+                    p.before.insert((bi, ii), out);
+                }
+            }
+        }
+        (pend, tdm)
+    };
+    for _round in 0..64 {
+        let mut changed = false;
+        for bi in 0..n {
+            let Some((pend0, tdm0)) = entry[bi].clone() else { continue };
+            let (pend, tdm) = step_block(bi, pend0, tdm0, None, &mut broken);
             for &s in &succ[bi] {
                 let merged = match &entry[s] {
                     None => (pend.clone(), tdm),
@@ -174,7 +262,7 @@ pub fn plan(m: &MFunction, a: &Alloc) -> Plan {
                         for p in &pend {
                             match r.iter_mut().find(|x| x.wmma == p.wmma && x.dst == p.dst && x.srcs == p.srcs) {
                                 Some(x) => x.dist = x.dist.min(p.dist),
-                                None => r.push(p.clone()),
+                                None => r.push(*p),
                             }
                         }
                         (r, (*t).max(tdm))
@@ -190,13 +278,19 @@ pub fn plan(m: &MFunction, a: &Alloc) -> Plan {
             break;
         }
         if broken {
-            // restart from scratch with the broken pairs issued separately
             broken = false;
             entry = vec![None; n];
-            entry[0] = Some((Vec::new(), 0));
+            if n > 0 {
+                entry[0] = Some((Vec::new(), 0));
+            }
         }
     }
-    let _ = has_tdm;
+    let mut dummy = false;
+    for bi in 0..n {
+        if let Some((pend0, tdm0)) = entry[bi].clone() {
+            step_block(bi, pend0, tdm0, Some(&mut plan), &mut dummy);
+        }
+    }
     plan
 }
 
@@ -206,8 +300,10 @@ pub fn plan(m: &MFunction, a: &Alloc) -> Plan {
 /// (fixVALUTransCoexecutionHazards) pads every VALU; every class not listed here (DOT, conversions, moves, ...) keeps the `v_nop`.
 /// `war`: the reader overwrites the TRANS op's source (else it reads the TRANS result). The second evidence set (`probe_g1250_trans_rd2`:
 /// `v_sub_f32` in both source positions, `v_cvt_pk_fp8_f32` as the low / the high source; 84 / 83 sites) covers RAW only.
+#[inline]
 pub fn trans_coexec_proven(op: MOp, war: bool) -> bool {
     // (`AMDC_TRANS_PROVEN_OLD`: the first evidence set only, for A/B timing)
-    let second = !war && std::env::var("AMDC_TRANS_PROVEN_OLD").is_err() && matches!(op, MOp::VSubF32 | MOp::VCvtPkFp8F32 | MOp::VCvtPkFp8F32Hi | MOp::VCvtPkFp8F32Half);
+    let old = crate::env_flags::get(|f| f.trans_proven_old, || std::env::var_os("AMDC_TRANS_PROVEN_OLD").is_some());
+    let second = !war && !old && matches!(op, MOp::VSubF32 | MOp::VCvtPkFp8F32 | MOp::VCvtPkFp8F32Hi | MOp::VCvtPkFp8F32Half);
     second || matches!(op, MOp::VAddF32 | MOp::VMulF32 | MOp::VFmaF32 | MOp::VMaxF32 | MOp::VPkAddF32)
 }

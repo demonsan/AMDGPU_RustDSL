@@ -108,6 +108,29 @@ pub fn resources(asm: &str) -> Resources {
     }
 }
 
+/// In-process `.co` assembly for `target` (`"gfx950"`, `"gfx1250"`, or `"auto"` inferred from `amdhsa.target` in `asm`).
+pub fn assemble_inproc(target: &str, asm: &str) -> Result<Vec<u8>, String> {
+    let tgt = if target.is_empty() || target == "auto" {
+        if asm.contains("amdgcn-amd-amdhsa--gfx1250") { "gfx1250" } else { "gfx950" }
+    } else {
+        target
+    };
+    match tgt {
+        "gfx950" => amdgpu_target::gfx950_co::assemble(asm),
+        "gfx1250" | "gfx1250-strict" => amdgpu_target::gfx1250_co::assemble(asm),
+        other => Err(format!("no in-process assembler for target `{other}`")),
+    }
+}
+
+/// Default target for `kernel` when `--target` is omitted: `gfx1250` for `_g1250` kernels when explicitly requested via `infer_target`, else `gfx950`.
+pub fn infer_target<'a>(explicit: Option<&'a str>, kernel: &str) -> &'a str {
+    match explicit.filter(|s| !s.is_empty()) {
+        Some(t) => t,
+        None if kernel.contains("_g1250") => "gfx1250",
+        None => "gfx950",
+    }
+}
+
 /// The JSON document. `f` is the (possibly specialized) kernel, `spec` the bound values by argument name.
 /// `derived`: kernargs the bindings fix through the contract's `ka_is` relations (also constants in the specialized kernel).
 pub fn info_json(f: &Function, spec: &[(String, u32, SpecValue)], derived: &[(u32, i64)], backend: &str, res: Resources) -> String {
@@ -116,6 +139,11 @@ pub fn info_json(f: &Function, spec: &[(String, u32, SpecValue)], derived: &[(u3
 
 /// As `info_json`, with the kernel's source: `registry` or `ir:<16-hex FNV-1a of the irv1 text>` (part of the JIT cache key).
 pub fn info_json_src(f: &Function, spec: &[(String, u32, SpecValue)], derived: &[(u32, i64)], backend: &str, res: Resources, source: &str) -> String {
+    info_json_arch(f, spec, derived, backend, amdgpu_codegen::target::T.name, res, source)
+}
+
+/// As `info_json_src`, with an explicit `arch` (`"gfx950"` / `"gfx1250"`).
+pub fn info_json_arch(f: &Function, spec: &[(String, u32, SpecValue)], derived: &[(u32, i64)], backend: &str, arch: &str, res: Resources, source: &str) -> String {
     let mut args: Vec<&amdgpu_dsl::Arg> = f.args.iter().collect();
     args.sort_by_key(|a| a.kernarg_offset);
     let mut ja: Vec<String> = Vec::new();
@@ -180,7 +208,7 @@ pub fn info_json_src(f: &Function, spec: &[(String, u32, SpecValue)], derived: &
 \"block\":[{},1,1],\"lds_bytes\":{},\"vgpr\":{},\"agpr\":{},\"sgpr\":{},\"scratch_bytes\":{},\"kernarg_size\":{},\"kernarg_align\":8,\"args\":[{}],\
 \"contract\":{{\"grid\":[{}],\"ka_is\":[{}],\"ka_range\":[{}],\"ka_set\":[{}],\"ka_pow2\":[{}],\"tensors\":[{}],\"syms\":[{}]}}}}",
         esc(source),
-        amdgpu_codegen::target::T.name,
+        esc(arch),
         esc(VERSION),
         esc(GIT),
         compiler_hash(backend),

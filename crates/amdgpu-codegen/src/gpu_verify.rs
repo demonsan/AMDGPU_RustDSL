@@ -2177,7 +2177,7 @@ impl<'a> An<'a> {
 
     fn check_lds(&mut self, what: &str, addr: &Itv, size: i128) {
         // AMDC_GV_LDS_TRACE=1: every LDS access (statement, kind, address interval, size, address shape) for deriving a lift's tile map
-        if std::env::var("AMDC_GV_LDS_TRACE").is_ok() && self.rep.quiet == 0 {
+        if crate::env_flags::get(|f| f.gv_lds_trace, || std::env::var_os("AMDC_GV_LDS_TRACE").is_some()) && self.rep.quiet == 0 {
             let sh = self.cur_addr.map(|(o, k)| format!("{} + {k}", self.shape(&o, 6))).unwrap_or_default();
             eprintln!("LDS stmt {} | {what} | addr {} | size {size} | {sh}", self.idx, addr.show());
         }
@@ -4714,10 +4714,12 @@ pub fn mode_from_env() -> Mode {
 
 /// Full analysis of a kernel (compiles it to the final MIR first).
 pub fn analyse(f: &Function) -> Result<Report, String> {
-    let (m, a) = crate::compile_mir_alloc(f)?;
-    let mut rep = verify_ir(f);
-    rep.merge(verify_mir(f, &m, &a));
-    Ok(rep)
+    crate::env_flags::scope(|| {
+        let (m, a) = crate::compile_mir_alloc(f)?;
+        let mut rep = verify_ir(f);
+        rep.merge(verify_mir(f, &m, &a));
+        Ok(rep)
+    })
 }
 
 /// Called by `compile_with` on the final MIR.
@@ -5244,6 +5246,7 @@ fn subst_sym(p: &Poly, s: &Sym, q: &Poly) -> Option<Poly> {
     Some(out)
 }
 
+#[inline]
 fn dbg_pow2() -> bool {
-    std::env::var("AMDC_GW_DEBUG").map_or(false, |v| !v.is_empty())
+    crate::env_flags::get(|f| f.gw_debug, || std::env::var("AMDC_GW_DEBUG").map_or(false, |v| !v.is_empty()))
 }

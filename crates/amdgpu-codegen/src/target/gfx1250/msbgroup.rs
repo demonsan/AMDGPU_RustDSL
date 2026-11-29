@@ -134,7 +134,8 @@ pub fn group(m: &mut MFunction, a: &Alloc) -> (usize, usize) {
                 preds[j].push(f);
             }
             if fence[j] {
-                preds[j].extend(0..j);
+                let start = last_fence.map_or(0, |f| f + 1);
+                preds[j].extend(start..j);
                 last_fence = Some(j);
             }
         }

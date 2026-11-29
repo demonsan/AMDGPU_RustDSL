@@ -45,9 +45,10 @@ struct Row {
     ra_ms: f64,
 }
 
-/// `amdc compile-batch [--jobs N] [--names a,b,c] [--no-verify] [--assemble] [--assemble-inproc] [--repeat R] [--time] [--asm-dir DIR]`
+/// `amdc compile-batch [--jobs N] [--target gfx950|gfx1250] [--names a,b,c] [--no-verify] [--assemble] [--assemble-inproc] [--repeat R] [--time] [--asm-dir DIR]`
 pub fn compile_batch(args: &[String]) -> ExitCode {
     let opt = |name: &str| args.windows(2).find(|w| w[0] == name).map(|w| w[1].clone());
+    let target = opt("--target").unwrap_or_else(|| "gfx950".to_string());
     let jobs = opt("--jobs").and_then(|v| v.parse::<usize>().ok()).unwrap_or(1).max(1);
     let repeat = opt("--repeat").and_then(|v| v.parse::<usize>().ok()).unwrap_or(1).max(1);
     let verify = !args.iter().any(|a| a == "--no-verify");
@@ -55,8 +56,16 @@ pub fn compile_batch(args: &[String]) -> ExitCode {
     let show_phases = args.iter().any(|a| a == "--time");
     let inproc = args.iter().any(|a| a == "--assemble-inproc");
     let asm_dir = opt("--asm-dir");
+    if let Some(d) = &asm_dir {
+        let _ = std::fs::create_dir_all(d);
+    }
     let mut names: Vec<String> = match opt("--names") {
         Some(l) => l.split(',').filter(|s| !s.is_empty()).map(|s| s.to_string()).collect(),
+        None if target == "gfx1250" => {
+            let mut v: Vec<String> = amdgpu_kernels::probes::g1250_gemm_dispatch::shipped_kernel_names().iter().map(|s| s.to_string()).collect();
+            v.extend(["mla_g1250_qh16_ws", "mla_g1250_qh16_ws2", "mla_g1250_qh16_ws4"].iter().map(|s| s.to_string()));
+            v
+        }
         None => amdgpu_kernels::reachable::manifest_names().into_iter().collect(),
     };
     let base = names.clone();
@@ -66,6 +75,7 @@ pub fn compile_batch(args: &[String]) -> ExitCode {
     let next = AtomicUsize::new(0);
     let rows: Mutex<Vec<Row>> = Mutex::new(Vec::with_capacity(names.len()));
     let phases: Mutex<Vec<Entry>> = Mutex::new(Vec::new());
+    let target_s = target.as_str();
     let wall = Instant::now();
     std::thread::scope(|sc| {
         for _ in 0..jobs {
@@ -84,7 +94,11 @@ pub fn compile_batch(args: &[String]) -> ExitCode {
                         continue;
                     };
                     let t = Instant::now();
-                    let res = compile_with_options(&f, &OwnTail, &CompileOptions { verify });
+                    let res = if target_s == "gfx950" {
+                        compile_with_options(&f, &OwnTail, &CompileOptions { verify })
+                    } else {
+                        amdgpu_codegen::compile_target_with_options(&f, target_s, "own", &CompileOptions { verify })
+                    };
                     let compile = t.elapsed();
                     let (ok, lines, asm_t) = match &res {
                         Ok(c) => {
@@ -93,10 +107,10 @@ pub fn compile_batch(args: &[String]) -> ExitCode {
                             }
                             if inproc {
                                 let t = Instant::now();
-                                let r = amdgpu_target::gfx950_co::assemble(&c.asm);
+                                let r = crate::jit::assemble_inproc(target_s, &c.asm);
                                 timing::add("assemble-inproc", t.elapsed());
                                 if r.is_err() {
-                                    eprintln!("error: {k}: in-process assemble failed");
+                                    eprintln!("error: {k}: in-process assemble failed: {:?}", r.err());
                                 }
                             }
                             let a = if assemble {
@@ -207,13 +221,45 @@ pub fn ladder_hints(args: &[String]) -> ExitCode {
             });
         }
     });
+    let mut g1250_names: Vec<String> = amdgpu_kernels::probes::g1250_gemm_dispatch::shipped_kernel_names().iter().map(|s| s.to_string()).collect();
+    g1250_names.extend(["mla_g1250_qh16_ws", "mla_g1250_qh16_ws2", "mla_g1250_qh16_ws4"].iter().map(|s| s.to_string()));
+    let next_g = AtomicUsize::new(0);
+    let no_pre: Mutex<Vec<String>> = Mutex::new(Vec::new());
+    let nv = CompileOptions { verify: false };
+    std::thread::scope(|sc| {
+        for _ in 0..jobs {
+            sc.spawn(|| loop {
+                let i = next_g.fetch_add(1, Ordering::Relaxed);
+                let Some(k) = g1250_names.get(i) else { break };
+                let Some(mut f) = amdgpu_kernels::registry::kernel_by_name_raw(k) else { continue };
+                f.ladder_hint = None;
+                f.preload_hint = None;
+                let default_pre = if f.exact || f.kd.iter().any(|(n, _)| n == "user_sgpr_kernarg_preload_length") { 0 } else { f.kernarg_size.div_ceil(4).min(16) };
+                if amdgpu_codegen::compile_target_with_options(&f, "gfx1250", "own", &nv).is_ok() {
+                    let (o, r) = amdgpu_codegen::last_rung();
+                    if (o, r) != (0, 0) {
+                        rows.lock().unwrap().push((k.clone(), o, r));
+                    }
+                    if default_pre > 0 && amdgpu_codegen::target::gfx1250::last_preload() == 0 {
+                        no_pre.lock().unwrap().push(k.clone());
+                    }
+                }
+            });
+        }
+    });
     let mut rows = rows.into_inner().unwrap();
     rows.sort();
+    let mut no_pre = no_pre.into_inner().unwrap();
+    no_pre.sort();
     let mut src = String::from("//! GENERATED by `amdc ladder-hints --out crates/amdgpu-kernels/src/ladder_hints.rs` (tools/regen_ladder_hints.sh): the first retry-ladder rung each kernel compiles at, for the kernels that do not compile\n//! at the first one (docs/compile-time.md). Skipping the rungs before it only skips attempts that run out of registers, so the output is the one of the unhinted compile (tests/ladder_hints.rs checks it).\n\n/// (kernel, outer rung, inner rung).\npub static HINTS: &[(&str, u8, u8)] = &[\n");
     for (k, o, r) in &rows {
         src.push_str(&format!("    ({k:?}, {o}, {r}),\n"));
     }
-    src.push_str("];\n\npub fn lookup(name: &str) -> Option<(u8, u8)> {\n    HINTS.iter().find(|h| h.0 == name).map(|h| (h.1, h.2))\n}\n");
+    src.push_str("];\n\npub fn lookup(name: &str) -> Option<(u8, u8)> {\n    HINTS.iter().find(|h| h.0 == name).map(|h| (h.1, h.2))\n}\n\n/// Shipped gfx1250 kernels whose `PRELOAD > 0` attempt runs out of SGPRs (`preload_hint = Some(0)`).\npub static G1250_NO_PRELOAD: &[&str] = &[\n");
+    for k in &no_pre {
+        src.push_str(&format!("    {k:?},\n"));
+    }
+    src.push_str("];\n\npub fn lookup_g1250_preload(name: &str) -> Option<u32> {\n    if G1250_NO_PRELOAD.contains(&name) { Some(0) } else { None }\n}\n");
     match opt("--out") {
         Some(p) => match std::fs::write(&p, src) {
             Ok(()) => {
@@ -305,17 +351,18 @@ pub fn clang_co(asm: &str, tag: &str) -> Result<Vec<u8>, String> {
     bytes.map_err(|e| e.to_string())
 }
 
-/// `amdc assemble-co <file.s> --out <file.co>`
+/// `amdc assemble-co <file.s> --out <file.co> [--target gfx950|gfx1250|auto]`
 pub fn assemble_co_cmd(args: &[String]) -> ExitCode {
     let (Some(src), Some(out)) = (args.get(1), args.windows(2).find(|w| w[0] == "--out").map(|w| w[1].clone())) else {
-        eprintln!("usage: amdc assemble-co <file.s> --out <file.co>");
+        eprintln!("usage: amdc assemble-co <file.s> --out <file.co> [--target gfx950|gfx1250|auto]");
         return ExitCode::from(2);
     };
+    let tgt = args.windows(2).find(|w| w[0] == "--target").map(|w| w[1].as_str()).unwrap_or("auto");
     let Ok(text) = std::fs::read_to_string(src) else {
         eprintln!("cannot read {src}");
         return ExitCode::from(2);
     };
-    match amdgpu_target::gfx950_co::assemble(&text) {
+    match crate::jit::assemble_inproc(tgt, &text) {
         Ok(b) => match std::fs::write(&out, b) {
             Ok(()) => ExitCode::SUCCESS,
             Err(e) => {

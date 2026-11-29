@@ -31,14 +31,71 @@ use crate::mir::*;
 //                `v_cmp_ne`, and the dead materialisation is removed.
 thread_local! {
     static OVERRIDE: std::cell::RefCell<Option<Vec<String>>> = const { std::cell::RefCell::new(None) };
+    /// Fast bitset for `OVERRIDE` (`u32::MAX` = `OVERRIDE` is `None`, use default `dce | cmpfold`).
+    static OVERRIDE_BITS: std::cell::Cell<u32> = const { std::cell::Cell::new(u32::MAX) };
+}
+
+#[inline]
+fn opt_bit(name: &str) -> u32 {
+    match name {
+        "dce" => 1 << 0,
+        "cmpfold" => 1 << 1,
+        "imm" => 1 << 2,
+        "sgpr" => 1 << 3,
+        "sgpr2" => 1 << 4,
+        "shl" => 1 << 5,
+        "mulshl" => 1 << 6,
+        "scalarize" => 1 << 7,
+        "scalarize2" => 1 << 8,
+        "waveuni" => 1 << 9,
+        "addrfold" => 1 << 10,
+        "saddr" => 1 << 11,
+        "edgepad" => 1 << 12,
+        "salu32" => 1 << 13,
+        "cmpneg" => 1 << 14,
+        "phicoalesce" => 1 << 15,
+        "zeroc" => 1 << 16,
+        "lanetuples" => 1 << 17,
+        "ifskip" => 1 << 18,
+        "tdmsel" => 1 << 19,
+        "zeroinit" => 1 << 20,
+        "racompact" => 1 << 21,
+        "ralru" => 1 << 22,
+        "msbgroup" => 1 << 23,
+        "mode2" => 1 << 24,
+        "cfclean" => 1 << 25,
+        "wcse" => 1 << 26,
+        "remat1" => 1 << 27,
+        "remat2" => 1 << 28,
+        "remat3" => 1 << 29,
+        "remat4" => 1 << 30,
+        _ => 0,
+    }
+}
+
+struct OptsGuard {
+    prev: Option<Vec<String>>,
+    prev_b: u32,
+}
+
+impl Drop for OptsGuard {
+    fn drop(&mut self) {
+        let prev = self.prev.take();
+        OVERRIDE.with(|o| *o.borrow_mut() = prev);
+        OVERRIDE_BITS.with(|c| c.set(self.prev_b));
+    }
 }
 
 /// Run `f` with the lowering options forced to `opts` on this thread (tests; the environment is not consulted).
 pub fn with_opts<R>(opts: &[&str], f: impl FnOnce() -> R) -> R {
-    OVERRIDE.with(|o| *o.borrow_mut() = Some(opts.iter().map(|s| s.to_string()).collect()));
-    let r = f();
-    OVERRIDE.with(|o| *o.borrow_mut() = None);
-    r
+    let mut bits = 0u32;
+    for s in opts {
+        bits |= opt_bit(s);
+    }
+    let prev_b = OVERRIDE_BITS.with(|c| c.replace(bits));
+    let prev = OVERRIDE.with(|o| o.borrow_mut().replace(opts.iter().map(|s| s.to_string()).collect()));
+    let _g = OptsGuard { prev, prev_b };
+    f()
 }
 
 /// The lowering options in effect on this thread (override, environment or default).
@@ -61,29 +118,38 @@ pub fn lower_with_extra(f: &Function, extra: &[&str]) -> Result<MFunction, Strin
 /// `x` is a single-use load (or a `frag_cat` of loads) of the current block writes the variable's registers in place (the copy at the
 /// loop back edge disappears) when nothing reads or writes the variable after the first of those loads - the existing in-place reload
 /// check, extended from V4 / V8 fragments.
+#[inline]
 pub fn phi_coalesce() -> bool {
-    opt_on("phicoalesce") || std::env::var("AMDC_PHI_COALESCE").map_or(false, |v| v == "1")
+    opt_on("phicoalesce") || crate::env_flags::get(|f| f.phi_coalesce, || std::env::var("AMDC_PHI_COALESCE").map_or(false, |v| v == "1"))
 }
 
 /// `zeroc` (opt-in: the lowering token, or AMDC_ZERO_C=1): a WMMA whose accumulator operand C is a VARIABLE last set - in the same
 /// straight-line code, no control flow between - to the zero fragment uses the zero-C form (`src2` = inline 0) instead of reading the
 /// variable's registers; the zeroing copies then die when nothing else reads the variable before it is set again (DCE removes them).
 /// (A zero fragment VALUE as C always uses the zero-C form.)
+#[inline]
 pub fn zero_c() -> bool {
-    opt_on("zeroc") || std::env::var("AMDC_ZERO_C").map_or(false, |v| v == "1")
+    opt_on("zeroc") || crate::env_flags::get(|f| f.zero_c, || std::env::var("AMDC_ZERO_C").map_or(false, |v| v == "1"))
 }
 
 /// Lane tuples (`lanes.rs`) for this lowering: an exact kernel whose register assignment is released, or the `lanetuples` token.
+#[inline]
 fn lane_tuples_on(exact: bool) -> bool {
-    std::env::var("AMDC_LANES_OFF").is_err() && (opt_on("lanetuples") || (exact && crate::exact::release::released(crate::exact::release::REGS)))
+    !crate::env_flags::get(|f| f.lanes_off, || std::env::var_os("AMDC_LANES_OFF").is_some())
+        && (opt_on("lanetuples") || (exact && crate::exact::release::released(crate::exact::release::REGS)))
 }
 
+#[inline]
 pub fn opt_on(name: &str) -> bool {
-    if let Some(v) = OVERRIDE.with(|o| o.borrow().clone()) {
-        return v.iter().any(|x| x == name);
+    let bits = OVERRIDE_BITS.with(|c| c.get());
+    if bits == u32::MAX {
+        return name == "dce" || name == "cmpfold";
     }
-    // default: the optimisations measured to help (value-preserving, bit-exact on all shapes)
-    name == "dce" || name == "cmpfold"
+    let b = opt_bit(name);
+    if b != 0 {
+        return (bits & b) != 0;
+    }
+    OVERRIDE.with(|o| o.borrow().as_ref().map_or(false, |v| v.iter().any(|x| x == name)))
 }
 
 /// Is `bits` an in-line constant of the ISA (integers -16..64 and the f32 constants 0, +-0.5, +-1, +-2, +-4, 1/(2pi))?
@@ -274,7 +340,7 @@ pub fn lower(f: &Function) -> Result<MFunction, String> {
         check_undef_var_reads(&m, &undef_vars)?;
     }
     for p in CLEANUP {
-        (p.run)(&mut m)?;
+        crate::timing::time(p.info.name, || (p.run)(&mut m))?;
     }
     Ok(m)
 }
@@ -790,6 +856,53 @@ fn batch_kernarg_loads(m: &mut MFunction) {
     m.blocks[0].insts = out;
 }
 
+#[derive(Default, Clone)]
+struct ValMap {
+    map: crate::fxhash::FxMap<ValueId, VReg>,
+    rc: Vec<u32>,
+}
+
+impl ValMap {
+    fn new() -> Self {
+        Self::default()
+    }
+    #[inline]
+    fn get(&self, k: &ValueId) -> Option<&VReg> {
+        self.map.get(k)
+    }
+    #[inline]
+    fn insert(&mut self, k: ValueId, v: VReg) -> Option<VReg> {
+        let prev = self.map.insert(k, v);
+        if let Some(old) = prev {
+            if let Some(c) = self.rc.get_mut(old as usize) {
+                *c = c.saturating_sub(1);
+            }
+        }
+        let idx = v as usize;
+        if idx >= self.rc.len() {
+            self.rc.resize((idx + 1).next_power_of_two().max(64), 0);
+        }
+        self.rc[idx] += 1;
+        prev
+    }
+    #[inline]
+    fn rc_of(&self, r: VReg) -> u32 {
+        self.rc.get(r as usize).copied().unwrap_or(0)
+    }
+    #[inline]
+    fn iter(&self) -> std::collections::hash_map::Iter<'_, ValueId, VReg> {
+        self.map.iter()
+    }
+}
+
+impl std::ops::Index<&ValueId> for ValMap {
+    type Output = VReg;
+    #[inline]
+    fn index(&self, k: &ValueId) -> &VReg {
+        &self.map[k]
+    }
+}
+
 struct Lowerer {
     /// diagnostics: the value being lowered (MInst::origin)
     cur_origin: u32,
@@ -826,7 +939,7 @@ struct Lowerer {
     /// exact mode: compares read only by a `NotI1` held in the same lane-mask register (the author's negated compare, e.g. v_cmp_nge)
     neg_folded: HashSet<ValueId>,
     mir: MFunction,
-    val: HashMap<ValueId, VReg>,
+    val: ValMap,
     /// Values that were converted from a scalar register into a vector one.
     converted: HashMap<ValueId, VReg>,
     vars: Vec<VReg>,
@@ -954,6 +1067,8 @@ impl Lowerer {
             }
         }
 
+        let (dsl_uniform, dsl_uniform_vars) = amdgpu_dsl::uniform_values(f);
+
         Lowerer {
             cur_origin: u32::MAX,
             exact: f.exact,
@@ -978,7 +1093,7 @@ impl Lowerer {
                 0
             },
             mir,
-            val: HashMap::new(),
+            val: ValMap::new(),
             converted: HashMap::new(),
             vars: Vec::new(),
             consts: HashMap::new(),
@@ -1009,8 +1124,8 @@ impl Lowerer {
             alias_cache: HashMap::new(),
             view_copy: amdgpu_dsl::facts::stale_view_roots(f),
             read_values: f.stmts().iter().flat_map(amdgpu_dsl::facts::stmt_value_uses).collect(),
-            dsl_uniform: amdgpu_dsl::uniform_values(f).0,
-            dsl_uniform_vars: amdgpu_dsl::uniform_values(f).1,
+            dsl_uniform,
+            dsl_uniform_vars,
             read_counts: {
                 let mut c: HashMap<ValueId, usize> = HashMap::new();
                 for s in f.stmts() {
@@ -1177,7 +1292,7 @@ impl Lowerer {
     /// write) and read by no instruction so far. In-flight bookkeeping (pending loads) follows the new register.
     /// Does `r` belong to exactly one value, with no cache, view, lazy form or variable sharing it (so it may be overwritten in place)?
     fn vreg_exclusive(&self, r: VReg) -> bool {
-        !(self.val.values().filter(|x| **x == r).count() != 1
+        !(self.val.rc_of(r) != 1
             || self.converted.values().any(|x| *x == r)
             || self.consts.values().any(|x| *x == r)
             || self.rfl_cache.values().any(|x| *x == r)
@@ -1583,7 +1698,7 @@ impl Lowerer {
     /// directly - no copy, and no wait at the definition (the use-based wait accounting follows the new register, also across the loop
     /// back-edge). Legal only when nothing reads or writes the variable after the first of those loads.
     fn coalesce_why(&self, v: ValueId, why: &str) {
-        if std::env::var("AMDC_COALESCE_DEBUG").map_or(false, |v| !v.is_empty()) {
+        if crate::env_flags::get(|f| f.coalesce_debug, || std::env::var("AMDC_COALESCE_DEBUG").map_or(false, |v| !v.is_empty())) {
             eprintln!("in-place reload of v{v} refused (check {why})");
         }
     }
@@ -1594,7 +1709,7 @@ impl Lowerer {
         if cls != self.mir.vreg_class(dst) || self.mir.alias.contains_key(&d) || self.mir.alias.contains_key(&dst) {
             { self.coalesce_why(v, "1"); return false; }
         }
-        if self.val.values().filter(|x| **x == d).count() != 1 {
+        if self.val.rc_of(d) != 1 {
             { self.coalesce_why(v, "2"); return false; }
         }
         let insts = &self.mir.blocks[self.cur].insts;
@@ -3801,7 +3916,7 @@ impl Lowerer {
                     if self.exact
                         && crate::exact::release::released(crate::exact::release::WAITS)
                         && !protocol_wait(f, self.cur_stmt as usize - 1)
-                        && !(matches!(st, Stmt::WaitCounter { .. }) && std::env::var("AMDC_KEEP_AUTHOR_CTR").map_or(false, |v| v == "1")) => {}
+                        && !(matches!(st, Stmt::WaitCounter { .. }) && crate::env_flags::get(|f| f.keep_author_ctr, || std::env::var("AMDC_KEEP_AUTHOR_CTR").map_or(false, |v| v == "1"))) => {}
                 // (the author's scheduling mode stays the kernel's: mode 2 through the compiler's own mode-2 plan and its prologue write)
                 Stmt::SetSchedMode { mode } if self.exact && crate::exact::release::released(crate::exact::release::WAITS) => {
                     // the author's mode write stays where the author put it (an exact kernel has no compiler prologue); the compiler's

@@ -1515,15 +1515,95 @@ fn main() -> ExitCode {
                 usage();
                 return ExitCode::from(2);
             };
-            // `--target <name>` other than gfx950: that target's pipeline (docs/gfx1250-plan.md); gfx950 keeps the paths below unchanged
             let target = args.windows(2).find(|w| w[0] == "--target").map(|w| w[1].clone()).or_else(|| args.iter().find_map(|a| a.strip_prefix("--target=").map(|s| s.to_string())));
+            // the JIT request (`--co` and `--info`): one compile, the certificate (cached, concurrent), assembly, code object and info JSON: `amdc::jitc`, the code `amdc serve` runs too
+            if args.iter().any(|a| a == "--co") && args.iter().any(|a| a == "--info") && !args.iter().any(|a| a == "--time" || a == "--json" || a == "--mir-out") {
+                let val = |flag: &str| args.windows(2).find(|w| w[0] == flag).map(|w| w[1].clone());
+                let spec = match spec_bindings(&args) {
+                    Ok(s) => s,
+                    Err(e) => {
+                        eprintln!("{e}");
+                        return ExitCode::from(2);
+                    }
+                };
+                let req = amdc::jitc::Req {
+                    kernel: name.clone(),
+                    target: target.unwrap_or_default(),
+                    spec,
+                    backend: val("--backend").or_else(|| env::var("AMDC_BACKEND").ok().filter(|v| !v.is_empty())).or_else(|| args.iter().find_map(|a| a.strip_prefix("--backend=").map(|s| s.to_string()))).unwrap_or_else(|| "auto".into()),
+                    out_s: val("--out"),
+                    co: val("--co"),
+                    info: val("--info"),
+                    from_ir: from_ir_path(&args),
+                    cert_cache: val("--cert-cache"),
+                    template_dir: val("--template-dir"),
+                    no_verify: args.iter().any(|a| a == "--no-verify"),
+                };
+                let r = amdc::jitc::compile_request(&req);
+                eprint!("{}", r.msg);
+                return ExitCode::from(r.code);
+            }
+            // `--target <name>` other than gfx950: that target's pipeline (docs/gfx1250-plan.md); gfx950 keeps the paths below unchanged
             if let Some(tn) = target.filter(|t| t != "gfx950") {
-                let (f, _spec) = match kernel_spec(name, &args) {
+                let want_time = args.iter().any(|a| a == "--time");
+                let no_verify = args.iter().any(|a| a == "--no-verify");
+                let co_path = args.windows(2).find(|w| w[0] == "--co").map(|w| w[1].clone());
+                let info_path = args.windows(2).find(|w| w[0] == "--info").map(|w| w[1].clone());
+                if want_time {
+                    amdgpu_codegen::timing::enable(true);
+                }
+                let t_build = std::time::Instant::now();
+                let (f, spec) = match kernel_spec(name, &args) {
                     Ok(x) => x,
                     Err(c) => return c,
                 };
-                let be = args.windows(2).find(|w| w[0] == "--backend").map(|w| w[1].clone()).unwrap_or_else(|| "own".into());
-                return match amdgpu_codegen::compile_target_with(&f, &tn, &be) {
+                let build_d = t_build.elapsed();
+                let be = args.windows(2).find(|w| w[0] == "--backend").map(|w| w[1].clone()).or_else(|| args.iter().find_map(|a| a.strip_prefix("--backend=").map(|s| s.to_string()))).unwrap_or_else(|| "own".into());
+                let t_compile = std::time::Instant::now();
+                let res = amdgpu_codegen::compile_target_with_options(&f, &tn, &be, &amdgpu_codegen::CompileOptions { verify: !no_verify });
+                let compile_d = t_compile.elapsed();
+                let inproc = if want_time || co_path.is_some() {
+                    res.as_ref().ok().map(|c| {
+                        let t = std::time::Instant::now();
+                        let r = amdc::jit::assemble_inproc(&tn, &c.asm);
+                        (t.elapsed(), r)
+                    })
+                } else {
+                    None
+                };
+                if want_time {
+                    if let Some((d, _)) = &inproc {
+                        amdgpu_codegen::timing::add("assemble-inproc", *d);
+                    }
+                    let ents = amdgpu_codegen::timing::take();
+                    batch::emit_report(&f.name, build_d, compile_d, res.as_ref().ok().map(|c| c.asm.as_str()), false, ents);
+                }
+                if let (Some(ip), Ok(c)) = (&info_path, &res) {
+                    let source = match from_ir_path(&args).and_then(|p| fs::read_to_string(p).ok()) {
+                        Some(t) => format!("ir:{}", amdc::jit::fnv_hex(&t)),
+                        None => "registry".to_string(),
+                    };
+                    let j = amdc::jit::info_json_arch(&f, &spec.0, &spec.1, &be, &tn, amdc::jit::resources(&c.asm), &source);
+                    if let Err(e) = fs::write(ip, j) {
+                        eprintln!("cannot write {ip}: {e}");
+                        return ExitCode::from(1);
+                    }
+                }
+                if let (Some(cp), Some((_, r))) = (&co_path, &inproc) {
+                    match r {
+                        Ok(b) => {
+                            if let Err(e) = fs::write(cp, b) {
+                                eprintln!("cannot write {cp}: {e}");
+                                return ExitCode::from(1);
+                            }
+                        }
+                        Err(e) => {
+                            eprintln!("note: in-process assembler cannot encode this kernel ({e}); use the external assembler");
+                            return ExitCode::from(3);
+                        }
+                    }
+                }
+                return match res {
                     Ok(c) => {
                         match args.windows(2).find(|w| w[0] == "--out").map(|w| w[1].clone()) {
                             Some(p) => {
@@ -1542,32 +1622,6 @@ fn main() -> ExitCode {
                         ExitCode::from(1)
                     }
                 };
-            }
-            // the JIT request (`--co` and `--info`): one compile, the certificate (cached, concurrent), assembly, code object and info JSON: `amdc::jitc`, the code `amdc serve` runs too
-            if args.iter().any(|a| a == "--co") && args.iter().any(|a| a == "--info") && !args.iter().any(|a| a == "--time" || a == "--json" || a == "--mir-out") {
-                let val = |flag: &str| args.windows(2).find(|w| w[0] == flag).map(|w| w[1].clone());
-                let spec = match spec_bindings(&args) {
-                    Ok(s) => s,
-                    Err(e) => {
-                        eprintln!("{e}");
-                        return ExitCode::from(2);
-                    }
-                };
-                let req = amdc::jitc::Req {
-                    kernel: name.clone(),
-                    spec,
-                    backend: val("--backend").or_else(|| env::var("AMDC_BACKEND").ok().filter(|v| !v.is_empty())).or_else(|| args.iter().find_map(|a| a.strip_prefix("--backend=").map(|s| s.to_string()))).unwrap_or_else(|| "auto".into()),
-                    out_s: val("--out"),
-                    co: val("--co"),
-                    info: val("--info"),
-                    from_ir: from_ir_path(&args),
-                    cert_cache: val("--cert-cache"),
-                    template_dir: val("--template-dir"),
-                    no_verify: args.iter().any(|a| a == "--no-verify"),
-                };
-                let r = amdc::jitc::compile_request(&req);
-                eprint!("{}", r.msg);
-                return ExitCode::from(r.code);
             }
             // --time: per-phase timing of this compile (amdgpu_codegen::timing; stderr), --assemble: also run the external clang assembler and time it
             let want_time = args.iter().any(|a| a == "--time");

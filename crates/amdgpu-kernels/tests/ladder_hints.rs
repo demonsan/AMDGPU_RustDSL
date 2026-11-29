@@ -24,3 +24,19 @@ fn a_hinted_compile_has_the_asm_of_the_unhinted_one() {
         assert_eq!(amdgpu_codegen::compile(&a).unwrap().asm, amdgpu_codegen::compile(&b).unwrap().asm, "{name}");
     }
 }
+
+#[test]
+fn every_g1250_no_preload_hint_is_output_neutral() {
+    let nv = amdgpu_codegen::CompileOptions { verify: false };
+    for &name in ladder_hints::G1250_NO_PRELOAD {
+        let mut a = registry::kernel_by_name_raw(name).unwrap_or_else(|| panic!("hinted kernel `{name}` is not registered"));
+        a.ladder_hint = None;
+        a.preload_hint = None;
+        let ca = amdgpu_codegen::compile_target_with_options(&a, "gfx1250", "own", &nv).unwrap_or_else(|e| panic!("{name}: {e}"));
+        assert_eq!(amdgpu_codegen::target::gfx1250::last_preload(), 0, "{name}: stale preload_hint (now succeeds with PRELOAD > 0)");
+        let b = registry::kernel_by_name(name).unwrap();
+        assert_eq!(b.preload_hint, Some(0));
+        let cb = amdgpu_codegen::compile_target_with_options(&b, "gfx1250", "own", &nv).unwrap();
+        assert_eq!(ca.asm, cb.asm, "{name}: hinted vs unhinted asm differs");
+    }
+}

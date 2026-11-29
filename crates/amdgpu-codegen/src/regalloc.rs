@@ -178,7 +178,7 @@ fn low_window_values(m: &MFunction) -> std::collections::HashSet<VReg> {
             }
             // (experiment, AMDC_DS_STORE_LOW=1: DS-store address and data in v0..v255. Not needed: the shipped gfx1250 GEMMs store with
             // address and data in different windows and are bit-exact, so the hardware applies separate MSBs as LLVM's table says)
-            if std::env::var("AMDC_DS_STORE_LOW").is_ok() && { let mn = crate::op_attrs::attrs(i.op).mnemonic; mn.starts_with("ds_store") || mn.starts_with("ds_write") } {
+            if crate::env_flags::get(|f| f.ds_store_low, || std::env::var_os("AMDC_DS_STORE_LOW").is_some()) && { let mn = crate::op_attrs::attrs(i.op).mnemonic; mn.starts_with("ds_store") || mn.starts_with("ds_write") } {
                 for r in i.srcs.iter().filter_map(|x| if let Src::Reg(r) = x { Some(*r) } else { None }) {
                     if m.vreg_class(r).is_vector() {
                         s.insert(root(r));
@@ -668,7 +668,7 @@ fn allocate_policy_once(m: &MFunction, policy: Policy) -> Result<Alloc, String> 
                     found = Some(b);
                 }
             }
-            let tp_lru = std::env::var("AMDC_TP_LRU").map_or(false, |v| v == "1") && lds_defs.contains(&r);
+            let tp_lru = crate::env_flags::get(|f| f.tp_lru, || std::env::var("AMDC_TP_LRU").map_or(false, |v| v == "1")) && lds_defs.contains(&r);
             if let (None, Some(&w), false) = (found, win_hint.get(&r), tp_lru) {
                 let (a0, a1) = ((256 * w).max(lo), (256 * w + 256).min(if low_only.contains(&r) { 256 } else { vgpr_count() }));
                 let mut i = a0.div_ceil(width) * width;

@@ -16,7 +16,44 @@
 use crate::mir::*;
 use crate::regalloc::Alloc;
 use crate::sched::effects::{effects, Fence, Space, SCC, VCC};
-use std::collections::HashSet;
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+struct RegBits([u64; 22]);
+
+impl Default for RegBits {
+    fn default() -> Self {
+        Self([0; 22])
+    }
+}
+
+impl RegBits {
+    #[inline]
+    fn set(&mut self, bit: usize) {
+        if bit < 22 * 64 {
+            self.0[bit >> 6] |= 1u64 << (bit & 63);
+        }
+    }
+    #[inline]
+    fn is_empty(&self) -> bool {
+        self.0.iter().all(|&w| w == 0)
+    }
+    #[inline]
+    fn hits(&self, o: &Self) -> bool {
+        let mut acc = 0u64;
+        for i in 0..22 {
+            acc |= self.0[i] & o.0[i];
+        }
+        acc != 0
+    }
+    #[inline]
+    fn or(&self, o: &Self) -> Self {
+        let mut out = [0u64; 22];
+        for i in 0..22 {
+            out[i] = self.0[i] | o.0[i];
+        }
+        Self(out)
+    }
+}
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Kind {
@@ -26,11 +63,11 @@ enum Kind {
     Km,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Copy, Debug)]
 struct Pending {
     kind: Kind,
     /// physical registers it reads after issue (address, data): XCNT
-    srcs: Vec<u32>,
+    srcs: RegBits,
     xlate: bool,
 }
 
@@ -68,13 +105,7 @@ fn join_queue(a: &[Pending], au: u8, b: &[Pending], bu: u8) -> (Vec<Pending>, u8
         .rev()
         .map(|i| {
             let (x, y) = (&a[a.len() - 1 - i], &b[b.len() - 1 - i]);
-            let mut srcs = x.srcs.clone();
-            for r in &y.srcs {
-                if !srcs.contains(r) {
-                    srcs.push(*r);
-                }
-            }
-            Pending { kind: x.kind, srcs, xlate: x.xlate || y.xlate }
+            Pending { kind: x.kind, srcs: x.srcs.or(&y.srcs), xlate: x.xlate || y.xlate }
         })
         .collect();
     (q, unk)
@@ -95,15 +126,14 @@ impl PartialEq for Pending {
 const LOAD_MAX: u32 = 63;
 const STORE_MAX: u32 = 63;
 const DS_MAX: u32 = 63;
-const KM_MAX: u32 = 31;
 const X_MAX: u32 = 63;
 
-/// Physical register keys: VGPR n -> n, AGPR -> 0x1_0000 + n, SGPR n -> 0x2_0000 + n, VCC / SCC.
-fn phys_keys(m: &MFunction, a: &Alloc, slots: &[u32]) -> Vec<u32> {
-    let mut out = Vec::new();
+/// Physical register keys: VGPR n -> n (0..1088), AGPR -> 1088..1216, SGPR n -> 1216..1407, VCC -> 1407.
+fn phys_keys(m: &MFunction, a: &Alloc, slots: &[u32]) -> RegBits {
+    let mut out = RegBits::default();
     for &s in slots {
         if s == VCC {
-            out.push(0x3_0000);
+            out.set(1407);
             continue;
         }
         if s == SCC {
@@ -111,8 +141,18 @@ fn phys_keys(m: &MFunction, a: &Alloc, slots: &[u32]) -> Vec<u32> {
         }
         let (t, off) = (s / 16, s % 16);
         let Some(&p) = a.phys.get(t as usize) else { continue };
+        if p == u32::MAX {
+            continue;
+        }
         let c = m.vreg_class(t);
-        out.push(if c.is_agpr() { 0x1_0000 + (p - AGPR_TAG) + off } else if c.is_scalar() { 0x2_0000 + p + off } else { p + off });
+        let bit = if c.is_agpr() {
+            1088 + ((p - AGPR_TAG) + off) as usize
+        } else if c.is_scalar() {
+            1216 + (p + off) as usize
+        } else {
+            (p + off) as usize
+        };
+        out.set(bit);
     }
     out
 }
@@ -139,7 +179,7 @@ fn bound(q: &[Pending], unk: u8, n: usize, k: Kind) -> u32 {
     let known = q.len().min(n);
     let mut c = q[q.len() - known..].iter().filter(|p| p.kind == k).count();
     // (`AMDC_WAIT_BOUND_OLD`: the old, too weak bound - only for A/B timing, never for code that runs in production)
-    if unknown && n > q.len() && std::env::var("AMDC_WAIT_BOUND_OLD").is_ok() {
+    if unknown && n > q.len() && crate::env_flags::get(|f| f.wait_bound_old, || std::env::var_os("AMDC_WAIT_BOUND_OLD").is_some()) {
         c += n - q.len();
     }
     c as u32
@@ -159,9 +199,19 @@ fn complete(q: &mut Vec<Pending>, k: Kind, keep: u32) {
     });
 }
 
+#[derive(Clone, Copy)]
+struct PreWait {
+    op: MOp,
+    imm: i64,
+    vm_lg: (Option<usize>, Option<usize>),
+    writes: RegBits,
+    srcs: RegBits,
+    mem_push: Option<(bool /* lg */, Kind, bool /* xlate */)>,
+}
+
 pub fn plan(m: &MFunction, a: &Alloc) -> Plan {
     // (`AMDC_WAIT_JOIN_OLD`: the former per-block entry - a block with several predecessors starts with everything unknown; A/B only)
-    let old = std::env::var("AMDC_WAIT_JOIN_OLD").is_ok();
+    let old = crate::env_flags::get(|f| f.wait_join_old, || std::env::var_os("AMDC_WAIT_JOIN_OLD").is_some());
     let nb = m.blocks.len();
     let idx: std::collections::HashMap<u32, usize> = m.blocks.iter().enumerate().map(|(i, b)| (b.label, i)).collect();
     let succs: Vec<Vec<usize>> = m
@@ -173,9 +223,43 @@ pub fn plan(m: &MFunction, a: &Alloc) -> Plan {
             Term::Endpgm => vec![],
         })
         .collect();
+    let xn = super::xnack();
+    let pre: Vec<Vec<PreWait>> = m
+        .blocks
+        .iter()
+        .map(|b| {
+            b.insts
+                .iter()
+                .map(|inst| {
+                    let e = effects(m, inst);
+                    let vm_lg = match e.fence {
+                        Fence::WaitVm(n) => (Some(n as usize), None),
+                        Fence::WaitLgkm(n) => (None, Some(n as usize)),
+                        Fence::WaitBoth(v, l) => (Some(v as usize), Some(l as usize)),
+                        _ => (None, None),
+                    };
+                    let writes = if xn { phys_keys(m, a, &e.writes) } else { RegBits::default() };
+                    let mut srcs = RegBits::default();
+                    let mem_push = if e.smem {
+                        if xn { srcs = phys_keys(m, a, &e.reads); }
+                        Some((true, Kind::Km, xn))
+                    } else if let Some(ma) = &e.mem {
+                        match ma.space {
+                            Space::Global => {
+                                if xn { srcs = phys_keys(m, a, &e.reads); }
+                                Some((false, if !e.writes.is_empty() { Kind::Load } else { Kind::Store }, xn))
+                            }
+                            Space::Lds => Some((true, Kind::Ds, false)),
+                        }
+                    } else {
+                        None
+                    };
+                    PreWait { op: inst.op, imm: inst.imm, vm_lg, writes, srcs, mem_push }
+                })
+                .collect()
+        })
+        .collect();
     let all = State { vm_unk: bit(Kind::Load) | bit(Kind::Store), lg_unk: bit(Kind::Ds) | bit(Kind::Km), ..Default::default() };
-    // the entry state of every block: the join of its predecessors' exit states over the whole control-flow graph (back edges and several
-    // entries included), to a fixpoint; the join only shrinks known suffixes and grows the unknown classes, so it terminates
     let mut entry: Vec<Option<State>> = vec![None; nb];
     if nb > 0 {
         entry[0] = Some(State::default());
@@ -197,16 +281,14 @@ pub fn plan(m: &MFunction, a: &Alloc) -> Plan {
                 _ => all.clone(),
             };
             entry[bi] = Some(st.clone());
-            let mut scratch = Plan::default();
-            outs[bi] = Some(run_block(m, a, bi, st, &mut scratch));
+            outs[bi] = Some(run_block(m, &pre, bi, st, None));
         }
     } else {
         for _round in 0..64 {
             let mut changed = false;
             for bi in 0..nb {
                 let Some(st) = entry[bi].clone() else { continue };
-                let mut scratch = Plan::default();
-                let out = run_block(m, a, bi, st, &mut scratch);
+                let out = run_block(m, &pre, bi, st, None);
                 for &s in &succs[bi] {
                     let new = match &entry[s] {
                         None => out.clone(),
@@ -222,7 +304,6 @@ pub fn plan(m: &MFunction, a: &Alloc) -> Plan {
                 break;
             }
             if _round == 63 {
-                // (no fixpoint: every block that has predecessors starts unknown - the conservative entry)
                 for (bi, e) in entry.iter_mut().enumerate() {
                     if bi > 0 {
                         *e = Some(all.clone());
@@ -234,34 +315,26 @@ pub fn plan(m: &MFunction, a: &Alloc) -> Plan {
     let mut plan = Plan::default();
     for bi in 0..nb {
         let st = entry[bi].clone().unwrap_or(all.clone());
-        run_block(m, a, bi, st, &mut plan);
+        run_block(m, &pre, bi, st, Some(&mut plan));
     }
     plan
 }
 
-/// One block's waits from its entry state (the plan's lines for it), and its exit state.
-fn run_block(m: &MFunction, a: &Alloc, bi: usize, st: State, plan: &mut Plan) -> State {
+/// One block's waits from its entry state (the plan's lines for it when `plan` is `Some`), and its exit state.
+fn run_block(m: &MFunction, pre: &[Vec<PreWait>], bi: usize, mut st: State, mut plan: Option<&mut Plan>) -> State {
     let b = &m.blocks[bi];
-    {
-        let mut st = st;
-        for (ii, inst) in b.insts.iter().enumerate() {
-            let e = effects(m, inst);
-            // the gfx950 waits -> split counters
-            let (vm, lg) = match e.fence {
-                Fence::WaitVm(n) => (Some(n as usize), None),
-                Fence::WaitLgkm(n) => (None, Some(n as usize)),
-                Fence::WaitBoth(v, l) => (Some(v as usize), Some(l as usize)),
-                _ => (None, None),
-            };
-            if matches!(inst.op, MOp::SWaitVm | MOp::SWaitLgkm | MOp::SWaitCnt) {
-                let mut lines = Vec::new();
-                if let Some(n) = vm {
-                    if st.vm.len() > n || st.vm_unk != 0 {
-                        let k = st.vm.len();
-                        let l = bound(&st.vm, st.vm_unk, n, Kind::Load).min(LOAD_MAX);
-                        let s = bound(&st.vm, st.vm_unk, n, Kind::Store).min(STORE_MAX);
+    let wdbg = plan.is_some() && crate::env_flags::get(|f| f.wait_debug, || std::env::var_os("AMDC_WAIT_DEBUG").is_some());
+    for (ii, pw) in pre[bi].iter().enumerate() {
+        let (vm, lg) = pw.vm_lg;
+        if matches!(pw.op, MOp::SWaitVm | MOp::SWaitLgkm | MOp::SWaitCnt) {
+            let mut lines = Vec::new();
+            if let Some(n) = vm {
+                if st.vm.len() > n || st.vm_unk != 0 {
+                    let k = st.vm.len();
+                    let l = bound(&st.vm, st.vm_unk, n, Kind::Load).min(LOAD_MAX);
+                    let s = bound(&st.vm, st.vm_unk, n, Kind::Store).min(STORE_MAX);
+                    if plan.is_some() {
                         let (ql, qs) = (st.vm.iter().filter(|p| p.kind == Kind::Load).count() as u32, st.vm.iter().filter(|p| p.kind == Kind::Store).count() as u32);
-                        // (a class the unknown older operations cannot have needs a wait only for its known operations)
                         let (ul, us) = (st.vm_unk & bit(Kind::Load) != 0, st.vm_unk & bit(Kind::Store) != 0);
                         if ul || ql > l {
                             lines.push(format!("s_wait_loadcnt {l:#x}"));
@@ -269,140 +342,130 @@ fn run_block(m: &MFunction, a: &Alloc, bi: usize, st: State, plan: &mut Plan) ->
                         if us || qs > s {
                             lines.push(format!("s_wait_storecnt {s:#x}"));
                         }
-                        complete(&mut st.vm, Kind::Load, l);
-                        complete(&mut st.vm, Kind::Store, s);
-                        // the unknown older operations are older than the youngest n: complete when n <= the known suffix (otherwise some of
-                        // them are among the youngest n and still pending)
-                        if n <= k {
-                            st.vm_unk = 0;
-                        }
+                    }
+                    complete(&mut st.vm, Kind::Load, l);
+                    complete(&mut st.vm, Kind::Store, s);
+                    if n <= k {
+                        st.vm_unk = 0;
                     }
                 }
-                if let Some(n) = lg {
-                    if st.lg.len() > n || st.lg_unk != 0 {
-                        let k = st.lg.len();
-                        let d = bound(&st.lg, st.lg_unk, n, Kind::Ds).min(DS_MAX);
+            }
+            if let Some(n) = lg {
+                if st.lg.len() > n || st.lg_unk != 0 {
+                    let k = st.lg.len();
+                    let d = bound(&st.lg, st.lg_unk, n, Kind::Ds).min(DS_MAX);
+                    if plan.is_some() {
                         let qd = st.lg.iter().filter(|p| p.kind == Kind::Ds).count() as u32;
                         let ud = st.lg_unk & bit(Kind::Ds) != 0;
                         if ud || qd > d {
                             lines.push(format!("s_wait_dscnt {d:#x}"));
                         }
-                        // scalar loads complete out of order: any among the older operations (known, or possibly among the unknown ones)
-                        // -> wait for all of them
-                        let older = st.lg.len().saturating_sub(n);
-                        let km_older = st.lg_unk & bit(Kind::Km) != 0 || st.lg[..older].iter().any(|p| p.kind == Kind::Km);
-                        if km_older {
+                    }
+                    let older = st.lg.len().saturating_sub(n);
+                    let km_older = st.lg_unk & bit(Kind::Km) != 0 || st.lg[..older].iter().any(|p| p.kind == Kind::Km);
+                    if km_older {
+                        if plan.is_some() {
                             lines.push("s_wait_kmcnt 0x0".to_string());
-                            st.lg.retain(|p| p.kind != Kind::Km);
-                            st.lg_unk &= !bit(Kind::Km);
                         }
-                        complete(&mut st.lg, Kind::Ds, d);
-                        if n <= k {
-                            st.lg_unk = 0;
-                        }
-                    }
-                }
-                if std::env::var("AMDC_WAIT_DEBUG").is_ok() {
-                    eprintln!("wait b{bi} i{ii}: gfx950 vm {vm:?} lgkm {lg:?} -> {lines:?}");
-                }
-                plan.replace.insert((bi, ii), lines);
-                continue;
-            }
-            // explicit split waits
-            if inst.op == MOp::SWaitCtr {
-                let (c, n) = ((inst.imm >> 8) as usize, (inst.imm & 0xff) as u32);
-                // (an explicit wait leaving at most n of a class: the unknown older ones of that class are done when the known ones of
-                // the class already number n or more)
-                let known = |q: &Vec<Pending>, k: Kind| q.iter().filter(|p| p.kind == k).count() as u32;
-                match c {
-                    0 => {
-                        if known(&st.vm, Kind::Load) >= n {
-                            st.vm_unk &= !bit(Kind::Load);
-                        }
-                        complete(&mut st.vm, Kind::Load, n)
-                    }
-                    1 => {
-                        if known(&st.vm, Kind::Store) >= n {
-                            st.vm_unk &= !bit(Kind::Store);
-                        }
-                        complete(&mut st.vm, Kind::Store, n)
-                    }
-                    2 => {
-                        if known(&st.lg, Kind::Ds) >= n {
-                            st.lg_unk &= !bit(Kind::Ds);
-                        }
-                        complete(&mut st.lg, Kind::Ds, n)
-                    }
-                    3 if n == 0 => {
                         st.lg.retain(|p| p.kind != Kind::Km);
                         st.lg_unk &= !bit(Kind::Km);
                     }
-                    _ => {}
+                    complete(&mut st.lg, Kind::Ds, d);
+                    if n <= k {
+                        st.lg_unk = 0;
+                    }
                 }
-                continue;
             }
-            // XCNT: an operation overwriting a register a pending memory operation still reads waits for its translation
-            let writes: HashSet<u32> = phys_keys(m, a, &e.writes).into_iter().collect();
-            if !writes.is_empty() {
-                let all: Vec<&Pending> = st.vm.iter().chain(st.lg.iter()).filter(|p| p.xlate).collect();
-                // the vector ones are in order (the queue order); a scalar one anywhere forces 0
-                let hit_vm = st.vm.iter().rposition(|p| p.xlate && p.srcs.iter().any(|r| writes.contains(r)));
-                let hit_km = st.lg.iter().any(|p| p.xlate && p.srcs.iter().any(|r| writes.contains(r)));
-                if hit_vm.is_some() || hit_km {
-                    let km_pending = st.lg.iter().any(|p| p.xlate);
-                    let x = match hit_vm {
-                        Some(i) if !hit_km && !km_pending => st.vm[i + 1..].iter().filter(|p| p.xlate).count() as u32,
-                        _ => 0,
+            if wdbg {
+                eprintln!("wait b{bi} i{ii}: gfx950 vm {vm:?} lgkm {lg:?} -> {lines:?}");
+            }
+            if let Some(pl) = plan.as_mut() {
+                pl.replace.insert((bi, ii), lines);
+            }
+            continue;
+        }
+        if pw.op == MOp::SWaitCtr {
+            let (c, n) = ((pw.imm >> 8) as usize, (pw.imm & 0xff) as u32);
+            let known = |q: &Vec<Pending>, k: Kind| q.iter().filter(|p| p.kind == k).count() as u32;
+            match c {
+                0 => {
+                    if known(&st.vm, Kind::Load) >= n {
+                        st.vm_unk &= !bit(Kind::Load);
                     }
-                    .min(X_MAX);
-                    let _ = all;
-                    plan.before.entry((bi, ii)).or_default().push(format!("s_wait_xcnt {x:#x}"));
-                    let mut keep = x;
-                    for p in st.vm.iter_mut().rev() {
-                        if p.xlate {
-                            if keep > 0 {
-                                keep -= 1;
-                            } else {
-                                p.xlate = false;
-                            }
-                        }
+                    complete(&mut st.vm, Kind::Load, n)
+                }
+                1 => {
+                    if known(&st.vm, Kind::Store) >= n {
+                        st.vm_unk &= !bit(Kind::Store);
                     }
-                    if x == 0 {
-                        for p in st.lg.iter_mut() {
+                    complete(&mut st.vm, Kind::Store, n)
+                }
+                2 => {
+                    if known(&st.lg, Kind::Ds) >= n {
+                        st.lg_unk &= !bit(Kind::Ds);
+                    }
+                    complete(&mut st.lg, Kind::Ds, n)
+                }
+                3 if n == 0 => {
+                    st.lg.retain(|p| p.kind != Kind::Km);
+                    st.lg_unk &= !bit(Kind::Km);
+                }
+                _ => {}
+            }
+            continue;
+        }
+        if !pw.writes.is_empty() {
+            let hit_vm = st.vm.iter().rposition(|p| p.xlate && p.srcs.hits(&pw.writes));
+            let hit_km = st.lg.iter().any(|p| p.xlate && p.srcs.hits(&pw.writes));
+            if hit_vm.is_some() || hit_km {
+                let km_pending = st.lg.iter().any(|p| p.xlate);
+                let x = match hit_vm {
+                    Some(i) if !hit_km && !km_pending => st.vm[i + 1..].iter().filter(|p| p.xlate).count() as u32,
+                    _ => 0,
+                }
+                .min(X_MAX);
+                if let Some(pl) = plan.as_mut() {
+                    pl.before.entry((bi, ii)).or_default().push(format!("s_wait_xcnt {x:#x}"));
+                }
+                let mut keep = x;
+                for p in st.vm.iter_mut().rev() {
+                    if p.xlate {
+                        if keep > 0 {
+                            keep -= 1;
+                        } else {
                             p.xlate = false;
                         }
                     }
                 }
-            }
-            // the device-scope cache maintenance of the fences: `global_wb` completes on STOREcnt, `global_inv` on LOADcnt (LLVM
-            // SIGfx12CacheControl waits for them on those counters); they are fences, not memory accesses, in the effects model, so without
-            // this the explicit wait that follows them would see nothing outstanding and be dropped
-            if inst.op == MOp::BufferWbl2 {
-                st.vm.push(Pending { kind: Kind::Store, srcs: Vec::new(), xlate: false });
-            } else if inst.op == MOp::BufferInv {
-                st.vm.push(Pending { kind: Kind::Load, srcs: Vec::new(), xlate: false });
-            }
-            // the new memory operation
-            if e.smem {
-                st.lg.push(Pending { kind: Kind::Km, srcs: phys_keys(m, a, &e.reads), xlate: super::xnack() });
-            } else if let Some(ma) = &e.mem {
-                let srcs = phys_keys(m, a, &e.reads);
-                match ma.space {
-                    Space::Global => {
-                        let kind = if !e.writes.is_empty() { Kind::Load } else { Kind::Store };
-                        st.vm.push(Pending { kind, srcs, xlate: super::xnack() });
+                if x == 0 {
+                    for p in st.lg.iter_mut() {
+                        p.xlate = false;
                     }
-                    Space::Lds => st.lg.push(Pending { kind: Kind::Ds, srcs, xlate: false }),
                 }
             }
         }
-        let pending_x = st.vm.iter().chain(st.lg.iter()).any(|p| p.xlate);
-        if pending_x && !matches!(b.term, Term::Endpgm) {
-            plan.end.insert(bi, vec!["s_wait_xcnt 0x0".to_string()]);
-            for p in st.vm.iter_mut().chain(st.lg.iter_mut()) {
-                p.xlate = false;
+        if pw.op == MOp::BufferWbl2 {
+            st.vm.push(Pending { kind: Kind::Store, srcs: RegBits::default(), xlate: false });
+        } else if pw.op == MOp::BufferInv {
+            st.vm.push(Pending { kind: Kind::Load, srcs: RegBits::default(), xlate: false });
+        }
+        if let Some((is_lg, kind, xlate)) = pw.mem_push {
+            let item = Pending { kind, srcs: pw.srcs, xlate };
+            if is_lg {
+                st.lg.push(item);
+            } else {
+                st.vm.push(item);
             }
         }
-        st
     }
+    let pending_x = st.vm.iter().chain(st.lg.iter()).any(|p| p.xlate);
+    if pending_x && !matches!(b.term, Term::Endpgm) {
+        if let Some(pl) = plan.as_mut() {
+            pl.end.insert(bi, vec!["s_wait_xcnt 0x0".to_string()]);
+        }
+        for p in st.vm.iter_mut().chain(st.lg.iter_mut()) {
+            p.xlate = false;
+        }
+    }
+    st
 }

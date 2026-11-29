@@ -15,6 +15,7 @@ pub fn gfx1250_kernel_names() -> &'static [&'static str] {
 pub fn kernel_by_name(name: &str) -> Option<amdgpu_dsl::Function> {
     let mut f = kernel_by_name_raw(name)?;
     f.ladder_hint = crate::ladder_hints::lookup(name);
+    f.preload_hint = crate::ladder_hints::lookup_g1250_preload(name);
     Some(f)
 }
 

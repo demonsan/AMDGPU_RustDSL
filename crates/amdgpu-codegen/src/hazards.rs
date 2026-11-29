@@ -48,8 +48,9 @@ pub fn without_fill<R>(f: impl FnOnce() -> R) -> R {
     r
 }
 
+#[inline]
 fn opt_fill_vcc() -> bool {
-    std::env::var("AMDC_NO_FILL_VCC").map_or(true, |v| v.is_empty())
+    crate::env_flags::get(|f| f.fill_vcc, || std::env::var("AMDC_NO_FILL_VCC").map_or(true, |v| v.is_empty()))
 }
 
 fn is_transcendental(op: MOp) -> bool {
@@ -882,7 +883,7 @@ pub fn pad_inflight_waw(m: &mut MFunction, a: &crate::regalloc::Alloc) -> usize 
                     }
                 }
             }
-            if emit && std::env::var("AMDC_WAW_DEBUG").map_or(false, |v| !v.is_empty()) && (need_vm.is_some() || need_lg.is_some()) {
+            if emit && crate::env_flags::get(|f| f.waw_debug, || std::env::var("AMDC_WAW_DEBUG").map_or(false, |v| !v.is_empty())) && (need_vm.is_some() || need_lg.is_some()) {
                 eprintln!("inflight-waw:   wait vm {need_vm:?} lg {need_lg:?} before {:?} writes {writes:?}", inst.op);
             }
             if let Some(k) = need_vm {
@@ -910,9 +911,10 @@ pub fn pad_inflight_waw(m: &mut MFunction, a: &crate::regalloc::Alloc) -> usize 
                 // still in flight there; the vector-memory queue mixes LOADcnt / STOREcnt operations and never retires by count, as in
                 // sched::waits::vm_keep)
                 // (`AMDC_WAW_OLD_LIMITS`: the old gfx950 ranges, A/B only)
-                let t = if std::env::var("AMDC_WAW_OLD_LIMITS").is_ok() { crate::target::T } else { crate::target::cur() };
+                let old_lim = crate::env_flags::get(|f| f.waw_old_limits, || std::env::var_os("AMDC_WAW_OLD_LIMITS").is_some());
+                let t = if old_lim { crate::target::T } else { crate::target::cur() };
                 let lim = if vm {
-                    if crate::target::cur().name == "gfx1250" && std::env::var("AMDC_WAW_OLD_LIMITS").is_err() { u32::MAX } else { t.counters.of(amdgpu_target::MemClass::VmemLoad).max }
+                    if crate::target::cur().name == "gfx1250" && !old_lim { u32::MAX } else { t.counters.of(amdgpu_target::MemClass::VmemLoad).max }
                 } else {
                     t.counters.of(amdgpu_target::MemClass::Lds).max
                 };

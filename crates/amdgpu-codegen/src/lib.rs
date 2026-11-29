@@ -11,6 +11,7 @@ pub use target::gfx950::emit;
 pub mod gpu_protocol;
 pub use gpu_protocol as gpu_tiles;
 pub mod fxhash;
+pub mod env_flags;
 pub mod gpu_verify;
 pub mod gpu_verify_1250;
 pub mod lds_banks;
@@ -74,14 +75,16 @@ pub fn compile_with_options(f: &amdgpu_dsl::Function, tail: &dyn backend::TailBa
 
 /// `compile_with_options` that also returns the final MIR and register assignment (a caller that verifies the same compile does not compile twice).
 pub fn compile_with_mir(f: &amdgpu_dsl::Function, tail: &dyn backend::TailBackend, o: &CompileOptions) -> Result<(Compiled, mir::MFunction, regalloc::Alloc), String> {
-    let (m, alloc) = lower_and_allocate(f)?;
-    timing::time("check-workgroup-budget", || regalloc::check_workgroup_budget(&m, &alloc))?;
-    if o.verify {
-        timing::time("verify-gpu", || gpu_verify::enforce(f, &m, &alloc))?;
-    }
-    let asm = timing::time("emit-tail", || tail.finish(&m, &alloc))?;
-    let c = Compiled { asm, vgpr: alloc.max_v, sgpr: alloc.max_s };
-    Ok((c, m, alloc))
+    env_flags::scope(|| {
+        let (m, alloc) = lower_and_allocate(f)?;
+        timing::time("check-workgroup-budget", || regalloc::check_workgroup_budget(&m, &alloc))?;
+        if o.verify {
+            timing::time("verify-gpu", || gpu_verify::enforce(f, &m, &alloc))?;
+        }
+        let asm = timing::time("emit-tail", || tail.finish(&m, &alloc))?;
+        let c = Compiled { asm, vgpr: alloc.max_v, sgpr: alloc.max_s };
+        Ok((c, m, alloc))
+    })
 }
 
 /// The final MIR and register assignment of a kernel (what the tail backends receive).
@@ -131,11 +134,14 @@ pub fn without_scalar_defaults<R>(f: impl FnOnce() -> R) -> R {
 
 /// Are the uniform-scalar defaults in effect for this kernel (not exact, not switched off by `AMDC_NO_SCALAR_DEFAULT=1` or for the kernels whose name contains one of its comma-separated substrings, not in the SGPR fallback)?
 fn scalar_defaults_on(f: &amdgpu_dsl::Function) -> bool {
-    !f.exact && !NO_DEFAULT_SCALAR.with(|c| c.get()) && std::env::var("AMDC_NO_SCALAR_DEFAULT").map_or(true, |v| v.is_empty() || v == "0" || (v != "1" && !v.split(',').any(|k| !k.is_empty() && f.name.contains(k))))
+    !f.exact
+        && !NO_DEFAULT_SCALAR.with(|c| c.get())
+        && !DEFAULT_SCALAR.iter().all(|t| f.lower_opts.iter().any(|x| x == t))
+        && std::env::var("AMDC_NO_SCALAR_DEFAULT").map_or(true, |v| v.is_empty() || v == "0" || (v != "1" && !v.split(',').any(|k| !k.is_empty() && f.name.contains(k))))
 }
 
 fn lower_and_allocate(f: &amdgpu_dsl::Function) -> Result<(mir::MFunction, regalloc::Alloc), String> {
-    match lower_and_allocate_ladder(f) {
+    env_flags::scope(|| match lower_and_allocate_ladder(f) {
         // a kernel the scalar defaults push past the SGPR file compiles without them (the code it had before the defaults)
         Err(e) if e.contains("out of SGPRs") && scalar_defaults_on(f) => {
             NO_DEFAULT_SCALAR.with(|c| c.set(true));
@@ -144,7 +150,7 @@ fn lower_and_allocate(f: &amdgpu_dsl::Function) -> Result<(mir::MFunction, regal
             r
         }
         r => r,
-    }
+    })
 }
 
 fn lower_and_allocate_ladder(f: &amdgpu_dsl::Function) -> Result<(mir::MFunction, regalloc::Alloc), String> {
@@ -555,16 +561,21 @@ pub fn compile_target(f: &amdgpu_dsl::Function, target: &str) -> Result<Compiled
     }
 }
 
-/// `compile_target` with a tail backend (`own`, `llvm-tail`; gfx950 also `auto` as `amdc emit`).
-pub fn compile_target_with(f: &amdgpu_dsl::Function, target: &str, backend: &str) -> Result<Compiled, String> {
+/// `compile_target` with explicit `CompileOptions`.
+pub fn compile_target_with_options(f: &amdgpu_dsl::Function, target: &str, backend: &str, opts: &CompileOptions) -> Result<Compiled, String> {
     let t = amdgpu_target::by_name(target).ok_or_else(|| format!("unknown target `{target}` (known: {})", amdgpu_target::TARGET_NAMES.join(", ")))?;
     match t.name {
         "gfx950" => {
             let b = backend::backend_by_name(backend).ok_or_else(|| format!("unknown backend `{backend}`"))?;
-            compile_with(f, b.as_ref())
+            compile_with_options(f, b.as_ref(), opts)
         }
-        _ => target::with_target(t, || target::gfx1250::compile_with(f, backend)),
+        _ => target::with_target(t, || target::gfx1250::compile_with_options(f, backend, opts)),
     }
+}
+
+/// `compile_target` with a tail backend (`own`, `llvm-tail`; gfx950 also `auto` as `amdc emit`).
+pub fn compile_target_with(f: &amdgpu_dsl::Function, target: &str, backend: &str) -> Result<Compiled, String> {
+    compile_target_with_options(f, target, backend, &CompileOptions::default())
 }
 
 /// The target descriptions and the in-process encoders (`amdgpu_codegen::amdgpu_target::gfx1250_co`, ...).

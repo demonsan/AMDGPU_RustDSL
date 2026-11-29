@@ -25,6 +25,12 @@ pub mod waits;
 thread_local! {
     static XNACK: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static PRELOAD: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+    static LAST_PRELOAD: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
+
+/// The `PRELOAD` dword count at which the most recent gfx1250 `compile_with_options` succeeded (`amdc ladder-hints`).
+pub fn last_preload() -> u32 {
+    LAST_PRELOAD.with(|c| c.get())
 }
 
 /// The kernarg dwords the hardware preloads into s[2 ..] for the kernel being compiled (`.amdhsa_user_sgpr_kernarg_preload_length`; LLVM
@@ -45,7 +51,7 @@ pub fn xnack() -> bool {
 /// Compiles `f` for gfx1250 (G1: the shared lowering / scheduling / allocation, then the gfx1250 emitter; wave32 kernels without
 /// divergent control flow, v0..v255, no AGPRs; the waits are the gfx950 ones mapped conservatively onto the split counters).
 pub fn compile(f: &Function) -> Result<crate::Compiled, String> {
-    compile_with(f, "own")
+    compile_with_options(f, "own", &crate::CompileOptions::default())
 }
 
 /// The pinned gfx1250 llc directory (backend.gfx1250.lock): `ROCM_LLVM_BIN_GFX1250`, else `/opt/rocm/llvm/bin`.
@@ -56,73 +62,123 @@ pub fn llvm_bin() -> std::path::PathBuf {
 /// Compiles `f` for gfx1250 with the `own` tail (the gfx1250 emitter) or the `llvm-tail` (the allocated MIR through the pinned gfx1250 llc
 /// from `gcn-create-vopd`: LLVM computes the waits, hazards and the kernel prologue; our auto waits are not exported).
 pub fn compile_with(f: &Function, backend: &str) -> Result<crate::Compiled, String> {
-    if f.workgroup_size > 1024 {
-        return Err(format!("{}: workgroup size {} (gfx1250: at most 1024 work-items)", f.name, f.workgroup_size));
-    }
-    let xn = f.kd.iter().rev().find(|(k, _)| k == "xnack").map_or(false, |(_, v)| *v != 0);
-    let old = XNACK.with(|c| c.replace(xn));
-    // the kernarg preload: the author's (exact: kd `user_sgpr_kernarg_preload_length`, read through `KernargPreload`) or, for the own
-    // tail, every kernarg dword up to 16
-    let pre = if f.exact || backend != "own" || f.kd.iter().any(|(k, _)| k == "user_sgpr_kernarg_preload_length") { 0 } else { f.kernarg_size.div_ceil(4).min(16) };
-    let oldp = PRELOAD.with(|c| c.replace(pre));
-    // (an exact kernel's released properties, the replica ladder: crate::exact::release)
-    let mut r = crate::exact::release::with(f, || compile_inner(f, backend));
-    // the preloaded dwords are reserved SGPRs: a kernel that runs out of SGPRs compiles again without the preload (scalar loads instead)
-    if pre > 0 && matches!(&r, Err(e) if e.contains("out of SGPRs")) {
-        PRELOAD.with(|c| c.set(0));
-        r = compile_inner(f, backend);
-    }
-    PRELOAD.with(|c| c.set(oldp));
-    XNACK.with(|c| c.set(old));
-    r
+    compile_with_options(f, backend, &crate::CompileOptions::default())
 }
 
-fn compile_inner(f: &Function, backend: &str) -> Result<crate::Compiled, String> {
+struct G1250TlsGuard {
+    old_xn: bool,
+    old_pre: u32,
+}
+
+impl Drop for G1250TlsGuard {
+    fn drop(&mut self) {
+        PRELOAD.with(|c| c.set(self.old_pre));
+        XNACK.with(|c| c.set(self.old_xn));
+    }
+}
+
+/// `compile_with` with explicit `CompileOptions` (`verify: false` skips the pure-IR bounds / protocol / bank-warning re-walks when an
+/// offline certificate already verified the IR, while ALWAYS keeping the G5 hang-safety IR/MIR/ASM verifiers enabled).
+pub fn compile_with_options(f: &Function, backend: &str, opts: &crate::CompileOptions) -> Result<crate::Compiled, String> {
+    crate::env_flags::scope(|| {
+        if f.workgroup_size > 1024 {
+            return Err(format!("{}: workgroup size {} (gfx1250: at most 1024 work-items)", f.name, f.workgroup_size));
+        }
+        let xn = f.kd.iter().rev().find(|(k, _)| k == "xnack").map_or(false, |(_, v)| *v != 0);
+        let old = XNACK.with(|c| c.replace(xn));
+        // the kernarg preload: the author's (exact: kd `user_sgpr_kernarg_preload_length`, read through `KernargPreload`) or, for the own
+        // tail, every kernarg dword up to 16 (unless `preload_hint` already records that `PRELOAD > 0` runs out of SGPRs)
+        let default_pre = if f.exact || backend != "own" || f.kd.iter().any(|(k, _)| k == "user_sgpr_kernarg_preload_length") { 0 } else { f.kernarg_size.div_ceil(4).min(16) };
+        let pre = f.preload_hint.map_or(default_pre, |h| h.min(default_pre));
+        let oldp = PRELOAD.with(|c| c.replace(pre));
+        let _tls_guard = G1250TlsGuard { old_xn: old, old_pre: oldp };
+        // (an exact kernel's released properties, the replica ladder: crate::exact::release)
+        let mut r = crate::exact::release::with(f, || compile_inner(f, backend, opts));
+        // the preloaded dwords are reserved SGPRs: a kernel that runs out of SGPRs compiles again without the preload (scalar loads instead)
+        if pre > 0 && matches!(&r, Err(e) if e.contains("out of SGPRs")) {
+            PRELOAD.with(|c| c.set(0));
+            r = compile_inner(f, backend, opts);
+        }
+        if r.is_ok() {
+            let used = PRELOAD.with(|c| c.get());
+            LAST_PRELOAD.with(|c| c.set(used));
+        }
+        r
+    })
+}
+
+fn compile_inner(f: &Function, backend: &str, opts: &crate::CompileOptions) -> Result<crate::Compiled, String> {
+    let _cb = emit::scope_cluster_bar_counter();
     let (mut m, alloc) = crate::lower_and_allocate(f)?;
     // dead writes the allocation exposed (descriptor words rewritten before use; `dse.rs`)
     if backend == "own" && !f.exact {
-        dse::dse(&mut m, &alloc);
-        dse::tdm_first(&mut m, &alloc);
+        crate::timing::time("gfx1250-dse", || {
+            dse::dse(&mut m, &alloc);
+            dse::tdm_first(&mut m, &alloc);
+        });
     }
     // G5: the hang-safety rules are compile errors (docs/gfx1250-hang-rules.md): the kernel IR here, the final instruction text below
-    crate::gpu_verify_1250::enforce(f, &m, &alloc)?;
-    // the LDS tile protocol (gpu_protocol: completion incl. the tensor operations' TENSORcnt, publication by barriers, slot reuse) of the
-    // kernel's declared tiles / rings
-    let proto = crate::gpu_verify::verify_ir_protocol(f);
-    // (`AMDC_TILE_PROTO_WARN`: the tile-protocol DATA-RACE findings `GV-TILE-*` are printed and the compile continues, to measure a schedule whose protocol extension is still to be written; every other finding,
-    // and all the hang rules (`gpu_verify_1250::enforce`, the bounds, the waits), stay errors. Never for code that is shipped.)
-    let warn_tile = std::env::var("AMDC_TILE_PROTO_WARN").is_ok();
-    let mut errs: Vec<String> = Vec::new();
-    for e in proto.errors().iter() {
-        let line = format!("[{}] {}", e.code, e.msg);
-        if warn_tile && e.code.starts_with("GV-TILE-") {
-            eprintln!("warning: (AMDC_TILE_PROTO_WARN) {}: {}", f.name, line);
+    crate::timing::time("gfx1250-enforce-ir", || crate::gpu_verify_1250::enforce(f, &m, &alloc))?;
+    if opts.verify {
+        // Single `verify_ir` pass covers both the LDS tile protocol (`verify_ir_protocol`) and the global / tensor / LDS bounds
+        // (`GV-GLB-*`, `GV-TDM-*`, `GV-LDS-*`), without compiling the kernel a second time (`gpu_verify::analyse` previously re-ran
+        // `compile_mir_alloc` + `verify_ir_protocol` from scratch!).
+        let warn_tile = std::env::var("AMDC_TILE_PROTO_WARN").is_ok();
+        if f.exact {
+            let proto = crate::timing::time("gfx1250-verify-proto", || crate::gpu_verify::verify_ir_protocol(f));
+            let mut errs: Vec<String> = Vec::new();
+            for e in proto.errors().iter() {
+                let line = format!("[{}] {}", e.code, e.msg);
+                if warn_tile && e.code.starts_with("GV-TILE-") {
+                    eprintln!("warning: (AMDC_TILE_PROTO_WARN) {}: {}", f.name, line);
+                } else {
+                    errs.push(line);
+                }
+            }
+            if !errs.is_empty() {
+                return Err(format!("{}: tile protocol: {} violation(s)\n  {}", f.name, errs.len(), errs.join("\n  ")));
+            }
         } else {
-            errs.push(line);
-        }
-    }
-    if !errs.is_empty() {
-        return Err(format!("{}: tile protocol: {} violation(s)\n  {}", f.name, errs.len(), errs.join("\n  ")));
-    }
-    // the global / tensor bounds (GV-GLB-*, GV-TDM-*): every global access and every tensor tile must lie inside a declared kernarg extent (a null / unrelated descriptor base is a device hang)
-    if !f.exact {
-        let g = crate::gpu_verify::analyse(f)?;
-        let errs: Vec<String> = g.errors().iter().filter(|e| e.code.starts_with("GV-GLB") || e.code.starts_with("GV-TDM") || e.code.starts_with("GV-LDS") || e.code == "GV-ASSUME-COMPUTED" || e.code == "GV-TILE-ESCAPE" || e.code == "GV-TILE-PRIVATE-ESCAPE" || (e.code == "GV-TILE-UNTAGGED-OVERLAP" && !warn_tile)).map(|e| format!("[{}] {}", e.code, e.msg)).collect();
-        if !errs.is_empty() {
-            return Err(format!("{}: gfx1250 global / tensor bounds: {} violation(s)\n  {}", f.name, errs.len(), errs.join("\n  ")));
+            let g = crate::timing::time("gfx1250-verify-ir", || {
+                let mut rep = crate::gpu_verify::verify_ir(f);
+                rep.merge(crate::gpu_verify::verify_mir(f, &m, &alloc));
+                rep
+            });
+            let mut proto_errs: Vec<String> = Vec::new();
+            let mut bound_errs: Vec<String> = Vec::new();
+            for e in g.errors().iter() {
+                let line = format!("[{}] {}", e.code, e.msg);
+                if e.code.starts_with("GV-TILE-") || e.code.starts_with("GV-PROTO-") {
+                    if e.code == "GV-TILE-ESCAPE" || e.code == "GV-TILE-PRIVATE-ESCAPE" || (e.code == "GV-TILE-UNTAGGED-OVERLAP" && !warn_tile) {
+                        bound_errs.push(line);
+                    } else if warn_tile && e.code.starts_with("GV-TILE-") {
+                        eprintln!("warning: (AMDC_TILE_PROTO_WARN) {}: {}", f.name, line);
+                    } else {
+                        proto_errs.push(line);
+                    }
+                } else if e.code.starts_with("GV-GLB") || e.code.starts_with("GV-TDM") || e.code.starts_with("GV-LDS") || e.code == "GV-ASSUME-COMPUTED" {
+                    bound_errs.push(line);
+                }
+            }
+            if !proto_errs.is_empty() {
+                return Err(format!("{}: tile protocol: {} violation(s)\n  {}", f.name, proto_errs.len(), proto_errs.join("\n  ")));
+            }
+            if !bound_errs.is_empty() {
+                return Err(format!("{}: gfx1250 global / tensor bounds: {} violation(s)\n  {}", f.name, bound_errs.len(), bound_errs.join("\n  ")));
+            }
         }
     }
     // VGPR-window grouping (opt-in `msbgroup` / AMDC_MSB_GROUP): fewer s_set_vgpr_msb switches; before the wait / hazard plans (they read this order)
     let mut m = m;
     if backend == "own" {
-        let (nb, saved) = msbgroup::group(&mut m, &alloc);
+        let (nb, saved) = crate::timing::time("gfx1250-msbgroup", || msbgroup::group(&mut m, &alloc));
         if nb > 0 && std::env::var("AMDC_SCHED_VERBOSE").is_ok() {
             eprintln!("{}: msbgroup: {nb} block(s) reordered, {saved} window switch(es) saved", f.name);
         }
     }
     // the static LDS bank-conflict report (lds_banks.rs): a warning per access above WARN_WAYS ways (`AMDC_NO_BANK_WARN` silences it)
-    if !f.exact && std::env::var("AMDC_NO_BANK_WARN").is_err() {
-        let r = crate::lds_banks::report(f, 32);
+    if opts.verify && !f.exact && std::env::var("AMDC_NO_BANK_WARN").is_err() {
+        let r = crate::timing::time("gfx1250-lds-banks", || crate::lds_banks::report(f, 32));
         let worst: Vec<&crate::lds_banks::Entry> = r.entries.iter().filter(|e| e.ways > crate::lds_banks::WARN_WAYS).collect();
         if !worst.is_empty() {
             let w = worst.iter().map(|e| e.ways).max().unwrap_or(0);
@@ -131,8 +187,10 @@ fn compile_inner(f: &Function, backend: &str) -> Result<crate::Compiled, String>
     }
     // the compiler's waits, checked with the gfx1250 counters themselves (independent of the shared pass's model)
     if backend == "own" && (!m.exact || crate::exact::release::released(crate::exact::release::WAITS)) {
-        let plan = waits::plan(&m, &alloc);
-        let errs = check::verify_planned(&m, &alloc, &plan);
+        let errs = crate::timing::time("gfx1250-verify-waits", || {
+            let plan = waits::plan(&m, &alloc);
+            check::verify_planned(&m, &alloc, &plan)
+        });
         // (`AMDC_WAIT_CHECK_WARN`: report and continue, to inspect the code of a failing kernel; never for code that runs)
         if !errs.is_empty() && std::env::var("AMDC_WAIT_CHECK_WARN").is_ok() {
             eprintln!("{}: gfx1250 wait self-check (warning only): {} missing wait(s)\n  {}", f.name, errs.len(), errs.join("\n  "));
@@ -142,12 +200,12 @@ fn compile_inner(f: &Function, backend: &str) -> Result<crate::Compiled, String>
     }
     // VOPD dual issue (opt-in `AMDC_VOPD`): the pairs, before the hazard plan the emitter computes
     if backend == "own" {
-        vopd::select(&m, &alloc);
+        crate::timing::time("gfx1250-vopd", || vopd::select(&m, &alloc));
     } else {
         vopd::clear();
     }
     let asm = match backend {
-        "own" => emit::emit_kd(&m, &alloc, &f.kd)?,
+        "own" => crate::timing::time("gfx1250-emit", || emit::emit_kd(&m, &alloc, &f.kd))?,
         "llvm-tail" => {
             let own_only: Vec<String> = m
                 .blocks
@@ -189,9 +247,9 @@ fn compile_inner(f: &Function, backend: &str) -> Result<crate::Compiled, String>
         }
     }
     if off.is_empty() {
-        crate::gpu_verify_1250::enforce_asm(&f.name, &asm)?;
+        crate::timing::time("gfx1250-enforce-asm", || crate::gpu_verify_1250::enforce_asm(&f.name, &asm))?;
     } else {
-        crate::gpu_verify_1250::with_rules_disabled(&off, || crate::gpu_verify_1250::enforce_asm(&f.name, &asm))?;
+        crate::timing::time("gfx1250-enforce-asm", || crate::gpu_verify_1250::with_rules_disabled(&off, || crate::gpu_verify_1250::enforce_asm(&f.name, &asm)))?;
     }
     Ok(crate::Compiled { asm, vgpr: alloc.max_v, sgpr: alloc.max_s })
 }

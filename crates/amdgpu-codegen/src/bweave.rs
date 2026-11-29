@@ -643,43 +643,89 @@ pub fn cross_block_cse(m: &mut MFunction) -> usize {
             break;
         }
     }
+    // Precompute per-instruction write vregs & purity flags once; filtered in lockstep with `keep` across iterations.
+    let aliased: crate::fxhash::FxSet<VReg> = m.alias.keys().copied().chain(m.alias.values().map(|x| x.0)).collect();
+    let mut inst_meta: Vec<Vec<(Vec<VReg>, bool /* pure_base */)>> = m
+        .blocks
+        .iter()
+        .map(|b| {
+            b.insts
+                .iter()
+                .map(|inst| {
+                    let at = crate::op_attrs::attrs(inst.op);
+                    let eff = crate::sched::effects::effects(m, inst);
+                    let mut wr: Vec<VReg> = inst.dst.into_iter().map(|r| m.canon(r)).collect();
+                    for &s in &eff.writes {
+                        if s < u32::MAX - 1 {
+                            let rc = m.canon(s / 16);
+                            if !wr.contains(&rc) {
+                                wr.push(rc);
+                            }
+                        }
+                    }
+                    let implicit_rd = eff.reads.iter().any(|&s| {
+                        if s >= u32::MAX - 1 { return true; }
+                        let rc = m.canon(s / 16);
+                        !inst.srcs.iter().any(|x| matches!(x, Src::Reg(r) if m.canon(*r) == rc))
+                    });
+                    let dst_canon = inst.dst.map(|d| m.canon(d));
+                    let implicit_wr = at.vcc_write || eff.writes.iter().any(|&s| s != crate::sched::effects::SCC && (s >= u32::MAX - 1 || Some(m.canon(s / 16)) != dst_canon));
+                    let pure_base = matches!(at.dce, crate::op_attrs::Dce::Pure) && !at.scc_read && !at.vcc_read && !implicit_wr && at.mem.is_none() && !at.smem && !inst.pin && !implicit_rd;
+                    (wr, pure_base)
+                })
+                .collect()
+        })
+        .collect();
     let mut total = 0usize;
     loop {
-        let mut ndefs: HashMap<VReg, u32> = HashMap::new();
-        for b in &m.blocks {
-            for inst in &b.insts {
-                let mut wr: std::collections::HashSet<VReg> = inst.dst.into_iter().map(|r| m.canon(r)).collect();
-                for s in crate::sched::effects::effects(m, inst).writes {
-                    if s < u32::MAX - 1 {
-                        wr.insert(m.canon(s / 16));
-                    }
-                }
-                for r in wr {
+        let mut ndefs: crate::fxhash::FxMap<VReg, u32> = crate::fxhash::FxMap::default();
+        for bm in &inst_meta {
+            for (wr, _) in bm {
+                for &r in wr {
                     *ndefs.entry(r).or_insert(0) += 1;
                 }
             }
         }
-        let aliased: std::collections::HashSet<VReg> = m.alias.keys().copied().chain(m.alias.values().map(|x| x.0)).collect();
         let plain = |r: VReg| ndefs.get(&r).copied() == Some(1) && !aliased.contains(&r);
 
+        #[derive(Clone, PartialEq, Eq, Hash)]
+        struct ExprKey {
+            op: MOp,
+            len: u8,
+            inl: [Src; 4],
+            ext: Option<Box<[Src]>>,
+            imm: i64,
+        }
+        impl ExprKey {
+            fn of(inst: &MInst) -> Self {
+                let mut inl = [Src::Imm(0); 4];
+                for (i, s) in inst.srcs.iter().take(4).enumerate() {
+                    inl[i] = *s;
+                }
+                let ext = (inst.srcs.len() > 4).then(|| inst.srcs[4..].to_vec().into_boxed_slice());
+                Self { op: inst.op, len: inst.srcs.len() as u8, inl, ext, imm: inst.imm }
+            }
+        }
         // Collect pure SSA expressions per block (skip block 0 so entry values are not stretched across disjoint role subgraphs)
-        let mut blk_exprs: Vec<Vec<((String, i64), VReg)>> = vec![Vec::new(); n];
-        let mut rename: HashMap<VReg, VReg> = HashMap::new();
+        let mut blk_exprs: Vec<Vec<(ExprKey, VReg)>> = vec![Vec::new(); n];
+        let mut rename: crate::fxhash::FxMap<VReg, VReg> = crate::fxhash::FxMap::default();
         for bi in 1..n {
-            let b = &m.blocks[bi];
-            // Conservative flag liveness: an instruction writing SCC is only treated as dead-SCC if a later instruction in the SAME block
-            // overwrites SCC before any read (or the block ends the program without reading SCC). Never assume SCC is dead across Goto/CondGoto.
-            let scc_dead: Vec<bool> = (0..b.insts.len())
-                .map(|k| {
-                    for j in &b.insts[k + 1..] {
-                        let a = crate::op_attrs::attrs(j.op);
-                        if a.scc_read { return false; }
-                        if a.scc_write { return true; }
-                    }
-                    matches!(b.term, Term::Endpgm)
-                })
-                .collect();
-            let mut dom_map: HashMap<(String, i64), VReg> = HashMap::new();
+            let b_term = m.blocks[bi].term.clone();
+            let insts: Vec<MInst> = m.blocks[bi].insts.drain(..).collect();
+            let meta: Vec<(Vec<VReg>, bool)> = inst_meta[bi].drain(..).collect();
+            let mut scc_dead = vec![false; insts.len()];
+            let mut scc_live = !matches!(b_term, Term::Endpgm);
+            for k in (0..insts.len()).rev() {
+                scc_dead[k] = !scc_live;
+                let a = crate::op_attrs::attrs(insts[k].op);
+                if a.scc_write {
+                    scc_live = false;
+                }
+                if a.scc_read {
+                    scc_live = true;
+                }
+            }
+            let mut dom_map: crate::fxhash::FxMap<ExprKey, VReg> = crate::fxhash::FxMap::default();
             for di in 1..n {
                 if di != bi && dom[bi][di] {
                     for (k, v) in &blk_exprs[di] {
@@ -687,22 +733,17 @@ pub fn cross_block_cse(m: &mut MFunction) -> usize {
                     }
                 }
             }
-            let mut keep = Vec::with_capacity(b.insts.len());
-            for (k, inst) in m.blocks[bi].insts.clone().into_iter().enumerate() {
+            let mut keep = Vec::with_capacity(insts.len());
+            let mut keep_m = Vec::with_capacity(insts.len());
+            for ((k, inst), (wr_k, pure_base)) in insts.into_iter().enumerate().zip(meta) {
                 let at = crate::op_attrs::attrs(inst.op);
-                let named: std::collections::HashSet<u32> = inst.srcs.iter().filter_map(|s| if let Src::Reg(r) = s { Some(m.canon(*r)) } else { None }).collect();
-                let eff = crate::sched::effects::effects(m, &inst);
-                let implicit_rd = eff.reads.iter().any(|&s| s >= u32::MAX - 1 || !named.contains(&m.canon(s / 16)));
-                let dst_canon = inst.dst.map(|d| m.canon(d));
-                let implicit_wr = at.vcc_write || eff.writes.iter().any(|&s| s != crate::sched::effects::SCC && (s >= u32::MAX - 1 || Some(m.canon(s / 16)) != dst_canon));
-                let pure = matches!(at.dce, crate::op_attrs::Dce::Pure) && (!at.scc_write || scc_dead[k]) && !at.scc_read && !at.vcc_read && !implicit_wr && at.mem.is_none() && !at.smem && !inst.pin && !implicit_rd;
+                let pure = pure_base && (!at.scc_write || scc_dead[k]);
                 if let (true, Some(d)) = (pure, inst.dst) {
                     let cls_ok = matches!(m.vregs.get(d as usize), Some(RClass::S1 | RClass::V1));
                     let srcs_plain = inst.srcs.iter().all(|s| match s { Src::Reg(r) => plain(*r), Src::Imm(_) => true });
-                    // Do not hoist simple constant moves across blocks (increases live ranges for 1-cycle moves)
                     let non_const = !matches!(inst.op, MOp::SMovB32 | MOp::VMovB32) || inst.srcs.iter().any(|s| matches!(s, Src::Reg(_)));
                     if cls_ok && plain(d) && srcs_plain && non_const && !rename.contains_key(&d) {
-                        let key = (format!("{:?} {:?}", inst.op, inst.srcs), inst.imm);
+                        let key = ExprKey::of(&inst);
                         if let Some(&e) = dom_map.get(&key) {
                             if m.vregs.get(e as usize) == m.vregs.get(d as usize) && !rename.contains_key(&e) {
                                 rename.insert(d, e);
@@ -715,8 +756,10 @@ pub fn cross_block_cse(m: &mut MFunction) -> usize {
                     }
                 }
                 keep.push(inst);
+                keep_m.push((wr_k, pure_base));
             }
             m.blocks[bi].insts = keep;
+            inst_meta[bi] = keep_m;
         }
         if rename.is_empty() {
             break;

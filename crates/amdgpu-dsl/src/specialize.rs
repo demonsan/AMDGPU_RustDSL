@@ -150,14 +150,19 @@ pub fn subst_all(e: &Ext, ka: &HashMap<u32, i64>, syms: &HashMap<String, i64>) -
     }
 }
 
-/// `c * sym` / `sym * c` / `sym` -> (sym, c).
+/// `c * sym` / `sym * c` (including nested `(sym * c1) * c2`) -> `(sym, c)`.
 fn linear_sym(e: &Ext) -> Option<(String, i64)> {
     match e {
         Ext::Sym(n) => Some((n.clone(), 1)),
-        Ext::Mul(a, b) => match (&**a, &**b) {
-            (Ext::Sym(n), x) | (x, Ext::Sym(n)) => eval(x).map(|c| (n.clone(), c)),
-            _ => None,
-        },
+        Ext::Mul(a, b) => {
+            if let (Some((n, c1)), Some(c2)) = (linear_sym(a), eval(b)) {
+                return Some((n, c1.checked_mul(c2)?));
+            }
+            if let (Some(c1), Some((n, c2))) = (eval(a), linear_sym(b)) {
+                return Some((n, c1.checked_mul(c2)?));
+            }
+            None
+        }
         _ => None,
     }
 }
@@ -226,6 +231,7 @@ pub fn specialize(f: &Function, binds: &[(String, String)]) -> Result<Function, 
     let cl = close(f, &vals)?;
     let mut g = f.clone();
     g.ladder_hint = None; // a specialization may compile at an earlier rung than the generic kernel
+    g.preload_hint = None;
     let ka = cl.ka;
     let syms = cl.syms;
     let kf: HashMap<u32, f32> = vals.iter().filter_map(|(_, o, v)| if let SpecValue::F32(x) = v { Some((*o, *x)) } else { None }).collect();

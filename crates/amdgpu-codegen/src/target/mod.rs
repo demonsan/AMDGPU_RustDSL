@@ -28,16 +28,18 @@ pub fn dflt() -> &'static Target {
 
 /// The target a shared pass reads its facts from: the current one (`AMDC_T950_COMPAT`: the old behaviour, the compile-time default
 /// gfx950, for A/B measurements of the audit's changes only).
+#[inline]
 pub fn tgt() -> &'static Target {
-    if std::env::var("AMDC_T950_COMPAT").is_ok() {
+    if crate::env_flags::get(|f| f.t950_compat, || std::env::var_os("AMDC_T950_COMPAT").is_some()) {
         return T;
     }
     cur()
 }
 
 /// The scheduler's latency model target (AMDC_T950_LAT: the gfx950 latencies, A/B).
+#[inline]
 pub fn tgt_lat() -> &'static Target {
-    if std::env::var("AMDC_T950_LAT").is_ok() {
+    if crate::env_flags::get(|f| f.t950_lat, || std::env::var_os("AMDC_T950_LAT").is_some()) {
         return T;
     }
     tgt()

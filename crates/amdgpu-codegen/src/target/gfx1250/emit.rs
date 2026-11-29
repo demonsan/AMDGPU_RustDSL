@@ -15,7 +15,20 @@ fn round_up(v: u32, m: u32) -> u32 {
     }
 }
 
+pub struct ClusterBarGuard(u64);
+
+impl Drop for ClusterBarGuard {
+    fn drop(&mut self) {
+        CLUSTER_BAR_N.with(|c| c.set(self.0));
+    }
+}
+
+pub fn scope_cluster_bar_counter() -> ClusterBarGuard {
+    ClusterBarGuard(CLUSTER_BAR_N.with(|c| c.replace(0)))
+}
+
 thread_local! {
+    static CLUSTER_BAR_N: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
     /// the verbatim instruction texts of the function being emitted (`RegHints::raw_texts`; `inst_lines` sees one instruction only)
     static RAW_TEXTS: std::cell::RefCell<Vec<String>> = const { std::cell::RefCell::new(Vec::new()) };
     /// a released register assignment: per vreg (views included) the author's SGPR base and width (the cleared exact pins)
@@ -908,9 +921,12 @@ pub fn inst_lines(a: &Alloc, inst: &MInst) -> Result<Vec<String>, String> {
         // the cluster barrier (CDNA5 ISA section 5.6.6; LLVM's lowering): the first wave of each workgroup (isfirst on the workgroup barrier, SCC
         // via KMcnt, read after the wait) signals the cluster barrier; every wave waits on it
         MOp::SClusterBarrier => {
-            use std::sync::atomic::{AtomicU64, Ordering};
-            static N: AtomicU64 = AtomicU64::new(0);
-            let l = format!(".Lcluster_bar_{}", N.fetch_add(1, Ordering::Relaxed));
+            let id = CLUSTER_BAR_N.with(|c| {
+                let v = c.get();
+                c.set(v + 1);
+                v
+            });
+            let l = format!(".Lcluster_bar_{id}");
             vec![
                 "s_barrier_signal_isfirst -1".to_string(),
                 "s_barrier_wait -1".to_string(),

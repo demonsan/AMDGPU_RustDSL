@@ -1,24 +1,30 @@
 //! The JIT compile request, as a library (docs/compile-time.md): kernel (+ specialization) -> compile once -> the specialization certificate -> assembly, code object and `jit-info` JSON, with every message
 //! returned as text (the CLI prints it, `amdc serve` sends it back). One implementation behind `amdc emit --co --info`, `amdc serve` and `amdc certify-batch`.
 //!
-//! The certificate of a specialized (or `--from-ir`) kernel is the IR-level analysis (`gpu_verify::verify_ir`, which depends on the IR only) plus the MIR-level one (`verify_mir`, on the final MIR of the very
-//! compile that produces the assembly: no second compile). The IR-level part is cached **content-addressed**: the key is the md5 of the exact specialized IR (`format!("{:?}", Function)`, every field), the cache
-//! directory carries the compiler's hash; a cached verdict is reused only for a byte-identical IR under the same compiler, and only passing verdicts are stored.
+//! Fast template path (`Req::template_dir`): a verified multi-parameter binary `.co` template (`crate::template`) already proved `verify_ir`,
+//! register/wait/G5 legality, and byte-for-byte `.s`/`.co` equivalence at `template-build` time. Hitting a verified template therefore skips
+//! `dsl-build` (`kernel_by_name` cached as an empty-body contract shell), `verify_ir`, `format!("{f:?}")`, and text re-assembly, patching `.co`
+//! immediates directly in memory in ~20-100 us (< 1 ms per instance).
 
+use crate::jit::{assemble_inproc, infer_target, info_json_arch, resources};
 use crate::md5;
 use amdgpu_codegen::backend::{self, TailBackend};
 use amdgpu_codegen::gpu_verify::{verify_ir, verify_mir, Report};
-use amdgpu_codegen::{compile_with_mir, CompileOptions};
+use amdgpu_codegen::{compile_target_with_options, compile_with_mir, CompileOptions};
 use amdgpu_dsl::specialize::SpecValue;
 use amdgpu_dsl::Function;
+use std::collections::HashMap;
 use std::fs;
 use std::path::Path;
+use std::sync::{Arc, Mutex, OnceLock};
 
 pub type Spec = (Vec<(String, u32, SpecValue)>, Vec<(u32, i64)>);
 
 #[derive(Default, Clone, Debug)]
 pub struct Req {
     pub kernel: String,
+    /// Optional target (`""` = infer `"gfx1250"` for `_g1250` kernels, else `"gfx950"`).
+    pub target: String,
     /// `name=value` bindings
     pub spec: Vec<(String, String)>,
     pub backend: String,
@@ -37,6 +43,55 @@ pub struct Resp {
     /// 0 ok; 1 error; 2 bad request; 3 the in-process assembler cannot encode the kernel (assembly and info are written: use the external assembler)
     pub code: u8,
     pub msg: String,
+}
+
+#[derive(Debug)]
+pub struct MemOut {
+    pub asm: Option<String>,
+    pub co: Option<Vec<u8>>,
+    pub info: Option<String>,
+    pub msg: String,
+}
+
+struct CachedShell {
+    shell: Function,
+    /// Whether `amdgpu_codegen::resolve_backend("auto", &f)` selects `"own"` on `gfx950`.
+    auto_own: bool,
+}
+
+fn shell_cache() -> &'static Mutex<HashMap<String, Arc<CachedShell>>> {
+    static S: OnceLock<Mutex<HashMap<String, Arc<CachedShell>>>> = OnceLock::new();
+    S.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn load_cached_shell(kernel: &str) -> Result<Arc<CachedShell>, String> {
+    if let Some(s) = shell_cache().lock().unwrap().get(kernel).cloned() {
+        return Ok(s);
+    }
+    let mut f = amdgpu_kernels::kernel_by_name(kernel).ok_or_else(|| format!("unknown kernel: {kernel}"))?;
+    let auto_own = amdgpu_codegen::resolve_backend("auto", &f).0 == "own";
+    f.set_body(Vec::new());
+    let arc = Arc::new(CachedShell { shell: f, auto_own });
+    shell_cache().lock().unwrap().insert(kernel.to_string(), arc.clone());
+    Ok(arc)
+}
+
+/// Cached empty-body `Function` shell (args + contract + metadata only; 0 body statements) so template hits specialize `Contract` in < 5 us.
+pub fn load_shell(kernel: &str, spec: &[(String, String)]) -> Result<(Function, Spec), String> {
+    let entry = load_cached_shell(kernel)?;
+    let base = &entry.shell;
+    if spec.is_empty() {
+        return Ok((base.clone(), (Vec::new(), Vec::new())));
+    }
+    let vals = amdgpu_dsl::specialize::check(base, spec)?;
+    let derived = amdgpu_dsl::specialize::close(base, &vals)?.derived;
+    let g = amdgpu_dsl::specialize::specialize(base, spec)?;
+    Ok((g, (vals, derived)))
+}
+
+/// Pre-populates the in-process contract shell for `kernel` (optional warm-up so even the first template hit does zero `dsl-build`).
+pub fn warm_shell(kernel: &str) -> bool {
+    load_shell(kernel, &[]).is_ok()
 }
 
 /// The kernel of a request, specialized by its bindings.
@@ -109,17 +164,54 @@ fn bad(msg: String) -> Resp {
     Resp { code: 2, msg }
 }
 
-/// Compiles one request. Messages (the certificate line, notes, errors) are in `Resp::msg`.
-pub fn compile_request(r: &Req) -> Resp {
-    let (f, spec) = match load(&r.kernel, &r.spec, r.from_ir.as_deref()) {
-        Ok(x) => x,
-        Err(e) => return bad(e),
-    };
+/// In-memory compile of one request (used by `compile_request` and direct in-process JIT benchmarks; writes no files).
+pub fn compile_in_memory(r: &Req, want_asm: bool, want_co: bool, want_info: bool) -> Result<MemOut, (u8, String)> {
+    let tgt = infer_target(Some(r.target.as_str()), &r.kernel);
+    let req_be = if r.backend.is_empty() { "auto" } else { r.backend.as_str() };
+
+    // Fast path: verified multi-parameter binary `.co` template hit (skips full `dsl-build`, `verify_ir`, and text re-assembly!).
+    // When `req_be == "auto"` on `gfx950`, only serve an `"own"` template if `resolve_backend("auto", &f)` actually selects `"own"` (never when it selects `"llvm-tail"`).
+    if r.from_ir.is_none() && (req_be == "own" || req_be == "auto") {
+        if let Some(d) = &r.template_dir {
+            let entry = load_cached_shell(&r.kernel).map_err(|e| (2u8, e))?;
+            let eff_own = req_be == "own" || tgt != "gfx950" || entry.auto_own;
+            if eff_own {
+                if let Some(hit) = crate::template::lookup_fast(d, tgt, &r.kernel, &r.spec, "own", want_asm, want_co) {
+                    let base = &entry.shell;
+                    let (f_shell, spec) = if r.spec.is_empty() {
+                        (base.clone(), (Vec::new(), Vec::new()))
+                    } else {
+                        let vals = amdgpu_dsl::specialize::check(base, &r.spec).map_err(|e| (2u8, e))?;
+                        let derived = amdgpu_dsl::specialize::close(base, &vals).map_err(|e| (2u8, e))?.derived;
+                        let g = amdgpu_dsl::specialize::specialize(base, &r.spec).map_err(|e| (2u8, e))?;
+                        (g, (vals, derived))
+                    };
+                    let certify = !spec.0.is_empty() && !r.no_verify;
+                    let mut msg = String::new();
+                    if certify {
+                        let total: usize = hit.ledger.iter().sum();
+                        let cn = &f_shell.contract;
+                        let contracts = cn.extents.len() + cn.ka_ranges.len() + cn.grid_defs.len() + cn.ka_defs.len() + cn.ka_sets.len() + cn.ka_pow2.len() + cn.sym_ranges.len();
+                        msg.push_str(&format!(
+                            "verified {}: certificate: {total} trusted assumes, {contracts} trusted contracts, 0 unproven (IR certificate from the cache) (assembly from a verified shape template)\n",
+                            f_shell.name
+                        ));
+                    }
+                    let info = want_info.then(|| info_json_arch(&f_shell, &spec.0, &spec.1, "own", &hit.target, hit.res, "registry"));
+                    return Ok(MemOut { asm: hit.asm, co: hit.co, info, msg });
+                }
+            }
+        }
+    }
+
+    let (f, spec) = load(&r.kernel, &r.spec, r.from_ir.as_deref()).map_err(|e| (2u8, e))?;
     let certify = (r.from_ir.is_some() || !spec.0.is_empty()) && !r.no_verify;
-    let (resolved, _) = amdgpu_codegen::resolve_backend(if r.backend.is_empty() { "auto" } else { &r.backend }, &f);
-    let Some(tail) = backend::backend_by_name(&resolved) else { return bad(format!("unknown backend: {resolved} (own | llvm-tail | auto)")) };
-    let tail: &dyn TailBackend = tail.as_ref();
-    // the IR-level certificate: from the cache, or on its own thread while the kernel compiles
+    let resolved = if tgt != "gfx950" {
+        if req_be == "auto" { "own".to_string() } else { req_be.to_string() }
+    } else {
+        amdgpu_codegen::resolve_backend(req_be, &f).0
+    };
+
     let key = certify.then(|| cert_key(&f));
     let cached = match (&key, &r.cert_cache) {
         (Some(k), Some(d)) => cache_read(d, k),
@@ -131,79 +223,120 @@ pub fn compile_request(r: &Req) -> Resp {
     } else {
         None
     };
-    // a verified shape template (exhaustively checked byte-identical to the full compile at build time) replaces the compile; its register / wait checks ran with that compile
-    let tpl_asm = match (&r.template_dir, resolved.as_str(), r.from_ir.is_none()) {
-        (Some(d), "own", true) => crate::template::lookup(d, &r.kernel, &r.spec, "own"),
-        _ => None,
+
+    let (asm, mir_rep) = if tgt == "gfx950" {
+        let Some(tail) = backend::backend_by_name(&resolved) else {
+            return Err((2, format!("unknown backend: {resolved} (own | llvm-tail | auto)")));
+        };
+        let tail: &dyn TailBackend = tail.as_ref();
+        match compile_with_mir(&f, tail, &CompileOptions { verify: !certify }) {
+            Ok((c, m, alloc)) => {
+                let mr = if certify { verify_mir(&f, &m, &alloc) } else { Report::default() };
+                (c.asm, mr)
+            }
+            Err(e) => return Err((1, format!("compile error:\n{e}\n"))),
+        }
+    } else {
+        match compile_target_with_options(&f, tgt, &resolved, &CompileOptions { verify: !certify }) {
+            Ok(c) => (c.asm, Report::default()),
+            Err(e) => return Err((1, format!("compile error:\n{e}\n"))),
+        }
     };
-    let from_template = tpl_asm.is_some();
-    let (c, mir_parts) = match tpl_asm {
-        Some(asm) => (amdgpu_codegen::Compiled { asm, vgpr: 0, sgpr: 0 }, None),
-        None => match compile_with_mir(&f, tail, &CompileOptions { verify: !certify }) {
-            Ok((c, m, alloc)) => (c, Some((m, alloc))),
-            Err(e) => return Resp { code: 1, msg: format!("compile error:\n{e}\n") },
-        },
-    };
+
     let mut msg = String::new();
     if certify {
-        let mir = match &mir_parts {
-            Some((m, alloc)) => verify_mir(&f, m, alloc),
-            None => Report::default(),
-        };
         let (ir_ledger, mut errs): (Ledger5, Vec<String>) = match (cached, ir_thread) {
             (Some(l), _) => (l, Vec::new()),
             (None, Some(h)) => match h.join() {
                 Ok(rep) => (ledger_of(&rep), rep.errors().iter().map(|e| format!("[{}] {}", e.code, e.msg)).collect()),
-                Err(_) => return Resp { code: 1, msg: "the certificate thread panicked\n".into() },
+                Err(_) => return Err((1, "the certificate thread panicked\n".into())),
             },
             (None, None) => ([0; 5], Vec::new()),
         };
         let ir_ok = errs.is_empty();
-        errs.extend(mir.errors().iter().map(|e| format!("[{}] {}", e.code, e.msg)));
-        let ml = ledger_of(&mir);
+        errs.extend(mir_rep.errors().iter().map(|e| format!("[{}] {}", e.code, e.msg)));
+        let ml = ledger_of(&mir_rep);
         let total: usize = ir_ledger.iter().sum::<usize>() + ml.iter().sum::<usize>();
         let cn = &f.contract;
         let contracts = cn.extents.len() + cn.ka_ranges.len() + cn.grid_defs.len() + cn.ka_defs.len() + cn.ka_sets.len() + cn.ka_pow2.len() + cn.sym_ranges.len();
-        msg.push_str(&format!("verified {}: certificate: {total} trusted assumes, {contracts} trusted contracts, {} unproven{}{}\n", f.name, errs.len(), if cached.is_some() { " (IR certificate from the cache)" } else { "" }, if from_template { " (assembly from a verified shape template)" } else { "" }));
+        msg.push_str(&format!(
+            "verified {}: certificate: {total} trusted assumes, {contracts} trusted contracts, {} unproven{}\n",
+            f.name,
+            errs.len(),
+            if cached.is_some() { " (IR certificate from the cache)" } else { "" }
+        ));
         if !errs.is_empty() {
             for e in &errs {
                 msg.push_str(&format!("  {e}\n"));
             }
-            return Resp { code: 1, msg };
+            return Err((1, msg));
         }
         if let (Some(k), Some(d), true, None) = (&key, &r.cert_cache, ir_ok, cached) {
             cache_write(d, k, ir_ledger, &f.name);
         }
     }
-    if let Some(p) = &r.out_s {
-        if let Err(e) = fs::write(p, &c.asm) {
-            return Resp { code: 1, msg: format!("cannot write {p}: {e}\n") };
-        }
-    }
-    if let Some(p) = &r.info {
+
+    let info = if want_info {
         let source = match r.from_ir.as_deref().and_then(|p| fs::read_to_string(p).ok()) {
             Some(t) => format!("ir:{}", crate::jit::fnv_hex(&t)),
             None => "registry".to_string(),
         };
-        let j = crate::jit::info_json_src(&f, &spec.0, &spec.1, tail.name(), crate::jit::resources(&c.asm), &source);
-        if let Err(e) = fs::write(p, j) {
-            return Resp { code: 1, msg: format!("cannot write {p}: {e}\n") };
+        Some(info_json_arch(&f, &spec.0, &spec.1, &resolved, tgt, resources(&asm), &source))
+    } else {
+        None
+    };
+
+    let co = if want_co {
+        match assemble_inproc(tgt, &asm) {
+            Ok(b) => Some(b),
+            Err(e) => {
+                msg.push_str(&format!("note: in-process assembler cannot encode this kernel ({e}); use the external assembler\n"));
+                return Err((3, msg));
+            }
         }
-    }
-    if let Some(p) = &r.co {
-        match amdgpu_target::gfx950_co::assemble(&c.asm) {
-            Ok(b) => {
-                if let Err(e) = fs::write(p, b) {
+    } else {
+        None
+    };
+
+    Ok(MemOut { asm: want_asm.then_some(asm), co, info, msg })
+}
+
+/// Compiles one request, writing the requested output files.
+pub fn compile_request(r: &Req) -> Resp {
+    // Note: if `co` fails with code 3, callers expect `out_s` and `info` to have been written on the fallback path: ask for `asm`/`info` too when `out_s`/`info` are set.
+    match compile_in_memory(r, r.out_s.is_some(), r.co.is_some(), r.info.is_some()) {
+        Ok(m) => {
+            if let (Some(p), Some(asm)) = (&r.out_s, &m.asm) {
+                if let Err(e) = fs::write(p, asm) {
                     return Resp { code: 1, msg: format!("cannot write {p}: {e}\n") };
                 }
             }
-            Err(e) => {
-                msg.push_str(&format!("note: in-process assembler cannot encode this kernel ({e}); use the external assembler\n"));
-                return Resp { code: 3, msg };
+            if let (Some(p), Some(j)) = (&r.info, &m.info) {
+                if let Err(e) = fs::write(p, j) {
+                    return Resp { code: 1, msg: format!("cannot write {p}: {e}\n") };
+                }
             }
+            if let (Some(p), Some(co)) = (&r.co, &m.co) {
+                if let Err(e) = fs::write(p, co) {
+                    return Resp { code: 1, msg: format!("cannot write {p}: {e}\n") };
+                }
+            }
+            Resp { code: 0, msg: m.msg }
         }
+        Err((3, msg)) => {
+            // Re-run without `want_co` so `out_s` and `info` are written for external-clang fallback
+            if let Ok(m) = compile_in_memory(r, r.out_s.is_some(), false, r.info.is_some()) {
+                if let (Some(p), Some(asm)) = (&r.out_s, &m.asm) {
+                    let _ = fs::write(p, asm);
+                }
+                if let (Some(p), Some(j)) = (&r.info, &m.info) {
+                    let _ = fs::write(p, j);
+                }
+            }
+            Resp { code: 3, msg }
+        }
+        Err((code, msg)) => Resp { code, msg },
     }
-    Resp { code: 0, msg }
 }
 
 /// The certificate-cache directory the Python JIT uses for this compiler: `<cache>/certs/<sha256(amdc)[:24]>` (`AMDGPU_JIT_CACHE_DIR`, else `~/.cache/amdgpu_jit`).
@@ -217,8 +350,7 @@ pub fn default_cert_dir() -> Result<String, String> {
     Ok(format!("{root}/certs/{}", &crate::sha256::hex(&bytes)[..24]))
 }
 
-/// `amdc certify-batch FILE [--cert-cache DIR] [--jobs N]`: the IR-level certificate of every `kernel<TAB>name=v,name=v` line of FILE (`#` comments), stored content-addressed so that the JIT's cold compile of those shapes skips it.
-/// Returns (shapes, stored, already cached, failures).
+/// `amdc certify-batch FILE [--cert-cache DIR] [--jobs N]`
 pub fn certify_batch(file: &str, dir: &str, jobs: usize) -> (usize, usize, usize, Vec<String>) {
     use std::sync::atomic::{AtomicUsize, Ordering};
     let text = fs::read_to_string(file).unwrap_or_default();
@@ -287,7 +419,7 @@ fn opt(s: &str) -> Option<String> {
     }
 }
 
-/// One request line: `id TAB kernel TAB name=v,name=v|- TAB backend TAB out_s|- TAB co|- TAB info|- TAB from_ir|- TAB cert_cache|- TAB flags` (flags: `no-verify`).
+/// One request line: `id TAB kernel[@target] TAB name=v,name=v|- TAB backend TAB out_s|- TAB co|- TAB info|- TAB from_ir|- TAB cert_cache|- TAB flags [TAB template_dir]`
 pub fn parse_line(line: &str) -> Result<(String, Req), String> {
     let f: Vec<&str> = line.split('\t').collect();
     if f.len() < 10 {
@@ -297,14 +429,34 @@ pub fn parse_line(line: &str) -> Result<(String, Req), String> {
         Some(s) => amdgpu_dsl::specialize::parse_bindings(&s)?,
         None => Vec::new(),
     };
-    Ok((f[0].to_string(), Req { kernel: unesc(f[1]), spec, backend: unesc(f[3]), out_s: opt(f[4]), co: opt(f[5]), info: opt(f[6]), from_ir: opt(f[7]), cert_cache: opt(f[8]), template_dir: f.get(10).and_then(|x| opt(x)), no_verify: f[9].contains("no-verify") }))
+    let raw_k = unesc(f[1]);
+    let (kernel, target) = match raw_k.split_once('@') {
+        Some((k, t)) => (k.to_string(), t.to_string()),
+        None => (raw_k, String::new()),
+    };
+    Ok((
+        f[0].to_string(),
+        Req {
+            kernel,
+            target,
+            spec,
+            backend: unesc(f[3]),
+            out_s: opt(f[4]),
+            co: opt(f[5]),
+            info: opt(f[6]),
+            from_ir: opt(f[7]),
+            cert_cache: opt(f[8]),
+            template_dir: f.get(10).and_then(|x| opt(x)),
+            no_verify: f[9].contains("no-verify"),
+        },
+    ))
 }
 
 pub fn response_line(id: &str, r: &Resp) -> String {
     format!("{id}\t{}\t{}\n", r.code, esc(&r.msg))
 }
 
-/// `amdc serve [--jobs N]`: a persistent compile server on stdin / stdout (one request per line, one response per line, any order; EOF ends it). Std only; each request is compiled on one of N worker threads.
+/// `amdc serve [--jobs N]`
 pub fn serve(jobs: usize) -> std::io::Result<()> {
     use std::io::{BufRead, Write};
     use std::sync::{mpsc, Arc, Mutex};

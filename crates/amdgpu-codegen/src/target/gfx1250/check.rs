@@ -30,17 +30,59 @@ enum Ctr {
     VmVsrc,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+struct RegBits([u64; 20]);
+
+impl Default for RegBits {
+    fn default() -> Self {
+        Self([0; 20])
+    }
+}
+
+impl RegBits {
+    #[inline]
+    fn set(&mut self, bit: usize) {
+        if bit < 20 * 64 {
+            self.0[bit >> 6] |= 1u64 << (bit & 63);
+        }
+    }
+    #[inline]
+    fn is_empty(&self) -> bool {
+        self.0.iter().all(|&w| w == 0)
+    }
+    #[inline]
+    fn hits(&self, o: &Self) -> bool {
+        let mut acc = 0u64;
+        for i in 0..20 {
+            acc |= self.0[i] & o.0[i];
+        }
+        acc != 0
+    }
+    #[inline]
+    fn or_assign(&mut self, o: &Self) {
+        for i in 0..20 {
+            self.0[i] |= o.0[i];
+        }
+    }
+    #[inline]
+    fn vgpr_only(&self) -> Self {
+        let mut out = [0u64; 20];
+        out[..17].copy_from_slice(&self.0[..17]);
+        Self(out)
+    }
+}
+
 /// One outstanding operation: (counter, the instruction that issued it). Value: (younger, event class, registers it writes, registers it
 /// reads).
 type Key = (Ctr, (usize, usize), u8);
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 struct Item {
     younger: u32,
     /// younger operations of the same counter AND event class (in order with this one)
     same: u32,
     class: u8,
-    dst: Vec<u32>,
-    src: Vec<u32>,
+    dst: RegBits,
+    src: RegBits,
 }
 
 #[derive(Clone, Debug, PartialEq, Default)]
@@ -48,15 +90,43 @@ struct State {
     items: BTreeMap<Key, Item>,
     /// the wave's scheduling mode (None: unknown, treated as relaxed)
     mode: Option<u8>,
+    /// Union of `v.dst` over `Load | Ds | Km | VaVdst` items (conservative fast-reject for `reads.hits`).
+    u_rd: RegBits,
+    /// Union of `v.dst` (`Load | Ds | Km | VaVdst`) and `v.src` (`X | VaVdst | VmVsrc`) (conservative fast-reject for `writes.hits`).
+    u_wr: RegBits,
 }
 
-const VGPR_LIMIT: u32 = 0x1_0000;
+impl State {
+    #[inline]
+    fn add_union(&mut self, c: Ctr, dst: &RegBits, src: &RegBits) {
+        if matches!(c, Ctr::Load | Ctr::Ds | Ctr::Km | Ctr::VaVdst) {
+            self.u_rd.or_assign(dst);
+            self.u_wr.or_assign(dst);
+        }
+        if matches!(c, Ctr::X | Ctr::VaVdst | Ctr::VmVsrc) {
+            self.u_wr.or_assign(src);
+        }
+    }
+    fn rebuild_unions(&mut self) {
+        self.u_rd = RegBits::default();
+        self.u_wr = RegBits::default();
+        for (k, v) in &self.items {
+            if matches!(k.0, Ctr::Load | Ctr::Ds | Ctr::Km | Ctr::VaVdst) {
+                self.u_rd.or_assign(&v.dst);
+                self.u_wr.or_assign(&v.dst);
+            }
+            if matches!(k.0, Ctr::X | Ctr::VaVdst | Ctr::VmVsrc) {
+                self.u_wr.or_assign(&v.src);
+            }
+        }
+    }
+}
 
-fn keys(m: &MFunction, a: &Alloc, slots: &[u32]) -> Vec<u32> {
-    let mut out = Vec::new();
+fn keys(m: &MFunction, a: &Alloc, slots: &[u32]) -> RegBits {
+    let mut out = RegBits::default();
     for &s in slots {
         if s == VCC {
-            out.push(0x3_0000);
+            out.set(1279);
             continue;
         }
         if s == SCC {
@@ -64,8 +134,12 @@ fn keys(m: &MFunction, a: &Alloc, slots: &[u32]) -> Vec<u32> {
         }
         let (t, off) = (s / 16, s % 16);
         let Some(&p) = a.phys.get(t as usize) else { continue };
+        if p == u32::MAX {
+            continue;
+        }
         let c = m.vreg_class(t);
-        out.push(if c.is_scalar() { 0x2_0000 + p + off } else { p + off });
+        let bit = if c.is_scalar() { 1088 + (p + off) as usize } else { (p + off) as usize };
+        out.set(bit);
     }
     out
 }
@@ -98,22 +172,24 @@ fn ctr_name(c: Ctr) -> &'static str {
 }
 
 /// No completion by counter saturation for va_vdst (`vm = false`) / vm_vsrc (`vm = true`): `AMDC_MODE2_NOSAT=1` (both) / `vm` (vm_vsrc only).
+#[inline]
 pub fn mode2_nosat(vm: bool) -> bool {
     if mode2_llvm() {
         return true;
     }
-    match std::env::var("AMDC_MODE2_NOSAT").ok().as_deref() {
-        Some("1") => true,
-        Some("vm") => vm,
-        _ => false,
+    if vm {
+        crate::env_flags::get(|f| f.mode2_nosat_vm, || matches!(std::env::var("AMDC_MODE2_NOSAT").ok().as_deref(), Some("1" | "vm")))
+    } else {
+        crate::env_flags::get(|f| f.mode2_nosat_all, || std::env::var("AMDC_MODE2_NOSAT").ok().as_deref() == Some("1"))
     }
 }
 
 /// The public-LLVM mode-2 wait model (the default; `AMDC_MODE2_LLVM=0`: the former model, A/B only; SIInsertWaitcnts, expert mode): no completion by counter saturation (a dependency
 /// is always waited for, the count capped at the counter's max - 1) and, while VALU operations of more than one event class (XDL / TRANS /
 /// the rest) are outstanding, the va_vdst counter decrements out of order, so only a wait for 0 completes a VALU operation.
+#[inline]
 pub fn mode2_llvm() -> bool {
-    std::env::var("AMDC_MODE2_LLVM").map_or(true, |v| v != "0")
+    crate::env_flags::get(|f| f.mode2_llvm, || std::env::var("AMDC_MODE2_LLVM").map_or(true, |v| v != "0"))
 }
 
 fn va_mixed(st: &State) -> bool {
@@ -126,21 +202,27 @@ fn va_mixed(st: &State) -> bool {
 
 /// A wait for `n` on counter `c`.
 fn wait(st: &mut State, c: Ctr, n: u32) {
-    // an event class completes in order, the classes out of order with each other: while an operation is outstanding so are the `same`
-    // younger operations of its class, so the counter is at least same + 1; a wait for n <= same therefore completes it (with one class
-    // pending, same = younger). The scalar loads (and the scalar translations) complete out of order: only n = 0.
     let ooo = matches!(c, Ctr::Km) || (c == Ctr::X && st.items.iter().any(|(k, _)| k.0 == Ctr::X && k.2 == 1)) || (c == Ctr::VaVdst && mode2_llvm() && va_mixed(st));
     let done: Vec<Key> = st.items.iter().filter(|(k, v)| k.0 == c && (n == 0 || (!ooo && v.same >= n))).map(|(k, _)| *k).collect();
+    if done.is_empty() {
+        return;
+    }
+    let also_x_vm = matches!(c, Ctr::Load | Ctr::Store | Ctr::Ds);
     for k in done {
         st.items.remove(&k);
-        // a completed load / store / LDS operation has also finished its translation and its source reads
-        if matches!(c, Ctr::Load | Ctr::Store | Ctr::Ds) {
-            st.items.retain(|kk, _| !(kk.1 == k.1 && matches!(kk.0, Ctr::X | Ctr::VmVsrc)));
+        if also_x_vm {
+            for cls in 0..=2u8 {
+                st.items.remove(&(Ctr::VmVsrc, k.1, cls));
+            }
+            for cls in 0..=1u8 {
+                st.items.remove(&(Ctr::X, k.1, cls));
+            }
         }
     }
+    st.rebuild_unions();
 }
 
-fn issue(st: &mut State, c: Ctr, at: (usize, usize), class: u8, dst: Vec<u32>, src: Vec<u32>, weight: u32) {
+fn issue(st: &mut State, c: Ctr, at: (usize, usize), class: u8, dst: RegBits, src: RegBits, weight: u32) {
     for (k, v) in st.items.iter_mut() {
         if k.0 == c {
             v.younger = (v.younger + weight).min(64);
@@ -149,9 +231,6 @@ fn issue(st: &mut State, c: Ctr, at: (usize, usize), class: u8, dst: Vec<u32>, s
             }
         }
     }
-    // counter saturation: the hardware counter holds at most `max` outstanding operations, and an event class completes in order, so an
-    // operation followed by `max` younger operations of its own class cannot still be outstanding (va_vdst 4 bits / vm_vsrc 3 bits: LLVM
-    // AMDGPUWaitcntUtils VaVdstMax 15, VmVsrcMax 7; the memory counters 6 bits). Not for the out-of-order scalar loads.
     let max = match c {
         Ctr::VaVdst => 15,
         Ctr::VmVsrc => 7,
@@ -159,15 +238,20 @@ fn issue(st: &mut State, c: Ctr, at: (usize, usize), class: u8, dst: Vec<u32>, s
         Ctr::X if class == 0 => 63,
         _ => u32::MAX,
     };
-    // (AMDC_MODE2_NOSAT=1: no completion by saturation for the ALU counters - the hardware counter may saturate without stalling issue; the
-    // waits are then counted at most max - 1, see mode2_plan)
     let nosat = mode2_nosat(c == Ctr::VmVsrc) && matches!(c, Ctr::VaVdst | Ctr::VmVsrc);
+    let mut evicted = false;
     if !nosat {
+        let before = st.items.len();
         st.items.retain(|kk, v| !(kk.0 == c && v.class == class && v.same >= max));
+        evicted = st.items.len() != before;
     }
     let k = (c, at, class);
-    let it = Item { younger: 0, same: 0, class, dst, src };
-    st.items.insert(k, it);
+    let replaced = st.items.insert(k, Item { younger: 0, same: 0, class, dst, src }).is_some();
+    if evicted || replaced {
+        st.rebuild_unions();
+    } else {
+        st.add_union(c, &dst, &src);
+    }
 }
 
 fn merge(a: &State, b: &State) -> State {
@@ -179,7 +263,8 @@ fn merge(a: &State, b: &State) -> State {
                 x.same = x.same.min(v.same);
             }
             None => {
-                r.items.insert(*k, v.clone());
+                r.items.insert(*k, *v);
+                r.add_union(k.0, &v.dst, &v.src);
             }
         }
     }
@@ -201,6 +286,99 @@ pub fn verify_mode(m: &MFunction, a: &Alloc, mode0: u8) -> Vec<(u32, bool, Strin
     verify_mode_pairs(m, a, mode0, &std::collections::HashSet::new())
 }
 
+#[derive(Clone, Copy)]
+enum PreKind {
+    WaitCtr(Option<Ctr>, u32),
+    WaitAlu(u32, u32),
+    SetMode(u8),
+    Op {
+        reads: RegBits,
+        writes: RegBits,
+        vsrc: RegBits,
+        vdst: RegBits,
+        valu: bool,
+        val_class: u8,
+        val_w: u32,
+        my_load: Option<Ctr>,
+        smem: bool,
+        mem_space: Option<(Space, bool, u8)>,
+    },
+}
+
+fn predecode_mir(m: &MFunction, a: &Alloc, pair_second: Option<&std::collections::HashSet<(usize, usize)>>, orig: Option<&[Vec<Option<usize>>]>) -> Vec<Vec<PreKind>> {
+    m.blocks
+        .iter()
+        .enumerate()
+        .map(|(bi, b)| {
+            b.insts
+                .iter()
+                .enumerate()
+                .map(|(ii, inst)| match inst.op {
+                    MOp::SWaitCtr => {
+                        let c = match inst.imm >> 8 {
+                            0 => Some(Ctr::Load),
+                            1 => Some(Ctr::Store),
+                            2 => Some(Ctr::Ds),
+                            3 => Some(Ctr::Km),
+                            4 => Some(Ctr::X),
+                            _ => None,
+                        };
+                        PreKind::WaitCtr(c, (inst.imm & 0xff) as u32)
+                    }
+                    MOp::SWaitAlu => {
+                        let d = inst.imm as u32;
+                        PreKind::WaitAlu((d >> 12) & 0xf, (d >> 2) & 0x7)
+                    }
+                    MOp::SSetSchedMode => PreKind::SetMode(inst.imm as u8),
+                    _ => {
+                        let e = effects(m, inst);
+                        let reads = keys(m, a, &e.reads);
+                        let writes = keys(m, a, &e.writes);
+                        let vsrc = reads.vgpr_only();
+                        let vdst = writes.vgpr_only();
+                        let valu = is_valu(inst.op);
+                        let second = if let Some(ps) = pair_second {
+                            ps.contains(&(bi, ii))
+                        } else if let Some(or) = orig {
+                            or[bi].get(ii).copied().flatten().map_or(false, |o| super::vopd::is_second(bi, o))
+                        } else {
+                            false
+                        };
+                        let val_w = if second { 0 } else if matches!(inst.op, MOp::VWmmaScaleF32_32x16x128F4 | MOp::VWmmaScaleF32_32x16x128F4Z) { 2 } else { 1 };
+                        let my_load = if e.smem || e.writes.is_empty() {
+                            None
+                        } else {
+                            e.mem.as_ref().map(|ma| match ma.space {
+                                Space::Global => Ctr::Load,
+                                Space::Lds => Ctr::Ds,
+                            })
+                        };
+                        let mem_space = e.mem.as_ref().map(|ma| {
+                            let cls = match ma.space {
+                                Space::Global => if crate::op_attrs::attrs(inst.op).mnemonic.starts_with("buffer") { 2 } else { 0 },
+                                Space::Lds => 1,
+                            };
+                            (ma.space, !e.writes.is_empty(), cls)
+                        });
+                        PreKind::Op {
+                            reads,
+                            writes,
+                            vsrc,
+                            vdst,
+                            valu,
+                            val_class: if valu { valu_class(inst.op) } else { 0 },
+                            val_w,
+                            my_load,
+                            smem: e.smem,
+                            mem_space,
+                        }
+                    }
+                })
+                .collect()
+        })
+        .collect()
+}
+
 /// `verify_mode` where the instructions at `pair_second` (block, index) are the second component of a VOPD pair: the pair issues as ONE
 /// VALU instruction, so it adds one (not two) to the younger-operation counts.
 pub fn verify_mode_pairs(m: &MFunction, a: &Alloc, mode0: u8, pair_second: &std::collections::HashSet<(usize, usize)>) -> Vec<(u32, bool, String)> {
@@ -215,125 +393,100 @@ pub fn verify_mode_pairs(m: &MFunction, a: &Alloc, mode0: u8, pair_second: &std:
             Term::Endpgm => vec![],
         })
         .collect();
-    // a kernel whose waves branch on their wave index (the vendor's role switch): each wave role's own CFG (a path that changes role
-    // mid-life is not executed by any wave), the findings of all roles together
-    let role_succs: Vec<Vec<Vec<usize>>> = match crate::roles::role_cfg(m, &succ) {
+    let pre = predecode_mir(m, a, Some(pair_second), None);
+    let xn = super::xnack();
+    let mut role_succs: Vec<Vec<Vec<usize>>> = match crate::roles::role_cfg(m, &succ) {
         Some(rc) => rc.succs,
         None => vec![succ.clone()],
     };
+    role_succs.sort();
+    role_succs.dedup();
     let mut errs: BTreeMap<(usize, usize, Ctr), (u32, bool, String)> = BTreeMap::new();
     for succ in &role_succs {
-    let mut entry: Vec<Option<State>> = vec![None; n];
-    entry[0] = Some(State { items: BTreeMap::new(), mode: Some(mode0) });
-    for _round in 0..200 {
-        let mut changed = false;
-        for bi in 0..n {
+        let mut entry: Vec<Option<State>> = vec![None; n];
+        entry[0] = Some(State { mode: Some(mode0), ..Default::default() });
+        let mut dirty = vec![false; n];
+        let mut q = std::collections::VecDeque::new();
+        dirty[0] = true;
+        q.push_back(0usize);
+        let mut visits = 0usize;
+        let max_visits = n.saturating_mul(200).max(200);
+        while let Some(bi) = q.pop_front() {
+            dirty[bi] = false;
+            visits += 1;
+            if visits > max_visits {
+                break;
+            }
             let Some(mut st) = entry[bi].clone() else { continue };
-            for (ii, inst) in m.blocks[bi].insts.iter().enumerate() {
-                // the author's waits
-                match inst.op {
-                    MOp::SWaitCtr => {
-                        let c = match inst.imm >> 8 {
-                            0 => Some(Ctr::Load),
-                            1 => Some(Ctr::Store),
-                            2 => Some(Ctr::Ds),
-                            3 => Some(Ctr::Km),
-                            4 => Some(Ctr::X),
-                            _ => None,
-                        };
+            for (ii, pk) in pre[bi].iter().enumerate() {
+                match *pk {
+                    PreKind::WaitCtr(c, cnt) => {
                         if let Some(c) = c {
-                            wait(&mut st, c, (inst.imm & 0xff) as u32);
+                            wait(&mut st, c, cnt);
                         }
-                        continue;
                     }
-                    MOp::SWaitAlu => {
-                        let d = inst.imm as u32;
-                        wait(&mut st, Ctr::VaVdst, (d >> 12) & 0xf);
-                        wait(&mut st, Ctr::VmVsrc, (d >> 2) & 0x7);
-                        continue;
+                    PreKind::WaitAlu(vd, vm) => {
+                        wait(&mut st, Ctr::VaVdst, vd);
+                        wait(&mut st, Ctr::VmVsrc, vm);
                     }
-                    MOp::SSetSchedMode => {
-                        st.mode = Some(inst.imm as u8);
-                        continue;
+                    PreKind::SetMode(md) => {
+                        st.mode = Some(md);
                     }
-                    _ => {}
-                }
-                let e = effects(m, inst);
-                let reads = keys(m, a, &e.reads);
-                let writes = keys(m, a, &e.writes);
-                let valu = is_valu(inst.op);
-                let relaxed = st.mode != Some(0);
-                // a load overwriting the destination of an older load of the SAME in-order counter needs no wait: LOADcnt / DScnt
-                // operations return in issue order, so the younger load's data lands last (LLVM SIInsertWaitcnts waits on a WAW only
-                // across different VMEM types; `hazards::pad_inflight_waw` makes the same exception)
-                let my_load = if e.smem || e.writes.is_empty() {
-                    None
-                } else {
-                    e.mem.as_ref().map(|ma| match ma.space {
-                        crate::sched::effects::Space::Global => Ctr::Load,
-                        crate::sched::effects::Space::Lds => Ctr::Ds,
-                    })
-                };
-                // dependencies on outstanding operations
-                for (k, v) in &st.items {
-                    let hit = |xs: &[u32], ys: &[u32]| xs.iter().any(|x| ys.contains(x));
-                    let dep = match k.0 {
-                        Ctr::Load | Ctr::Ds => hit(&reads, &v.dst) || (hit(&writes, &v.dst) && my_load != Some(k.0)),
-                        Ctr::Km => hit(&reads, &v.dst) || hit(&writes, &v.dst),
-                        Ctr::Store => false,
-                        Ctr::X => hit(&writes, &v.src),
-                        Ctr::VaVdst => relaxed && !valu && (hit(&reads, &v.dst) || hit(&writes, &v.dst) || hit(&writes, &v.src)),
-                        Ctr::VmVsrc => relaxed && hit(&writes, &v.src),
-                    };
-                    if dep {
-                        let (pb, pi) = k.1;
-                        errs.entry((bi, ii, k.0)).or_insert((
-                            inst.stmt,
-                            false,
-                            format!(
-                                "block {} instruction {ii} (`{}`): needs {} for the operation at block {} instruction {pi} (`{}`){}",
-                                m.blocks[bi].label,
-                                crate::op_attrs::attrs(inst.op).mnemonic,
-                                ctr_name(k.0),
-                                m.blocks[pb].label,
-                                crate::op_attrs::attrs(m.blocks[pb].insts[pi].op).mnemonic,
-                                if matches!(k.0, Ctr::VaVdst | Ctr::VmVsrc) { " (relaxed scheduling mode)" } else { "" }
-                            ),
-                        ));
-                    }
-                }
-                // the new operation
-                let at = (bi, ii);
-                if e.smem {
-                    issue(&mut st, Ctr::Km, at, 0, writes.clone(), reads.clone(), 1);
-                    if super::xnack() {
-                        issue(&mut st, Ctr::X, at, 1, vec![], reads.clone(), 1);
-                    }
-                } else if let Some(ma) = &e.mem {
-                    let vsrc: Vec<u32> = reads.iter().copied().filter(|r| *r < VGPR_LIMIT).collect();
-                    match ma.space {
-                        Space::Global => {
-                            let c = if !e.writes.is_empty() { Ctr::Load } else { Ctr::Store };
-                            issue(&mut st, c, at, 0, writes.clone(), reads.clone(), 1);
-                            if super::xnack() {
-                                issue(&mut st, Ctr::X, at, 0, vec![], reads.clone(), 1);
+                    PreKind::Op { ref reads, ref writes, ref vsrc, ref vdst, valu, val_class, val_w, my_load, smem, mem_space } => {
+                        if reads.hits(&st.u_rd) || writes.hits(&st.u_wr) {
+                            let relaxed = st.mode != Some(0);
+                            for (k, v) in &st.items {
+                                let dep = match k.0 {
+                                    Ctr::Load | Ctr::Ds => reads.hits(&v.dst) || (writes.hits(&v.dst) && my_load != Some(k.0)),
+                                    Ctr::Km => reads.hits(&v.dst) || writes.hits(&v.dst),
+                                    Ctr::Store => false,
+                                    Ctr::X => writes.hits(&v.src),
+                                    Ctr::VaVdst => relaxed && !valu && (reads.hits(&v.dst) || writes.hits(&v.dst) || writes.hits(&v.src)),
+                                    Ctr::VmVsrc => relaxed && writes.hits(&v.src),
+                                };
+                                if dep {
+                                    let inst = &m.blocks[bi].insts[ii];
+                                    let (pb, pi) = k.1;
+                                    errs.entry((bi, ii, k.0)).or_insert((
+                                        inst.stmt,
+                                        false,
+                                        format!(
+                                            "block {} instruction {ii} (`{}`): needs {} for the operation at block {} instruction {pi} (`{}`){}",
+                                            m.blocks[bi].label,
+                                            crate::op_attrs::attrs(inst.op).mnemonic,
+                                            ctr_name(k.0),
+                                            m.blocks[pb].label,
+                                            crate::op_attrs::attrs(m.blocks[pb].insts[pi].op).mnemonic,
+                                            if matches!(k.0, Ctr::VaVdst | Ctr::VmVsrc) { " (relaxed scheduling mode)" } else { "" }
+                                        ),
+                                    ));
+                                }
                             }
-                            let class = if crate::op_attrs::attrs(inst.op).mnemonic.starts_with("buffer") { 2 } else { 0 };
-                            issue(&mut st, Ctr::VmVsrc, at, class, vec![], vsrc, 1);
                         }
-                        Space::Lds => {
-                            // every LDS operation (loads, stores, the transposing loads) counts on DScnt, in order (LLVM: one event,
-                            // LDS_ACCESS): a store younger than a load is one of the "n youngest" a wait for n leaves outstanding
-                            issue(&mut st, Ctr::Ds, at, 0, writes.clone(), reads.clone(), 1);
-                            issue(&mut st, Ctr::VmVsrc, at, 1, vec![], vsrc, 1);
+                        let at = (bi, ii);
+                        if smem {
+                            issue(&mut st, Ctr::Km, at, 0, *writes, *reads, 1);
+                            if xn {
+                                issue(&mut st, Ctr::X, at, 1, RegBits::default(), *reads, 1);
+                            }
+                        } else if let Some((space, has_wr, cls)) = mem_space {
+                            match space {
+                                Space::Global => {
+                                    let c = if has_wr { Ctr::Load } else { Ctr::Store };
+                                    issue(&mut st, c, at, 0, *writes, *reads, 1);
+                                    if xn {
+                                        issue(&mut st, Ctr::X, at, 0, RegBits::default(), *reads, 1);
+                                    }
+                                    issue(&mut st, Ctr::VmVsrc, at, cls, RegBits::default(), *vsrc, 1);
+                                }
+                                Space::Lds => {
+                                    issue(&mut st, Ctr::Ds, at, 0, *writes, *reads, 1);
+                                    issue(&mut st, Ctr::VmVsrc, at, cls, RegBits::default(), *vsrc, 1);
+                                }
+                            }
+                        } else if valu && (!vdst.is_empty() || !vsrc.is_empty()) {
+                            issue(&mut st, Ctr::VaVdst, at, val_class, *vdst, *vsrc, val_w);
                         }
-                    }
-                } else if valu {
-                    let w = if pair_second.contains(&(bi, ii)) { 0 } else if matches!(inst.op, MOp::VWmmaScaleF32_32x16x128F4 | MOp::VWmmaScaleF32_32x16x128F4Z) { 2 } else { 1 };
-                    let vd: Vec<u32> = writes.iter().copied().filter(|r| *r < VGPR_LIMIT).collect();
-                    let vs: Vec<u32> = reads.iter().copied().filter(|r| *r < VGPR_LIMIT).collect();
-                    if !vd.is_empty() || !vs.is_empty() {
-                        issue(&mut st, Ctr::VaVdst, at, valu_class(inst.op), vd, vs, w);
                     }
                 }
             }
@@ -344,14 +497,13 @@ pub fn verify_mode_pairs(m: &MFunction, a: &Alloc, mode0: u8, pair_second: &std:
                 };
                 if entry[s].as_ref() != Some(&merged) {
                     entry[s] = Some(merged);
-                    changed = true;
+                    if !dirty[s] {
+                        dirty[s] = true;
+                        q.push_back(s);
+                    }
                 }
             }
         }
-        if !changed {
-            break;
-        }
-    }
     }
     let mut out: Vec<(u32, bool, String)> = errs.into_values().collect();
     // the software hazards: the author's instructions must already satisfy them
@@ -462,118 +614,104 @@ pub fn mode2_plan(m: &MFunction, a: &Alloc, plan: &super::waits::Plan) -> Result
             Term::Endpgm => vec![],
         })
         .collect();
+    let pre = predecode_mir(&m2, a, None, Some(&orig));
+    let xn = super::xnack();
+    let m2_llvm = mode2_llvm();
+    let ns_va = mode2_nosat(false);
+    let ns_vm = mode2_nosat(true);
+    let m2_why = crate::env_flags::get(|f| f.mode2_why, || std::env::var_os("AMDC_MODE2_WHY").is_some());
     // the waits (block, index in m2) -> (va_vdst, vm_vsrc); only ever lowered
     let mut need: std::collections::BTreeMap<(usize, usize), (u32, u32)> = std::collections::BTreeMap::new();
     let mut entry: Vec<Option<State>> = vec![None; n];
-    entry[0] = Some(State { items: BTreeMap::new(), mode: Some(2) });
+    entry[0] = Some(State { mode: Some(2), ..Default::default() });
     for _round in 0..400 {
         let mut changed = false;
         for bi in 0..n {
             let Some(mut st) = entry[bi].clone() else { continue };
-            for (ii, inst) in m2.blocks[bi].insts.iter().enumerate() {
-                match inst.op {
-                    MOp::SWaitCtr => {
-                        let c = match inst.imm >> 8 {
-                            0 => Some(Ctr::Load),
-                            1 => Some(Ctr::Store),
-                            2 => Some(Ctr::Ds),
-                            3 => Some(Ctr::Km),
-                            4 => Some(Ctr::X),
-                            _ => None,
-                        };
+            for (ii, pk) in pre[bi].iter().enumerate() {
+                match *pk {
+                    PreKind::WaitCtr(c, cnt) => {
                         if let Some(c) = c {
-                            wait(&mut st, c, (inst.imm & 0xff) as u32);
+                            wait(&mut st, c, cnt);
                         }
-                        continue;
                     }
-                    MOp::SWaitAlu => {
-                        let d = inst.imm as u32;
-                        wait(&mut st, Ctr::VaVdst, (d >> 12) & 0xf);
-                        wait(&mut st, Ctr::VmVsrc, (d >> 2) & 0x7);
-                        continue;
+                    PreKind::WaitAlu(vd, vm) => {
+                        wait(&mut st, Ctr::VaVdst, vd);
+                        wait(&mut st, Ctr::VmVsrc, vm);
                     }
-                    MOp::SSetSchedMode => {
-                        st.mode = Some(inst.imm as u8);
-                        continue;
+                    PreKind::SetMode(md) => {
+                        st.mode = Some(md);
                     }
-                    _ => {}
-                }
-                let e = effects(&m2, inst);
-                let reads = keys(&m2, a, &e.reads);
-                let writes = keys(&m2, a, &e.writes);
-                let valu = is_valu(inst.op);
-                let relaxed = st.mode != Some(0);
-                // the waits this instruction needs (the planned one applied first, so a later round only lowers it)
-                let mut vd = 15u32;
-                let mut vm = 7u32;
-                if relaxed {
-                    let hit = |xs: &[u32], ys: &[u32]| xs.iter().any(|x| ys.contains(x));
-                    let mixed = mode2_llvm() && va_mixed(&st);
-                    for c in [Ctr::VaVdst, Ctr::VmVsrc] {
-                        for (k, v) in st.items.iter().filter(|(k, _)| k.0 == c) {
-                            let dep = match c {
-                                Ctr::VaVdst => !valu && (hit(&reads, &v.dst) || hit(&writes, &v.dst) || hit(&writes, &v.src)),
-                                _ => hit(&writes, &v.src),
-                            };
-                            if dep {
-                                if std::env::var("AMDC_MODE2_WHY").is_ok() && c == Ctr::VmVsrc {
-                                    let src = &m2.blocks[k.1 .0].insts[k.1 .1];
-                                    eprintln!("MODE2-WHY vm_vsrc: b{bi}.{ii} {:?} writes {:?} read by b{}.{} {:?} (srcs {:?})", inst.op, writes.iter().filter(|x| v.src.contains(x)).collect::<Vec<_>>(), k.1 .0, k.1 .1, src.op, v.src.iter().take(6).collect::<Vec<_>>());
-                                }
-                                // (the younger operations of its own event class: see `wait`; AMDC_MODE2_NOSAT: at most max - 1, a wait the counter can express)
-                                let cnt = if c == Ctr::VaVdst && mixed { 0 } else if mode2_nosat(c == Ctr::VmVsrc) { v.same.min(if c == Ctr::VaVdst { 14 } else { 6 }) } else { v.same };
-                                if c == Ctr::VaVdst {
-                                    vd = vd.min(cnt);
-                                } else {
-                                    vm = vm.min(cnt);
+                    PreKind::Op { ref reads, ref writes, ref vsrc, ref vdst, valu, val_class, val_w, smem, mem_space, .. } => {
+                        let relaxed = st.mode != Some(0);
+                        let mut vd = 15u32;
+                        let mut vm = 7u32;
+                        if relaxed && ((!valu && reads.hits(&st.u_rd)) || writes.hits(&st.u_wr)) {
+                            let mixed = m2_llvm && va_mixed(&st);
+                            for c in [Ctr::VaVdst, Ctr::VmVsrc] {
+                                for (k, v) in st.items.iter().filter(|(k, _)| k.0 == c) {
+                                    let dep = match c {
+                                        Ctr::VaVdst => !valu && (reads.hits(&v.dst) || writes.hits(&v.dst) || writes.hits(&v.src)),
+                                        _ => writes.hits(&v.src),
+                                    };
+                                    if dep {
+                                        if m2_why && c == Ctr::VmVsrc {
+                                            let inst = &m2.blocks[bi].insts[ii];
+                                            let src = &m2.blocks[k.1 .0].insts[k.1 .1];
+                                            eprintln!("MODE2-WHY vm_vsrc: b{bi}.{ii} {:?} -> b{}.{} {:?}", inst.op, k.1 .0, k.1 .1, src.op);
+                                        }
+                                        let cnt = if c == Ctr::VaVdst && mixed {
+                                            0
+                                        } else if if c == Ctr::VmVsrc { ns_vm } else { ns_va } {
+                                            v.same.min(if c == Ctr::VaVdst { 14 } else { 6 })
+                                        } else {
+                                            v.same
+                                        };
+                                        if c == Ctr::VaVdst {
+                                            vd = vd.min(cnt);
+                                        } else {
+                                            vm = vm.min(cnt);
+                                        }
+                                    }
                                 }
                             }
                         }
-                    }
-                }
-                if vd < 15 || vm < 7 {
-                    let e2 = need.entry((bi, ii)).or_insert((15, 7));
-                    if vd < e2.0 || vm < e2.1 {
-                        e2.0 = e2.0.min(vd);
-                        e2.1 = e2.1.min(vm);
-                        changed = true;
-                    }
-                }
-                if let Some(&(pv, pm)) = need.get(&(bi, ii)) {
-                    wait(&mut st, Ctr::VaVdst, pv);
-                    wait(&mut st, Ctr::VmVsrc, pm);
-                }
-                // the new operation (as in verify_mode)
-                let at = (bi, ii);
-                if e.smem {
-                    issue(&mut st, Ctr::Km, at, 0, writes.clone(), reads.clone(), 1);
-                    if super::xnack() {
-                        issue(&mut st, Ctr::X, at, 1, vec![], reads.clone(), 1);
-                    }
-                } else if let Some(ma) = &e.mem {
-                    let vsrc: Vec<u32> = reads.iter().copied().filter(|r| *r < VGPR_LIMIT).collect();
-                    match ma.space {
-                        Space::Global => {
-                            let c = if !e.writes.is_empty() { Ctr::Load } else { Ctr::Store };
-                            issue(&mut st, c, at, 0, writes.clone(), reads.clone(), 1);
-                            if super::xnack() {
-                                issue(&mut st, Ctr::X, at, 0, vec![], reads.clone(), 1);
+                        if vd < 15 || vm < 7 {
+                            let e2 = need.entry((bi, ii)).or_insert((15, 7));
+                            if vd < e2.0 || vm < e2.1 {
+                                e2.0 = e2.0.min(vd);
+                                e2.1 = e2.1.min(vm);
+                                changed = true;
                             }
-                            let class = if crate::op_attrs::attrs(inst.op).mnemonic.starts_with("buffer") { 2 } else { 0 };
-                            issue(&mut st, Ctr::VmVsrc, at, class, vec![], vsrc, 1);
                         }
-                        Space::Lds => {
-                            issue(&mut st, Ctr::Ds, at, 0, writes.clone(), reads.clone(), 1);
-                            issue(&mut st, Ctr::VmVsrc, at, 1, vec![], vsrc, 1);
+                        if let Some(&(pv, pm)) = need.get(&(bi, ii)) {
+                            wait(&mut st, Ctr::VaVdst, pv);
+                            wait(&mut st, Ctr::VmVsrc, pm);
                         }
-                    }
-                } else if valu {
-                    let second = orig[bi].get(ii).copied().flatten().map_or(false, |o| super::vopd::is_second(bi, o));
-                    let w = if second { 0 } else if matches!(inst.op, MOp::VWmmaScaleF32_32x16x128F4 | MOp::VWmmaScaleF32_32x16x128F4Z) { 2 } else { 1 };
-                    let vdst: Vec<u32> = writes.iter().copied().filter(|r| *r < VGPR_LIMIT).collect();
-                    let vs: Vec<u32> = reads.iter().copied().filter(|r| *r < VGPR_LIMIT).collect();
-                    if !vdst.is_empty() || !vs.is_empty() {
-                        issue(&mut st, Ctr::VaVdst, at, valu_class(inst.op), vdst, vs, w);
+                        let at = (bi, ii);
+                        if smem {
+                            issue(&mut st, Ctr::Km, at, 0, *writes, *reads, 1);
+                            if xn {
+                                issue(&mut st, Ctr::X, at, 1, RegBits::default(), *reads, 1);
+                            }
+                        } else if let Some((space, has_wr, cls)) = mem_space {
+                            match space {
+                                Space::Global => {
+                                    let c = if has_wr { Ctr::Load } else { Ctr::Store };
+                                    issue(&mut st, c, at, 0, *writes, *reads, 1);
+                                    if xn {
+                                        issue(&mut st, Ctr::X, at, 0, RegBits::default(), *reads, 1);
+                                    }
+                                    issue(&mut st, Ctr::VmVsrc, at, cls, RegBits::default(), *vsrc, 1);
+                                }
+                                Space::Lds => {
+                                    issue(&mut st, Ctr::Ds, at, 0, *writes, *reads, 1);
+                                    issue(&mut st, Ctr::VmVsrc, at, cls, RegBits::default(), *vsrc, 1);
+                                }
+                            }
+                        } else if valu && (!vdst.is_empty() || !vsrc.is_empty()) {
+                            issue(&mut st, Ctr::VaVdst, at, val_class, *vdst, *vsrc, val_w);
+                        }
                     }
                 }
             }
