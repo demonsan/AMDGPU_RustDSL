@@ -135,4 +135,21 @@ fn the_preloaded_kernarg_dwords_are_never_clobbered_before_their_copies() {
     // mutation: the old fixed pair s[6:7], over preloaded dwords 4-5
     let e = amdgpu_codegen::target::gfx1250::start_sequence_check(&f, Some(6)).err().expect("s[6:7] holds preloaded dwords");
     assert!(e.contains("ABI input"), "{e}");
+
+    // 30-dword opt-in preload (`preload_max = 30`): `s[2..31]` are ABI inputs, so the emitter picks `s[32:33]` and rejects `s[24:25]`
+    let f30 = amdgpu_kernels::registry::kernel_by_name("mla_g1250_qh16_p1").expect("mla_g1250_qh16_p1");
+    amdgpu_codegen::target::gfx1250::start_sequence_check(&f30, None).expect("30-dword preload emitter pair");
+    let e30 = amdgpu_codegen::target::gfx1250::start_sequence_check(&f30, Some(24)).err().expect("s[24:25] holds preloaded dwords 22-23");
+    assert!(e30.contains("ABI input"), "{e30}");
+}
+
+#[test]
+fn all_shipped_gfx1250_kernels_are_in_systematic_sweep() {
+    let sweep = amdgpu_kernels::gfx1250_kernel_names();
+    for k in amdgpu_kernels::probes::g1250_gemm_dispatch::shipped_kernel_names() {
+        assert!(sweep.contains(&k), "shipped GEMM kernel `{k}` is missing from gfx1250_kernel_names()");
+    }
+    for &k in amdgpu_kernels::probes::g1250_mla_dispatch::shipped_mla_kernel_names() {
+        assert!(sweep.contains(&k), "shipped MLA kernel `{k}` is missing from gfx1250_kernel_names()");
+    }
 }

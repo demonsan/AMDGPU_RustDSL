@@ -55,9 +55,24 @@ static void wait_deadline(hipEvent_t e, long ms, const char* what) {
 int main(int argc, char** argv) {
     g_blk = envi("BLOCK", 128);
     if (argc < 5) { std::fprintf(stderr, "usage: %s co kernel B ctx [H] [iters] [deadline_ms]\n", argv[0]); return 1; }
+    const int B = atoi(argv[3]), ctx = atoi(argv[4]);
+    std::string co_auto_buf;
     const char* co = argv[1];
     const char* kn = argv[2];
-    const int B = atoi(argv[3]), ctx = atoi(argv[4]);
+    if (std::strcmp(kn, "--auto") == 0) {
+        const int pages_auto = (ctx + 63) / 64;
+        kn = pages_auto <= 1 ? "mla_g1250_qh16_p1"
+           : pages_auto == 2 ? "mla_g1250_qh16_p2"
+           : pages_auto <= 4 ? "mla_g1250_qh16_p4"
+           : pages_auto <= 6 ? "mla_g1250_qh16_ws2"
+           : "mla_g1250_qh16_ws";
+        // If `co` is a directory, resolve `<co>/<kn>.co`
+        std::string p(co);
+        if (p.size() < 3 || p.substr(p.size() - 3) != ".co") {
+            co_auto_buf = p + "/" + kn + ".co";
+            co = co_auto_buf.c_str();
+        }
+    }
     const int H = argc > 5 ? atoi(argv[5]) : 16;
     const int iters = argc > 6 ? atoi(argv[6]) : 20;
     const long deadline = argc > 7 ? atol(argv[7]) : 10000;
@@ -133,7 +148,7 @@ int main(int argc, char** argv) {
     // kernargs and buffers - launched like the plain kernel it writes its partials through the vendor's small VSC array and counts tickets in
     // qo_indptr (a fault at large B). Refused here, before any device allocation.
     {
-        const CoMeta cm = co_meta(argv[1], kn);
+        const CoMeta cm = co_meta(co, kn);
         const bool want_fused = getenv("FUSED") != nullptr, want_comb = getenv("COMBINE_CO") != nullptr;
         const char* why = nullptr;
         if (cm.abi == 0 && (want_fused || want_comb)) why = "a plain kernel launched in a KV-split mode (FUSED / COMBINE_CO)";
@@ -190,7 +205,7 @@ int main(int argc, char** argv) {
     HC(hipModuleLoad(&mod, co));
     HC(hipModuleGetFunction(&f, mod, kn));
     // the launch contract (kernarg bytes read, work-group size) from the code object, before any launch; vendor code objects: kernarg size only
-    g1250_check_launch(argv[1], kn, ksz, strncmp(kn, "mla_g1250", 9) == 0 ? g_blk : 0, strncmp(kn, "mla_g1250", 9) == 0);
+    g1250_check_launch(co, kn, ksz, strncmp(kn, "mla_g1250", 9) == 0 ? g_blk : 0, strncmp(kn, "mla_g1250", 9) == 0);
     // PAIRED mode: CO2 [KERNEL2] = a second kernel of the same ABI, timed alternately with the first on the same buffers (tests/gpu/g1250_timing.h)
     hipFunction_t f2 = nullptr;
     if (const char* co2 = getenv("CO2")) {

@@ -63,7 +63,7 @@ pub fn compile_batch(args: &[String]) -> ExitCode {
         Some(l) => l.split(',').filter(|s| !s.is_empty()).map(|s| s.to_string()).collect(),
         None if target == "gfx1250" => {
             let mut v: Vec<String> = amdgpu_kernels::probes::g1250_gemm_dispatch::shipped_kernel_names().iter().map(|s| s.to_string()).collect();
-            v.extend(["mla_g1250_qh16_ws", "mla_g1250_qh16_ws2", "mla_g1250_qh16_ws4"].iter().map(|s| s.to_string()));
+            v.extend(amdgpu_kernels::probes::g1250_mla_dispatch::shipped_mla_kernel_names().iter().map(|s| s.to_string()));
             v
         }
         None => amdgpu_kernels::reachable::manifest_names().into_iter().collect(),
@@ -222,7 +222,7 @@ pub fn ladder_hints(args: &[String]) -> ExitCode {
         }
     });
     let mut g1250_names: Vec<String> = amdgpu_kernels::probes::g1250_gemm_dispatch::shipped_kernel_names().iter().map(|s| s.to_string()).collect();
-    g1250_names.extend(["mla_g1250_qh16_ws", "mla_g1250_qh16_ws2", "mla_g1250_qh16_ws4"].iter().map(|s| s.to_string()));
+    g1250_names.extend(amdgpu_kernels::probes::g1250_mla_dispatch::shipped_mla_kernel_names().iter().map(|s| s.to_string()));
     let next_g = AtomicUsize::new(0);
     let no_pre: Mutex<Vec<String>> = Mutex::new(Vec::new());
     let nv = CompileOptions { verify: false };

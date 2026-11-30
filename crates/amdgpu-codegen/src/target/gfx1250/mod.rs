@@ -87,8 +87,9 @@ pub fn compile_with_options(f: &Function, backend: &str, opts: &crate::CompileOp
         let xn = f.kd.iter().rev().find(|(k, _)| k == "xnack").map_or(false, |(_, v)| *v != 0);
         let old = XNACK.with(|c| c.replace(xn));
         // the kernarg preload: the author's (exact: kd `user_sgpr_kernarg_preload_length`, read through `KernargPreload`) or, for the own
-        // tail, every kernarg dword up to 16 (unless `preload_hint` already records that `PRELOAD > 0` runs out of SGPRs)
-        let default_pre = if f.exact || backend != "own" || f.kd.iter().any(|(k, _)| k == "user_sgpr_kernarg_preload_length") { 0 } else { f.kernarg_size.div_ceil(4).min(16) };
+        // tail, every kernarg dword up to `preload_max` (default 16, up to 30 when opted in via `kd`; unless `preload_hint` already records that `PRELOAD > 0` runs out of SGPRs)
+        let pmax = f.kd.iter().rev().find(|(k, _)| k == "preload_max").map_or(16u32, |(_, v)| (*v).clamp(0, 30) as u32);
+        let default_pre = if f.exact || backend != "own" || f.kd.iter().any(|(k, _)| k == "user_sgpr_kernarg_preload_length") { 0 } else { f.kernarg_size.div_ceil(4).min(pmax) };
         let pre = f.preload_hint.map_or(default_pre, |h| h.min(default_pre));
         let oldp = PRELOAD.with(|c| c.replace(pre));
         let _tls_guard = G1250TlsGuard { old_xn: old, old_pre: oldp };
@@ -258,10 +259,12 @@ fn compile_inner(f: &Function, backend: &str, opts: &crate::CompileOptions) -> R
 /// emitter's choice). The mutation tests pass the pair of the 2026-11-18 hang.
 pub fn start_sequence_check(f: &Function, pair: Option<u32>) -> Result<(), String> {
     crate::target::with_target(crate::target::by_name("gfx1250").ok_or("gfx1250")?, || {
-        let pre = f.kernarg_size.div_ceil(4).min(16);
+        let pmax = f.kd.iter().rev().find(|(k, _)| k == "preload_max").map_or(16u32, |(_, v)| (*v).clamp(0, 30) as u32);
+        let default_pre = if f.exact || f.kd.iter().any(|(k, _)| k == "user_sgpr_kernarg_preload_length") { 0 } else { f.kernarg_size.div_ceil(4).min(pmax) };
+        let pre = f.preload_hint.map_or(default_pre, |h| h.min(default_pre));
+        let old = XNACK.with(|c| c.get());
         let oldp = PRELOAD.with(|c| c.replace(pre));
-        let r = crate::lower_and_allocate(f).and_then(|(m, a)| emit::abi_inputs_intact(&m, &a, pair.unwrap_or((2 + pre).next_multiple_of(2).max(6)), pre));
-        PRELOAD.with(|c| c.set(oldp));
-        r
+        let _tls_guard = G1250TlsGuard { old_xn: old, old_pre: oldp };
+        crate::lower_and_allocate(f).and_then(|(m, a)| emit::abi_inputs_intact(&m, &a, pair.unwrap_or((2 + pre).next_multiple_of(2).max(6)), pre))
     })
 }

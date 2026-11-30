@@ -63,9 +63,21 @@ const PCC_BF16_AB_V4: &str = "gemm_g1250_tdm_stage_f4_256x256_ks2_s4_epit_roles_
 const PCC_BF16_AB_VL: &str = "gemm_g1250_tdm_stage_f4_256x256_ks2_s4_epit_roles_c4x4_lock_bf16_cw128_pad272_persist_static_vloop_pre3_vcarry_vlite_wo2_mode2_msbg_sshuf_row1_vrow1_nat_vsch_vrg_xb2_cfe_mulshl_tdmh_whold8_msbtie";
 const PCC_BF16_AB_VL_ZC: &str = "gemm_g1250_tdm_stage_f4_256x256_ks2_s4_epit_roles_c4x4_lock_bf16_cw128_pad272_persist_static_vloop_pre3_vcarry_vlite_wo2_mode2_msbg_sshuf_row1_vrow1_nat_vsch_vrg_zc_xb2_cfe_mulshl_tdmh_whold8_msbtie";
 const PCC_BF16_AB_RASTC: &str = "gemm_g1250_tdm_stage_f4_256x256_ks2_s4_epit_roles_c4x4_lock_bf16_cw128_pad272_persist_static_vloop_pre3_vcarry_vlite_wo2_mode2_msbg_sshuf_row1_vrow1_nat_vsch_vrg_zc_xb2_rastc_cfe_mulshl_tdmh_whold8_msbtie";
+const PCC_BF16_AB_RASTC_S4: &str = "gemm_g1250_tdm_stage_f4_256x256_ks2_s4_epit_roles_c4x4_lock_bf16_cw128_pad272_persist_static_vloop_pre3_vcarry_vlite_wo2_mode2_msbg_sshuf_row1_vrow1_nat_vsch_vrg_zc_xb2_rastc_cfe_mulshl_tdmh_whold12_msbtie_sbg_ord4_rwide";
 const PCC_BF16_BNAT_VL: &str = "gemm_g1250_tdm_stage_f4_256x256_ks2_s4_epit_roles_c4x4_lock_bf16_cw128_pad272_persist_static_vloop_pre3_vcarry_vlite_brm_wo2_mode2_msbg_sshuf_row1_vrow1_nat_vsch_vrg_xb2_cfe_mulshl_tdmh_whold8_msbtie";
 const PCC_BF16_BNAT_VL_ZC: &str = "gemm_g1250_tdm_stage_f4_256x256_ks2_s4_epit_roles_c4x4_lock_bf16_cw128_pad272_persist_static_vloop_pre3_vcarry_vlite_brm_wo2_mode2_msbg_sshuf_row1_vrow1_nat_vsch_vrg_zc_xb2_cfe_mulshl_tdmh_whold8_msbtie";
 const PCC_BF16_BNAT_RASTC: &str = "gemm_g1250_tdm_stage_f4_256x256_ks2_s4_epit_roles_c4x4_lock_bf16_cw128_pad272_persist_static_vloop_pre3_vcarry_vlite_brm_wo2_mode2_msbg_sshuf_row1_vrow1_nat_vsch_vrg_zc_xb2_rastc_cfe_mulshl_tdmh_whold8_msbtie";
+const PCC_BF16_BNAT_RASTC_S4: &str = "gemm_g1250_tdm_stage_f4_256x256_ks2_s4_epit_roles_c4x4_lock_bf16_cw128_pad272_persist_static_vloop_pre3_vcarry_vlite_brm_wo2_mode2_msbg_sshuf_row1_vrow1_nat_vsch_vrg_zc_xb2_rastc_cfe_mulshl_tdmh_whold12_msbtie_sbg_ord4_rwide";
+const M4_BF16_AB_1T: &str = "gemm_g1250_tdm_stage_f4_256x256_ks2_s4_epit_roles_c4x4_lock_bf16_cw128_pad272_static_vloop_pre3_vnocarry_vnocarry2_wo2_mode2_msbg_sshuf_row1_vrow1_nat_vsch_vrg_zc_xb2_cfe_mulshl_tdmh_whold8_msbtie";
+const M4_BF16_BNAT_1T: &str = "gemm_g1250_tdm_stage_f4_256x256_ks2_s4_epit_roles_c4x4_lock_bf16_cw128_pad272_static_vloop_pre3_vnocarry_vnocarry2_brm_wo2_mode2_msbg_sshuf_row1_vrow1_nat_vsch_vrg_zc_xb2_cfe_mulshl_tdmh_whold8_msbtie";
+const M4_BF16_AB: &str = "gemm_g1250_tdm_stage_f4_256x256_ks4_s2_epit_roles_c4x4_lock_bf16_cw64_pre3_sshuf_row1_nat_mode2_msbg_xb2_cfe_mulshl";
+const M4_BF16_BNAT: &str = "gemm_g1250_tdm_stage_f4_256x256_ks4_s2_epit_roles_c4x4_lock_bf16_cw64_pre3_brm_sshuf_row1_nat_mode2_msbg_xb2_cfe_mulshl";
+const T256X128_BF16_AB: &str = "gemm_g1250_tdm_stage_f4_256x128_ks4_s2_epit_roles_c4x4_lock_bf16_cw64_pre3_sshuf_row1_nat_mode2_msbg_xb2_cfe_mulshl";
+const T256X128_BF16_BNAT: &str = "gemm_g1250_tdm_stage_f4_256x128_ks4_s2_epit_roles_c4x4_lock_bf16_cw64_pre3_brm_sshuf_row1_nat_mode2_msbg_xb2_cfe_mulshl";
+const T128_BF16_AB: &str = "gemm_g1250_tdm_stage_f4_128x128_ks4_s2_epit_roles_bf16_cw64_pre3_sshuf_row1_nat_mode2_msbg_xb2_cfe_mulshl";
+const T128_BF16_BNAT: &str = "gemm_g1250_tdm_stage_f4_128x128_ks4_s2_epit_roles_bf16_cw64_pre3_brm_sshuf_row1_nat_mode2_msbg_xb2_cfe_mulshl";
+const D_BF16_AB: &str = "gemm_g1250_tdm_stage_f4_256x256_ks4_s2_epit_roles_bf16_cw64_pre3_sshuf_row1_nat_mode2_msbg_xb2_cfe_mulshl";
+const D_BF16_BNAT: &str = "gemm_g1250_tdm_stage_f4_256x256_ks4_s2_epit_roles_bf16_cw64_pre3_brm_sshuf_row1_nat_mode2_msbg_xb2_cfe_mulshl";
 const PCC_BF16_HV_S: &str = "gemm_g1250_tdm_stage_f4_256x256_ks4_s2_epit_roles_c4x4_lock_persist_carry_bf16_cw128_diag_hv_sshuf_row1";
 
 /// The same table for scales in aiter's `shuffle_scale_f4` layout (host `SCALE_SHUF=1`): the persistent and the 256 x 128 cluster kernels read the scales from 128-byte lines instead of 16-byte rows and run 5 - 17 % faster
@@ -110,36 +122,72 @@ pub fn choose_bf16_shuffled(m: i64, n: i64, k: i64) -> Option<F4Choice> {
     }
 }
 
-fn pick_vloop_aiter(m: i64, n: i64, k: i64, mode: u8, k_vl: &'static str, k_zc: &'static str, k_rastc: &'static str) -> Option<F4Choice> {
-    if m <= 0 || n <= 0 || m % 256 != 0 || n % 256 != 0 || (m / 256) % 4 != 0 || (n / 256) % 4 != 0 || k % 1024 != 0 || k < 2048 {
+fn pick_aiter(
+    m: i64,
+    n: i64,
+    k: i64,
+    mode: u8,
+    k_1t: &'static str,
+    k_vl: &'static str,
+    k_zc: &'static str,
+    k_rastc: &'static str,
+    k_m4: &'static str,
+    k_t256x128: &'static str,
+    k_t128: &'static str,
+    k_d: &'static str,
+) -> Option<F4Choice> {
+    if m <= 0 || n <= 0 || k <= 0 || k % 512 != 0 {
+        return None;
+    }
+    // 256 tiles of 256 x 128 on a 4 x 4 cluster (`4096 x 2048`, `2048 x 4096`): fills all 256 CUs with 1 tile per CU
+    if m % 256 == 0 && n % 128 == 0 && (m / 256) * (n / 128) == 256 && (m / 256) % 4 == 0 && (n / 128) % 4 == 0 {
+        return Some(F4Choice { kernel: k_t256x128, block: (256, 128, 128), cluster: Some((4, 4)), persistent: false, out_bf16: true, b_preshuffle: mode, scale_shuffle: true });
+    }
+    // 128 x 128 non-cluster (`ks4_s2`, `K >= 512`) for 256-tile `128x128` outputs (`2048^3`, `1024x4096`, `4096x1024`) and 128-aligned shapes not 256-aligned (`16000x16384`)
+    if m % 128 == 0 && n % 128 == 0 && ((m / 128) * (n / 128) == 256 || m % 256 != 0 || n % 256 != 0) {
+        return Some(F4Choice { kernel: k_t128, block: (128, 128, 128), cluster: None, persistent: false, out_bf16: true, b_preshuffle: mode, scale_shuffle: true });
+    }
+    if m % 256 != 0 || n % 256 != 0 {
         return None;
     }
     let (tx, ty) = (n / 256, m / 256);
     let tiles = tx * ty;
-    if tiles >= 256 && 256 % tx == 0 && (256 / tx) % 4 == 0 && ty % (256 / tx) == 0 {
-        let bw = tx.min(16);
-        let bh = 256 / bw;
-        let rastc_ok = ty & (ty - 1) == 0 && tx % bw == 0 && ty % bh == 0;
-        let kernel = if k == 2048 { k_vl } else if rastc_ok { k_rastc } else { k_zc };
-        return Some(F4Choice { kernel, block: (256, 256, 128), cluster: Some((4, 4)), persistent: true, out_bf16: true, b_preshuffle: mode, scale_shuffle: true });
+    let grid4 = tx % 4 == 0 && ty % 4 == 0;
+    if grid4 && k % 1024 == 0 && k >= 2048 {
+        if tiles == 256 && k >= 3072 {
+            // 1 tile per WGP (`4096^3`, `2048x8192`, `8192x2048`): non-persistent 1-tile `vloop` eliminates the carried dummy next-tile TDM loads (`12.49` vs vendor B `12.71 us` at `4096^3`)
+            return Some(F4Choice { kernel: k_1t, block: (256, 256, 128), cluster: Some((4, 4)), persistent: false, out_bf16: true, b_preshuffle: mode, scale_shuffle: true });
+        }
+        if tiles >= 256 && 256 % tx == 0 && (256 / tx) % 4 == 0 && ty % (256 / tx) == 0 {
+            let bw = tx.min(16);
+            let bh = 256 / bw;
+            let rastc_ok = ty & (ty - 1) == 0 && tx % bw == 0 && ty % bh == 0;
+            let kernel = if k == 2048 { k_vl } else if rastc_ok { k_rastc } else { k_zc };
+            return Some(F4Choice { kernel, block: (256, 256, 128), cluster: Some((4, 4)), persistent: true, out_bf16: true, b_preshuffle: mode, scale_shuffle: true });
+        }
     }
-    None
+    // Non-persistent `ks4_s2` (`K >= 512, K % 512 == 0`, safely covering `K = 512` where `vendor_ps` hangs, `K = 1024, 1536`, `< 256` tiles like `3072^2` / `4096x2048`, and non-persistent grids)
+    if grid4 {
+        Some(F4Choice { kernel: k_m4, block: (256, 256, 128), cluster: Some((4, 4)), persistent: false, out_bf16: true, b_preshuffle: mode, scale_shuffle: true })
+    } else if m % 128 == 0 && n % 128 == 0 && tiles < 128 {
+        Some(F4Choice { kernel: k_t128, block: (128, 128, 128), cluster: None, persistent: false, out_bf16: true, b_preshuffle: mode, scale_shuffle: true })
+    } else {
+        Some(F4Choice { kernel: k_d, block: (256, 256, 128), cluster: None, persistent: false, out_bf16: true, b_preshuffle: mode, scale_shuffle: true })
+    }
 }
 
 /// The dispatch for callers holding BOTH operands in the vendor's ABpreShuffle layout (aiter): A and B in 16 x 16-byte tiles `[row / 16][byte / 16][row % 16][byte % 16]` in natural row order, both scale matrices
-/// in aiter's `shuffle_scale_f4` layout; host `OUT_BF16=1 BPRESHUF=3 SCALE_SHUF=1 CLUSTER=4,4`; metadata `.amdc_b_preshuffle: 3`. Sustained on MI450-B0 (2.5 kW cap): 4096^3 12.4 vs vendor AB 12.4 us (0.0 %),
-/// 8192^3 82.9 vs 82.7 (+0.2 %), 16384^2 x 4096 184.3 vs 186.2 (-1.0 %, faster than aiter ASM), 16384^2 x 8192 334.3 vs 327.5 (+2.1 %, down from +12.6 %), 16384^3 642.8 vs 627.7 (+2.4 %). `None` = no kernel of ours
-/// accepts this layout for the shape (refuse if `!vendor_ps_safe(k)`).
+/// in aiter's `shuffle_scale_f4` layout; host `OUT_BF16=1 BPRESHUF=3 SCALE_SHUF=1`; metadata `.amdc_b_preshuffle: 3`. Covers persistent multi-tile (`>= 256` tiles, `K >= 2048`), 1-tile/WGP (`4096^3`), and non-persistent
+/// `< 256` tiles / `K < 2048` (`K >= 512, K % 512 == 0`, safely covering `K = 512`).
 pub fn choose_bf16_ab_shuffled(m: i64, n: i64, k: i64) -> Option<F4Choice> {
-    pick_vloop_aiter(m, n, k, 3, PCC_BF16_AB_VL, PCC_BF16_AB_VL_ZC, PCC_BF16_AB_RASTC)
+    pick_aiter(m, n, k, 3, M4_BF16_AB_1T, PCC_BF16_AB_VL, PCC_BF16_AB_VL_ZC, PCC_BF16_AB_RASTC_S4, M4_BF16_AB, T256X128_BF16_AB, T128_BF16_AB, D_BF16_AB)
 }
 
 /// The dispatch for callers holding weights in the vendor's BpreShuffle layout (aiter `shuffle_weight_f4`: B in 16 x 16-byte tiles in natural row order, row-major A activations, plain `shuffle_scale_f4` SA and SB);
-/// host `OUT_BF16=1 BPRESHUF=6 SCALE_SHUF=1 CLUSTER=4,4`; metadata `.amdc_b_preshuffle: 6`. Sustained on MI450-B0 (2.5 kW cap): 8192^3 85.0 vs vendor B 89.3 us (-4.8 %, faster than aiter ASM), 16384^2 x 4096 190.1 vs
-/// 191.4 (-0.7 %, faster than aiter ASM), 16384^2 x 8192 344.2 vs 343.6 (+0.2 %, parity), 16384^3 666.9 vs 673.9 (-1.0 %, faster than aiter ASM). `None` = no kernel of ours accepts this layout for the shape (refuse if
-/// `!vendor_ps_safe(k)`).
+/// host `OUT_BF16=1 BPRESHUF=6 SCALE_SHUF=1`; metadata `.amdc_b_preshuffle: 6`. Sustained on MI450-B0 (2.5 kW cap): `4096^3` `12.49` vs vendor B `12.71 us` (`-1.7 %`), `8192^3` `85.0` vs `89.3 us` (`-4.8 %`),
+/// `16384^2 x 4096` `190.1` vs `191.4` (`-0.7 %`), `16384^2 x 8192` `344.2` vs `343.6` (`+0.2 %`), `16384^3` `666.9` vs `673.9` (`-1.0 %`), plus non-persistent `< 256` tiles / `K < 2048` (`K >= 512`).
 pub fn choose_bf16_aiter_b_shuffled(m: i64, n: i64, k: i64) -> Option<F4Choice> {
-    pick_vloop_aiter(m, n, k, 6, PCC_BF16_BNAT_VL, PCC_BF16_BNAT_VL_ZC, PCC_BF16_BNAT_RASTC)
+    pick_aiter(m, n, k, 6, M4_BF16_BNAT_1T, PCC_BF16_BNAT_VL, PCC_BF16_BNAT_VL_ZC, PCC_BF16_BNAT_RASTC_S4, M4_BF16_BNAT, T256X128_BF16_BNAT, T128_BF16_BNAT, D_BF16_BNAT)
 }
 
 /// bf16 output (the vendor`s output type; the host passes `OUT_BF16=1` and B pre-shuffled, `BPRESHUF=1`, `CLUSTER=4,4`): where it wins over every f32 kernel. The drain of a tile`s f32 C is HBM-write bound when all
@@ -229,7 +277,11 @@ pub fn choose_skinny(m: i64, n: i64, k: i64) -> Option<F4Choice> {
 /// Every kernel the gfx1250 GEMM dispatch can choose (the shipped GEMM kernels: their loop placement is tracked by `amdc loop-heads --shipped`).
 pub fn shipped_kernel_names() -> Vec<&'static str> {
     vec![
-        D, M4, PCC, T128, T256X128, PCC_S, PCC_S_V2, PCC_BF16_S_V2, PCC_BF16_P_S, PCC_BF16_P_S3, PCC_BF16_P_S3_ZC, PCC_BF16_HV_S, PCC_BF16_AB_V4, PCC_BF16_AB_VL, PCC_BF16_AB_VL_ZC, PCC_BF16_AB_RASTC, PCC_BF16_BNAT_VL, PCC_BF16_BNAT_VL_ZC, PCC_BF16_BNAT_RASTC, T256X128_S, M4_S, M4_BF16_S, M4_BF16, PCC_BF16, PCC_BF16_S,
+        D, M4, PCC, T128, T256X128, PCC_S, PCC_S_V2, PCC_BF16_S_V2, PCC_BF16_P_S, PCC_BF16_P_S3, PCC_BF16_P_S3_ZC, PCC_BF16_HV_S,
+        PCC_BF16_AB_V4, PCC_BF16_AB_VL, PCC_BF16_AB_VL_ZC, PCC_BF16_AB_RASTC, PCC_BF16_AB_RASTC_S4,
+        PCC_BF16_BNAT_VL, PCC_BF16_BNAT_VL_ZC, PCC_BF16_BNAT_RASTC, PCC_BF16_BNAT_RASTC_S4,
+        M4_BF16_AB_1T, M4_BF16_BNAT_1T, M4_BF16_AB, M4_BF16_BNAT, T256X128_BF16_AB, T256X128_BF16_BNAT, T128_BF16_AB, T128_BF16_BNAT, D_BF16_AB, D_BF16_BNAT,
+        T256X128_S, M4_S, M4_BF16_S, M4_BF16, PCC_BF16, PCC_BF16_S,
         "gemm_g1250_tdm_stage_f4_64x64_ks4_s2_epit_roles_bf16_e7", "gemm_g1250_tdm_stage_f4_64x32_ks4_s4_epit_roles_lazy_bf16_e7", "gemm_g1250_tdm_stage_f4_64x32_ks4_s2_epit_roles_bf16_e7",
     ]
 }
@@ -246,28 +298,44 @@ mod tests {
     fn the_ab_and_aiter_b_shuffled_dispatches() {
         for k in [4096, 8192, 12288, 16384] {
             let cab = choose_bf16_ab_shuffled(16384, 16384, k).unwrap();
-            assert_eq!((cab.kernel, cab.b_preshuffle, cab.out_bf16, cab.scale_shuffle, cab.persistent, cab.cluster), (PCC_BF16_AB_RASTC, 3, true, true, true, Some((4, 4))));
+            assert_eq!((cab.kernel, cab.b_preshuffle, cab.out_bf16, cab.scale_shuffle, cab.persistent, cab.cluster), (PCC_BF16_AB_RASTC_S4, 3, true, true, true, Some((4, 4))));
             let cb = choose_bf16_aiter_b_shuffled(16384, 16384, k).unwrap();
-            assert_eq!((cb.kernel, cb.b_preshuffle, cb.out_bf16, cb.scale_shuffle, cb.persistent, cb.cluster), (PCC_BF16_BNAT_RASTC, 6, true, true, true, Some((4, 4))));
+            assert_eq!((cb.kernel, cb.b_preshuffle, cb.out_bf16, cb.scale_shuffle, cb.persistent, cb.cluster), (PCC_BF16_BNAT_RASTC_S4, 6, true, true, true, Some((4, 4))));
         }
-        assert_eq!(choose_bf16_ab_shuffled(8192, 8192, 8192).unwrap().kernel, PCC_BF16_AB_RASTC);
-        assert_eq!(choose_bf16_aiter_b_shuffled(8192, 8192, 8192).unwrap().kernel, PCC_BF16_BNAT_RASTC);
-        assert_eq!(choose_bf16_ab_shuffled(4096, 4096, 4096).unwrap().kernel, PCC_BF16_AB_RASTC);
-        assert_eq!(choose_bf16_aiter_b_shuffled(4096, 4096, 4096).unwrap().kernel, PCC_BF16_BNAT_RASTC);
+        assert_eq!(choose_bf16_ab_shuffled(8192, 8192, 8192).unwrap().kernel, PCC_BF16_AB_RASTC_S4);
+        assert_eq!(choose_bf16_aiter_b_shuffled(8192, 8192, 8192).unwrap().kernel, PCC_BF16_BNAT_RASTC_S4);
+        // 1-tile/WGP (`4096^3`): non-persistent 1-tile `vloop` (`persistent == false`, `4x4` cluster)
+        let c4_ab = choose_bf16_ab_shuffled(4096, 4096, 4096).unwrap();
+        assert_eq!((c4_ab.kernel, c4_ab.persistent, c4_ab.cluster), (M4_BF16_AB_1T, false, Some((4, 4))));
+        let c4_b = choose_bf16_aiter_b_shuffled(4096, 4096, 4096).unwrap();
+        assert_eq!((c4_b.kernel, c4_b.persistent, c4_b.cluster), (M4_BF16_BNAT_1T, false, Some((4, 4))));
         // non-power-of-two tile rows (M = 12288: ty = 48) use the non-rastc _zc kernel; K = 2048 uses the non-_zc kernel
         assert_eq!(choose_bf16_ab_shuffled(12288, 8192, 4096).unwrap().kernel, PCC_BF16_AB_VL_ZC);
         assert_eq!(choose_bf16_aiter_b_shuffled(12288, 8192, 4096).unwrap().kernel, PCC_BF16_BNAT_VL_ZC);
         assert_eq!(choose_bf16_ab_shuffled(8192, 8192, 2048).unwrap().kernel, PCC_BF16_AB_VL);
         assert_eq!(choose_bf16_aiter_b_shuffled(8192, 8192, 2048).unwrap().kernel, PCC_BF16_BNAT_VL);
-        // unaligned shapes or K < 2048 (including K <= 512): None
-        assert!(choose_bf16_ab_shuffled(2048, 2048, 8192).is_none());
-        assert!(choose_bf16_aiter_b_shuffled(2048, 2048, 8192).is_none());
-        assert!(choose_bf16_ab_shuffled(16384, 16384, 1536).is_none());
-        assert!(choose_bf16_aiter_b_shuffled(16384, 16384, 1536).is_none());
-        assert!(choose_bf16_ab_shuffled(16384, 16384, 512).is_none());
-        assert!(choose_bf16_aiter_b_shuffled(16384, 16384, 512).is_none());
-        assert!(choose_bf16_ab_shuffled(16000, 16384, 8192).is_none());
-        for k in [PCC_BF16_AB_VL, PCC_BF16_AB_VL_ZC, PCC_BF16_AB_RASTC, PCC_BF16_BNAT_VL, PCC_BF16_BNAT_VL_ZC, PCC_BF16_BNAT_RASTC] {
+        // non-persistent `< 256` tiles & `K < 2048` (including `K = 512` safe non-persistent and 256-tile `256x128`)
+        let c256x128_ab = choose_bf16_ab_shuffled(4096, 2048, 4096).unwrap();
+        assert_eq!((c256x128_ab.kernel, c256x128_ab.block, c256x128_ab.cluster), (T256X128_BF16_AB, (256, 128, 128), Some((4, 4))));
+        let c256x128_b = choose_bf16_aiter_b_shuffled(2048, 4096, 4096).unwrap();
+        assert_eq!((c256x128_b.kernel, c256x128_b.block, c256x128_b.cluster), (T256X128_BF16_BNAT, (256, 128, 128), Some((4, 4))));
+        assert_eq!(choose_bf16_ab_shuffled(2048, 2048, 8192).unwrap().kernel, T128_BF16_AB);
+        assert_eq!(choose_bf16_aiter_b_shuffled(2048, 2048, 8192).unwrap().kernel, T128_BF16_BNAT);
+        assert_eq!(choose_bf16_ab_shuffled(16384, 16384, 1536).unwrap().kernel, M4_BF16_AB);
+        assert_eq!(choose_bf16_aiter_b_shuffled(16384, 16384, 1536).unwrap().kernel, M4_BF16_BNAT);
+        let c512 = choose_bf16_aiter_b_shuffled(16384, 16384, 512).unwrap();
+        assert_eq!((c512.kernel, c512.persistent), (M4_BF16_BNAT, false));
+        assert_eq!(choose_bf16_ab_shuffled(3072, 3072, 4096).unwrap().kernel, M4_BF16_AB);
+        assert_eq!(choose_bf16_ab_shuffled(16000, 16384, 8192).unwrap().kernel, T128_BF16_AB);
+        assert_eq!(choose_bf16_aiter_b_shuffled(3584, 3584, 2048).unwrap().kernel, D_BF16_BNAT);
+        // unaligned (< 128 or K % 512 != 0): None
+        assert!(choose_bf16_ab_shuffled(16100, 16384, 8192).is_none());
+        assert!(choose_bf16_aiter_b_shuffled(4096, 4096, 256).is_none());
+        for k in [
+            PCC_BF16_AB_VL, PCC_BF16_AB_VL_ZC, PCC_BF16_AB_RASTC, PCC_BF16_AB_RASTC_S4,
+            PCC_BF16_BNAT_VL, PCC_BF16_BNAT_VL_ZC, PCC_BF16_BNAT_RASTC, PCC_BF16_BNAT_RASTC_S4,
+            M4_BF16_AB_1T, M4_BF16_BNAT_1T, M4_BF16_AB, M4_BF16_BNAT, T256X128_BF16_AB, T256X128_BF16_BNAT, T128_BF16_AB, T128_BF16_BNAT, D_BF16_AB, D_BF16_BNAT,
+        ] {
             assert!(shipped_kernel_names().contains(&k), "{k}");
         }
     }

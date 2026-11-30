@@ -15,14 +15,7 @@ pub fn lookup(name: &str) -> Option<(u8, u8)> {
 }
 
 /// Shipped gfx1250 kernels whose `PRELOAD > 0` attempt runs out of SGPRs (`preload_hint = Some(0)`).
-pub static G1250_NO_PRELOAD: &[&str] = &[
-    "gemm_g1250_tdm_stage_f4_256x256_ks2_s4_epit_roles_c4x4_lock_bf16_cw128_pad272_persist_static_vloop_pre3_vcarry_vlite_brm_wo2_mode2_msbg_sshuf_row1_vrow1_nat_vsch_vrg_xb2_cfe_mulshl_tdmh_whold8_msbtie",
-    "gemm_g1250_tdm_stage_f4_256x256_ks2_s4_epit_roles_c4x4_lock_bf16_cw128_pad272_persist_static_vloop_pre3_vcarry_vlite_brm_wo2_mode2_msbg_sshuf_row1_vrow1_nat_vsch_vrg_zc_xb2_cfe_mulshl_tdmh_whold8_msbtie",
-    "gemm_g1250_tdm_stage_f4_256x256_ks2_s4_epit_roles_c4x4_lock_bf16_cw128_pad272_persist_static_vloop_pre3_vcarry_vlite_brm_wo2_mode2_msbg_sshuf_row1_vrow1_nat_vsch_vrg_zc_xb2_rastc_cfe_mulshl_tdmh_whold8_msbtie",
-    "gemm_g1250_tdm_stage_f4_256x256_ks2_s4_epit_roles_c4x4_lock_bf16_cw128_pad272_persist_static_vloop_pre3_vcarry_vlite_wo2_mode2_msbg_sshuf_row1_vrow1_nat_vsch_vrg_xb2_cfe_mulshl_tdmh_whold8_msbtie",
-    "gemm_g1250_tdm_stage_f4_256x256_ks2_s4_epit_roles_c4x4_lock_bf16_cw128_pad272_persist_static_vloop_pre3_vcarry_vlite_wo2_mode2_msbg_sshuf_row1_vrow1_nat_vsch_vrg_zc_xb2_cfe_mulshl_tdmh_whold8_msbtie",
-    "gemm_g1250_tdm_stage_f4_256x256_ks2_s4_epit_roles_c4x4_lock_bf16_cw128_persist_static_vloop_pre3_vchunk_vfour_mode2_msbg_sshuf_row1_vrow1_nat_vsch_vrg",
-];
+pub static G1250_NO_PRELOAD: &[&str] = &[];
 
 pub fn lookup_g1250_preload(name: &str) -> Option<u32> {
     if G1250_NO_PRELOAD.contains(&name) { Some(0) } else { None }

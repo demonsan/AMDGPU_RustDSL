@@ -135,7 +135,7 @@ fn packed16_row_ptr(b: &mut FnBuilder, pr: ValueId, bidx: ValueId, g: ValueId, m
 
 /// (bit 52) the per-head value of row 8 g + r for every lane (x: lane m and 16 + m hold head m): two DPP row_share movs per row (row 0 =
 /// lanes 0 .. 15 (g = 0) reads lane r, row 1 (g = 1) reads lane 8 + r of its row), instead of 16 readlanes and a blend
-fn rows_share(b: &mut FnBuilder, x: ValueId) -> Vec<ValueId> {
+pub(crate) fn rows_share(b: &mut FnBuilder, x: ValueId) -> Vec<ValueId> {
     let xb = b.let_(Op::BitcastI32(Opnd::Val(x)));
     (0..8u8)
         .map(|r| {
@@ -163,7 +163,7 @@ fn packed8_row_ptrs(b: &mut FnBuilder, pr: ValueId, bidx: ValueId, g: ValueId, m
     (odd, hi2, prs)
 }
 
-fn f32_of(b: &mut FnBuilder, v: ValueId) -> ValueId {
+pub(crate) fn f32_of(b: &mut FnBuilder, v: ValueId) -> ValueId {
     b.let_(Op::BitcastF32(Opnd::Val(v)))
 }
 
@@ -183,9 +183,16 @@ fn with_vopd(mut f: Function) -> Function {
     f
 }
 
+fn with_mla_shipped_opts(mut f: Function) -> Function {
+    f.lower_opts.extend(["mode2".into(), "ralru".into(), "vopd".into(), "mulshl".into(), "wcse".into(), "cfopt".into()]);
+    f.kd.push(("cfclean".into(), 1));
+    f.kd.push(("preload_max".into(), 30));
+    f
+}
+
 pub fn mla_g1250_qh16_ws() -> Function {
     // the default: scalar loads for the sequence bounds / scales / page ids, full page pairs + an odd tail page
-    with_mode2(with_vopd(mla_ws_with(MLA_WS_NAME, false, 64 | 256 | 16384 | 65536 | 131072 | 1073741824 | 2147483648 | (1u64 << 32) | (1u64 << 41) | (1u64 << 48) | (1u64 << 51) | (1u64 << 52) | (1u64 << 53), false)))
+    with_mla_shipped_opts(mla_ws_with(MLA_WS_NAME, false, 64 | 256 | 16384 | 65536 | 131072 | 1048576 | 1073741824 | 2147483648 | (1u64 << 32) | (1u64 << 36) | (1u64 << 41) | (1u64 << 48) | (1u64 << 51) | (1u64 << 52) | (1u64 << 53) | (1u64 << 55) | (1u64 << 56), false))
 }
 
 /// `_ws` with the per-page mask and the O rescale branch-free (a select on every page; the rescale on every page).
@@ -376,13 +383,13 @@ pub fn mla_g1250_qh16_wsx1() -> Function {
 pub fn mla_g1250_qh16_ws4() -> Function {
     // (2026-11-21: the direct bf16-store ending of `_ws4D`: no cross-wave step; -5 .. -8 % at 1 .. 4 pages on MI450 node)
     // (2026-11-21: direct stores packed to 8 bytes by an in-quad transpose: bits 34, 35)
-    with_mode2(with_vopd(mla_ws_with("mla_g1250_qh16_ws4", false, 64 | 256 | 4096 | 65536 | 536870912 | 1073741824 | (1u64 << 34) | (1u64 << 35) | 1048576 | (1u64 << 53), false)))
+    with_mla_shipped_opts(mla_ws_with("mla_g1250_qh16_ws4", false, 64 | 256 | 4096 | 16384 | 65536 | 536870912 | 1073741824 | (1u64 << 34) | (1u64 << 35) | (1u64 << 36) | 1048576 | (1u64 << 48) | (1u64 << 52) | (1u64 << 53) | (1u64 << 55) | (1u64 << 56), false))
 }
 
 /// `_ws` with wave pairs sharing a page (256 dims each), scalar loads and the odd tail page.
 pub fn mla_g1250_qh16_ws2() -> Function {
     // (2026-11-21: the pairwise merge with 8-byte packed direct stores: bits 33 .. 35; -1 % vs the merge + final pass)
-    with_mode2(with_vopd(mla_ws_with("mla_g1250_qh16_ws2", true, 64 | 256 | 16384 | 65536 | 1073741824 | 2147483648 | (1u64 << 32) | (1u64 << 33) | (1u64 << 34) | (1u64 << 35) | 1048576 | (1u64 << 47) | (1u64 << 52) | (1u64 << 53) | (1u64 << 55), false)))
+    with_mla_shipped_opts(mla_ws_with("mla_g1250_qh16_ws2", true, 64 | 256 | 16384 | 65536 | 1073741824 | 2147483648 | (1u64 << 32) | (1u64 << 33) | (1u64 << 34) | (1u64 << 35) | (1u64 << 36) | 1048576 | (1u64 << 47) | (1u64 << 48) | (1u64 << 52) | (1u64 << 53) | (1u64 << 55) | (1u64 << 56), false))
 }
 
 /// Repro for the back end (not in the registry): `_wsstd` without the `wait_vm(0)` before the loop: the wait self-check rejects the output.
@@ -832,10 +839,11 @@ fn mla_ws_with(name: &str, dsplit: bool, branchless: u64, pipe: bool) -> Functio
     b.arg_tensor("KV", Ext::sym("P") * Ext::c(PAGE_BYTES as i64));
     b.arg_tensor("LTD", Ext::sym("NPG") * Ext::c(4));
     // LDS: two private page slots per wave, the alpha transposition hop per wave, the page table; the merge buffers over the dead rings
+    let opt_pro = branchless & (1u64 << 56) != 0;
     let mut lds = LdsPlan::new();
     let kw = [lds.private("KVW0", slot, 4, &[]), lds.private("KVW1", slot, 4, &[])];
-    let atr = lds.private("ATR", 64, 4, &[]);
-    let ptab = lds.tile("PTAB", 4 * MAX_PAGES as i64, Layout::Linear);
+    let _atr = if opt_pro { kw[0].clone() } else { lds.private("ATR", 64, 4, &[]) };
+    let ptab = (!opt_pro || !sload).then(|| lds.tile("PTAB", 4 * MAX_PAGES as i64, Layout::Linear));
     // bit 32: the merge partials padded by 64 bytes per 8-head half (the two lane halves of a wave's stores land 16 banks apart instead
     // of on the same banks); a wave's region 2 x 64 bytes longer
     let mpad = branchless & (1u64 << 32) != 0;
@@ -957,6 +965,31 @@ fn mla_ws_with(name: &str, dsplit: bool, branchless: u64, pipe: bool) -> Functio
         }
     };
     let zero = b.c_i32(0);
+    // (bit 56) issue sequence-bound scalar loads BEFORE Q address math & 18 global_load_b128s, and precompute slot base+lane VGPRs before Q loads so s_part/pv emit zero va_vdst==0 drains
+    let early_bounds = if opt_pro {
+        let bo0 = b.let_(Op::ShlI32(Opnd::Val(bidx), Opnd::I32(2)));
+        let kv0_ = ld(&mut b, pltp, bo0);
+        let bo4_ = b.add_i32(bo0, Opnd::I32(4));
+        let kv1_ = ld(&mut b, pltp, bo4_);
+        let last_ = ld(&mut b, pltl, bo0);
+        Some((kv0_, kv1_, last_))
+    } else {
+        None
+    };
+    let pre_slot_rows: Option<[(ValueId, ValueId, ValueId); 2]> = if opt_pro {
+        let kofs0 = layout.at_expr(&mut b, ev(m) * DV + ev(g) * 32);
+        let rofs0 = layout.at_expr(&mut b, ev(m) * 64 + ev(g) * 32 + ROPE_OFF);
+        let vofs0 = layout.at_expr(&mut b, (((ev(lane) >> 4) << 3) + (ev(lane) & 3) + (((ev(lane) >> 3) & 1) << 2)) * DV + (((ev(lane) >> 2) & 1) << 3) + ev(db));
+        let mk = |b: &mut FnBuilder, s: usize| {
+            let sb = b.bind_i32(kw[s].mine(w).base());
+            (b.bind_i32(ev(sb) + ev(kofs0)), b.bind_i32(ev(sb) + ev(rofs0)), b.bind_i32(ev(sb) + ev(vofs0)))
+        };
+        let r0 = mk(&mut b, 0);
+        let r1 = mk(&mut b, 1);
+        Some([r0, r1])
+    } else {
+        None
+    };
     // bit 30: the prologue's loads issued together - the Q fragments first (they depend on the work-group id only), then every scalar
     // load (scales, the sequence bounds, the score scale) before any of them is used: one scalar round trip instead of three
     let fastpro = branchless & 1073741824 != 0;
@@ -976,11 +1009,17 @@ fn mla_ws_with(name: &str, dsplit: bool, branchless: u64, pipe: bool) -> Functio
     // (bit 55) the scales after the first page's tensor load: its scalar chain (bounds -> page id -> TDM) then waits for nothing else
     let scales_late = branchless & (1u64 << 55) != 0;
     let early_qk = if (early || fastpro) && !scales_late { Some((ld(&mut b, pqs, zero), ld(&mut b, pks, zero))) } else { None };
-    let bo = b.let_(Op::ShlI32(Opnd::Val(bidx), Opnd::I32(2)));
-    let kv0 = ld(&mut b, pltp, bo);
-    let bo4 = b.add_i32(bo, Opnd::I32(4));
-    let kv1 = ld(&mut b, pltp, bo4);
-    let last = ld(&mut b, pltl, bo);
+    let (kv0, kv1, last) = match early_bounds {
+        Some(v) => v,
+        None => {
+            let bo = b.let_(Op::ShlI32(Opnd::Val(bidx), Opnd::I32(2)));
+            let kv0 = ld(&mut b, pltp, bo);
+            let bo4 = b.add_i32(bo, Opnd::I32(4));
+            let kv1 = ld(&mut b, pltp, bo4);
+            let last = ld(&mut b, pltl, bo);
+            (kv0, kv1, last)
+        }
+    };
     let npages = b.bind_i32(ev(kv1) - ev(kv0));
     b.assume_trusted(npages, Ext::c(1), Ext::c(MAX_PAGES as i64), "host contract: every sequence has 1 .. 1024 pages (ctx <= 65536)");
     b.assume_trusted(kv0, Ext::c(0), Ext::sym("NPG") - Ext::c(1), "host contract: LTP is monotone and LTP[B] <= NPG, the page table's entry count");
@@ -1091,8 +1130,9 @@ fn mla_ws_with(name: &str, dsplit: bool, branchless: u64, pipe: bool) -> Functio
     let eo = b.bind_i32(ev(ci) * 4);
     let pe = b.let_(Op::PtrAdd { base: Opnd::Val(pltd), byte_off: Opnd::Val(eo) });
     let pv = b.load_global(pe, 0, MemTy::B32);
-    let sa = b.bind_i32(ev(idx) * 4 + ptab.base as i32);
-    ptab.at(&SlotIdx::new(Opnd::I32(0), Opnd::I32(0))).write(&mut b, |b| b.store_lds(sa, pv, MemTy::B32, false));
+    let ptab_ref = ptab.as_ref().unwrap();
+    let sa = b.bind_i32(ev(idx) * 4 + ptab_ref.base as i32);
+    ptab_ref.at(&SlotIdx::new(Opnd::I32(0), Opnd::I32(0))).write(&mut b, |b| b.store_lds(sa, pv, MemTy::B32, false));
     let k1 = b.bind_i32(amdgpu_dsl::varx(kk) + 1);
     b.set_var(kk, Opnd::Val(k1));
     let done = b.cmp(CmpPred::Ge, CmpTy::I32, k1, nch);
@@ -1136,8 +1176,9 @@ fn mla_ws_with(name: &str, dsplit: bool, branchless: u64, pipe: bool) -> Functio
             let pe = b.let_(Op::PtrAdd { base: Opnd::Val(pltd), byte_off: Opnd::Val(eo) });
             b.let_(Op::LoadScalar { base: Opnd::Val(pe), byte_off: 0 })
         } else {
-            let a = b.bind_i32((ev(pc) << 2) + ptab.base as i32);
-            let v = ptab.at(&SlotIdx::new(Opnd::I32(0), Opnd::I32(0))).read(b, |b| b.load_lds(a, MemTy::B32));
+            let ptab_ref = ptab.as_ref().unwrap();
+            let a = b.bind_i32((ev(pc) << 2) + ptab_ref.base as i32);
+            let v = ptab_ref.at(&SlotIdx::new(Opnd::I32(0), Opnd::I32(0))).read(b, |b| b.load_lds(a, MemTy::B32));
             b.read_first_lane(v)
         };
         b.assume_trusted(pid, Ext::c(0), Ext::sym("P") - Ext::c(1), "host contract: every page-table entry < P, the KV pool's page count (KV holds P x 36864 bytes)");
@@ -1225,9 +1266,13 @@ fn mla_ws_with(name: &str, dsplit: bool, branchless: u64, pipe: bool) -> Functio
             return acc.into_iter().map(|a| match a { Some(Opnd::Val(v)) => v, _ => unreachable!() }).collect();
         }
         let mine = kw[s].mine(w);
-        let sb = b.bind_i32(mine.base());
-        let nrow = b.bind_i32(ev(sb) + ev(kofs));
-        let rrow = b.bind_i32(ev(sb) + ev(rofs));
+        let (nrow, rrow) = match pre_slot_rows {
+            Some(rs) => (rs[s].0, rs[s].1),
+            None => {
+                let sb = b.bind_i32(mine.base());
+                (b.bind_i32(ev(sb) + ev(kofs)), b.bind_i32(ev(sb) + ev(rofs)))
+            }
+        };
         // the 4 S tiles interleaved chunk by chunk: the 4 K fragments of chunk c are read before the 4 WMMAs of chunk c - 1 complete their
         // chains (4 independent accumulators: WMMA latency and LDS latency overlap)
         let svals: Vec<ValueId> = mine.read_back(b, gen, |b| {
@@ -1445,15 +1490,19 @@ fn mla_ws_with(name: &str, dsplit: bool, branchless: u64, pipe: bool) -> Functio
         } else {
             alpha
         };
-        let sa: Vec<ValueId> = (0..16u8).map(|h| b.read_lane(alpha, h)).collect();
-        let g0c = b.cmp(CmpPred::Eq, CmpTy::I32, g, Opnd::I32(0));
-        let al: Vec<ValueId> = (0..8usize)
-            .map(|r| {
-                let a0 = b.let_(Op::BitcastF32(Opnd::Val(sa[r])));
-                let a1 = b.let_(Op::BitcastF32(Opnd::Val(sa[8 + r])));
-                b.let_(Op::Select { ty: DType::F32, cond: Opnd::Val(g0c), a: Opnd::Val(a0), b: Opnd::Val(a1) })
-            })
-            .collect();
+        let al: Vec<ValueId> = if branchless & (1u64 << 52) != 0 {
+            rows_share(b, alpha)
+        } else {
+            let sa: Vec<ValueId> = (0..16u8).map(|h| b.read_lane(alpha, h)).collect();
+            let g0c = b.cmp(CmpPred::Eq, CmpTy::I32, g, Opnd::I32(0));
+            (0..8usize)
+                .map(|r| {
+                    let a0 = b.let_(Op::BitcastF32(Opnd::Val(sa[r])));
+                    let a1 = b.let_(Op::BitcastF32(Opnd::Val(sa[8 + r])));
+                    b.let_(Op::Select { ty: DType::F32, cond: Opnd::Val(g0c), a: Opnd::Val(a0), b: Opnd::Val(a1) })
+                })
+                .collect()
+        };
         if branchless & (1u64 << 36) != 0 {
             // (bit 36) the 8 row alphas as one fragment rotated by 2 (row r at element r + 2: another VGPR RAM than O's row r, which
             // sits at RAM r of an 8-aligned accumulator), O rows (2 k, 2 k + 1) scaled in place by one v_pk_mul_f32
@@ -1477,8 +1526,13 @@ fn mla_ws_with(name: &str, dsplit: bool, branchless: u64, pipe: bool) -> Functio
     };
     let pv = |b: &mut FnBuilder, s: usize, gen: ValueId, pa: ValueId| {
         let mine = kw[s].mine(w);
-        let sb = b.bind_i32(mine.base());
-        let vrow = b.bind_i32(ev(sb) + ev(vofs));
+        let vrow = match pre_slot_rows {
+            Some(rs) => rs[s].2,
+            None => {
+                let sb = b.bind_i32(mine.base());
+                b.bind_i32(ev(sb) + ev(vofs))
+            }
+        };
         if let Some(vfr) = pre_v.borrow_mut().take() {
             // (bit 45) the V fragments were read at the start of the page's compute
             let _ = (gen, vrow);
@@ -1946,20 +2000,24 @@ fn mla_ws_with(name: &str, dsplit: bool, branchless: u64, pipe: bool) -> Functio
         let lh = b.add_f32(s0f, s1f);
         let rl = b.rcp_f32(lh);
         let invh = b.mul_f32(rl, ksf);
-        let si: Vec<ValueId> = (0..16u8).map(|hh| b.read_lane(invh, hh)).collect();
-        let gbits = b.bind_i32(ev(g) * 0x3F80_0000);
-        let gf = b.let_(Op::BitcastF32(Opnd::Val(gbits)));
-        let one = b.c_f32(1.0);
-        let hf = b.sub_f32(one, gf);
-        let inv_r: Vec<ValueId> = (0..8usize)
-            .map(|r| {
-                let a0 = b.let_(Op::BitcastF32(Opnd::Val(si[r])));
-                let a1 = b.let_(Op::BitcastF32(Opnd::Val(si[8 + r])));
-                let t0_ = b.mul_f32(a0, hf);
-                let t1_ = b.mul_f32(a1, gf);
-                b.add_f32(t0_, t1_)
-            })
-            .collect();
+        let inv_r: Vec<ValueId> = if branchless & (1u64 << 52) != 0 {
+            rows_share(&mut b, invh)
+        } else {
+            let si: Vec<ValueId> = (0..16u8).map(|hh| b.read_lane(invh, hh)).collect();
+            let gbits = b.bind_i32(ev(g) * 0x3F80_0000);
+            let gf = b.let_(Op::BitcastF32(Opnd::Val(gbits)));
+            let one = b.c_f32(1.0);
+            let hf = b.sub_f32(one, gf);
+            (0..8usize)
+                .map(|r| {
+                    let a0 = b.let_(Op::BitcastF32(Opnd::Val(si[r])));
+                    let a1 = b.let_(Op::BitcastF32(Opnd::Val(si[8 + r])));
+                    let t0_ = b.mul_f32(a0, hf);
+                    let t1_ = b.mul_f32(a1, gf);
+                    b.add_f32(t0_, t1_)
+                })
+                .collect()
+        };
         if branchless & 536870912 != 0 {
             // (bit 29) no LDS staging, no barrier: every lane stores its 64 bf16 values straight to R (row 8 g + r, dim db + 16 nt + m)
             if branchless & (1u64 << 34) != 0 {

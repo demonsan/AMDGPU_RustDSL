@@ -274,7 +274,7 @@ const VERBATIM_TAG: &str = " ##words ";
 /// `emit` with the author's descriptor directives (`kd`) replacing the emitter's.
 pub fn emit_kd(m: &MFunction, a: &Alloc, kd: &[(String, i64)]) -> Result<String, String> {
     for (k, _) in kd {
-        if !KD_DIRECTIVES.contains(&k.as_str()) && !k.starts_with("g5:") && k != "xnack" && k != "wmma_reuse" && k != "wmma_wait_batch" && k != "sched_xdl_nostall" && k != "cfclean" && k != "interleave_density" && k != "loop_align" && !k.starts_with("loop_pad:") && k != "exact_release" && !k.starts_with("pramp_") {
+        if !KD_DIRECTIVES.contains(&k.as_str()) && !k.starts_with("g5:") && k != "xnack" && k != "wmma_reuse" && k != "wmma_wait_batch" && k != "sched_xdl_nostall" && k != "cfclean" && k != "preload_max" && k != "interleave_density" && k != "loop_align" && !k.starts_with("loop_pad:") && k != "exact_release" && !k.starts_with("pramp_") {
             return Err(format!("{}: kernel-descriptor directive `{k}` is not settable (known: {})", m.name, KD_DIRECTIVES.join(", ")));
         }
     }

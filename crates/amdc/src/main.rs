@@ -849,7 +849,7 @@ fn main() -> ExitCode {
             if args.iter().any(|a| a == "--shipped") {
                 // the dispatchable GEMM kernels and the production MLA kernels
                 names = amdgpu_kernels::probes::g1250_gemm_dispatch::shipped_kernel_names().iter().map(|k| k.to_string()).collect();
-                names.extend(["mla_g1250_qh16_ws", "mla_g1250_qh16_ws2", "mla_g1250_qh16_ws4"].iter().map(|k| k.to_string()));
+                names.extend(amdgpu_kernels::probes::g1250_mla_dispatch::shipped_mla_kernel_names().iter().map(|k| k.to_string()));
             }
             let mut rows = Vec::new();
             for k in &names {

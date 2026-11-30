@@ -485,12 +485,14 @@ pub fn gemm_tdm_stage_f4_256x256_ks2_epit_ipf(name: &str, relax: bool, roles: bo
 
 /// The 128 x 128 tile (waves 2 x 2, each 64 x 64: 2 x 4 blocks of 32 x 16) with 512-K slots in a 2-slot ring, wave roles and the staged f32 epilogue (the small-shape experiment: 256 tiles for a 2048^3 output).
 pub fn gemm_tdm_stage_f4_128x128_ks4_s2(name: &str) -> Function {
-    gemm_tdm_stage_f4_ring(name, F4Shape { wm: 2, wn: 2, tm: 2, tn: 4, ks: 4, relax: false, cx: 1, cy: 1, bf16: false, lock: false, split: false }, true, false, false, true, RingOpts { slots: 2, epilogue_lds: 2, roles: true, scale_shuf: name.contains("_sshuf"), row1: name.contains("_row1"), stamps: name.ends_with("_stamps"), ..RingOpts::default() })
+    let bf16 = name.contains("_bf16");
+    gemm_tdm_stage_f4_ring(name, F4Shape { wm: 2, wn: 2, tm: 2, tn: 4, ks: 4, relax: false, cx: 1, cy: 1, bf16, lock: false, split: false }, true, false, false, true, RingOpts { slots: 2, epilogue_lds: if bf16 { 3 } else { 2 }, swap: bf16, preshuf: bf16, pre3: name.contains("_pre3"), natural: name.contains("_nat"), b_rowmajor: name.contains("_brm"), roles: true, scale_shuf: name.contains("_sshuf"), row1: name.contains("_row1"), stamps: name.ends_with("_stamps"), ..RingOpts::default() })
 }
 
 /// The 256 x 256 tile with K slots of 512 (ks 4) in a 2-slot ring: one barrier and one stage (2 tensor loads per wave) per 512 K instead of 256, the next slot loading during the whole window.
 pub fn gemm_tdm_stage_f4_256x256_ks4_s2(name: &str, relax: bool, roles: bool) -> Function {
-    gemm_tdm_stage_f4_ring(name, F4Shape { wm: 2, wn: 2, tm: 4, tn: 8, ks: 4, relax, cx: 1, cy: 1, bf16: false, lock: false, split: false }, true, false, false, true, RingOpts { slots: 2, epilogue_lds: 2, roles, scale_shuf: name.contains("_sshuf"), row1: name.contains("_row1"), stamps: name.ends_with("_stamps"), hoist: name.contains("_hoist"), nowin: name.contains("_nowin"), ahead2: name.contains("_ahead2"), persistent: name.contains("_persist") || name.contains("_carry"), carry: name.contains("_carry"), epi_rot: name.contains("_rot"), tstamps: name.ends_with("_tst"), pitch: name.contains("_lda"), epi_bands: if name.contains("_bands2") { 2 } else if name.contains("_bands") { 4 } else { 0 }, stagger: if name.contains("_stag") { name.rsplit("_stag").next().and_then(|s| s.parse().ok()).unwrap_or(0) } else { 0 }, wave_order: if name.contains("_gray") { 1 } else if name.contains("_wt") { 2 } else { 0 }, ..RingOpts::default() })
+    let bf16 = name.contains("_bf16");
+    gemm_tdm_stage_f4_ring(name, F4Shape { wm: 2, wn: 2, tm: 4, tn: 8, ks: 4, relax, cx: 1, cy: 1, bf16, lock: false, split: false }, true, false, false, true, RingOpts { slots: 2, epilogue_lds: if bf16 { 3 } else { 2 }, swap: bf16, preshuf: bf16, pre3: name.contains("_pre3"), natural: name.contains("_nat"), b_rowmajor: name.contains("_brm"), roles, scale_shuf: name.contains("_sshuf"), row1: name.contains("_row1"), stamps: name.ends_with("_stamps"), hoist: name.contains("_hoist"), nowin: name.contains("_nowin"), ahead2: name.contains("_ahead2"), persistent: name.contains("_persist") || name.contains("_carry"), carry: name.contains("_carry"), epi_rot: name.contains("_rot"), tstamps: name.ends_with("_tst"), pitch: name.contains("_lda"), epi_bands: if name.contains("_bands2") { 2 } else if name.contains("_bands") { 4 } else { 0 }, stagger: if name.contains("_stag") { name.rsplit("_stag").next().and_then(|s| s.parse().ok()).unwrap_or(0) } else { 0 }, wave_order: if name.contains("_gray") { 1 } else if name.contains("_wt") { 2 } else { 0 }, ..RingOpts::default() })
 }
 
 /// Skinny-M (decode) experiment: a 64 (activation rows, the A operand: M padded to 64) x 32 (weight rows, the B operand) tile with a DEEP ring of 512-K slots (`_s<D>`): the weights are streamed once per
@@ -515,7 +517,10 @@ pub fn gemm_tdm_stage_f4_256x256_ks1_cluster(name: &str) -> Function {
 /// The ks 4 two-slot tile in a lockstep multicast cluster of `cx` x `cy` workgroups (one cluster barrier per 512 K).
 pub fn gemm_tdm_stage_f4_256x256_ks4_s2_cluster(name: &str, cx: i32, cy: i32) -> Function {
     let small = name.contains("_128x128_");   // the 128 x 128 tile (2 x 4 blocks per wave) in the same pipeline
-    gemm_tdm_stage_f4_ring(name, F4Shape { wm: 2, wn: 2, tm: if small { 2 } else { 4 }, tn: if small || name.contains("_256x128_") { 4 } else { 8 }, ks: 4, relax: false, cx, cy, bf16: name.contains("_bf16") || name.contains("_dst"), lock: true, split: name.contains("_split") }, true, false, false, true, RingOpts { slots: 2, epilogue_lds: if name.contains("_dst") { 0 } else if name.contains("_bf16b") { 7 } else if name.contains("_bf16") { 3 } else { 2 }, swap: (name.contains("_bf16") && !name.contains("_bf16b")) || name.contains("_dst"), preshuf: (name.contains("_bf16") && !name.contains("_bf16b")) || name.contains("_dst"), dstore: name.contains("_dst"), pre3: name.contains("_pre3"), row1: name.contains("_row1"), roles: name.contains("_roles_"), stamps: name.ends_with("_stamps"), hoist: name.contains("_hoist"), nowin: name.contains("_nowin"), ahead2: name.contains("_ahead2"), persistent: name.contains("_persist") || name.contains("_carry"), scale_shuf: name.contains("_sshuf"), carry: name.contains("_carry"), tstamps: name.ends_with("_tst"), wave_order: if name.contains("_wo2") { 2 } else if name.contains("_wo1") { 1 } else { 0 }, ..RingOpts::default() })
+    let swap = (name.contains("_bf16") && !name.contains("_bf16b")) || name.contains("_dst");
+    let t256x128 = name.contains("_256x128_");
+    let (tm, tn) = if small { (2, 4) } else if t256x128 { if swap { (2, 8) } else { (4, 4) } } else { (4, 8) };
+    gemm_tdm_stage_f4_ring(name, F4Shape { wm: 2, wn: 2, tm, tn, ks: 4, relax: false, cx, cy, bf16: name.contains("_bf16") || name.contains("_dst"), lock: true, split: name.contains("_split") }, true, false, false, true, RingOpts { slots: 2, epilogue_lds: if name.contains("_dst") { 0 } else if name.contains("_bf16b") { 7 } else if name.contains("_bf16") { 3 } else { 2 }, swap, preshuf: swap, dstore: name.contains("_dst"), pre3: name.contains("_pre3"), natural: name.contains("_nat"), b_rowmajor: name.contains("_brm"), row1: name.contains("_row1"), roles: name.contains("_roles"), stamps: name.ends_with("_stamps"), hoist: name.contains("_hoist"), nowin: name.contains("_nowin"), ahead2: name.contains("_ahead2"), persistent: name.contains("_persist") || name.contains("_carry"), scale_shuf: name.contains("_sshuf"), carry: name.contains("_carry"), tstamps: name.ends_with("_tst"), wave_order: if name.contains("_wo2") { 2 } else if name.contains("_wo1") { 1 } else { 0 }, ..RingOpts::default() })
 }
 
 /// The 256 x 128 tile (waves of 128 x 64: 256 accumulator VGPRs) with K slots of 256 in a 2-slot ring: 116 KiB of ring, 131 KiB with the staged f32 epilogue aliasing it, so TWO workgroups fit
@@ -1409,7 +1414,7 @@ pub fn gemm_tdm_stage_f4_ring(name: &str, sh: F4Shape, coop: bool, grouped: bool
     let (mask_row, mask_col) = if ring.swap { (mask_col, mask_row) } else { (mask_row, mask_col) };
     let k128 = b.let_(Op::LshrI32(Opnd::Val(kk), Opnd::I32(7)));
     let rpad = (row_pad > 0).then(|| if padp { ((32 * sh.ks) as u16, 4u16) } else { ((16 * sh.ks) as u16, (row_pad / 4) as u16) });
-    let defer_g1_role = rast && ring.roles && !op1 && ring.pre3 && !ring.b_rowmajor;
+    let defer_g1_role = ring.roles && !op1 && ring.pre3 && ring.scale_shuf;
     let (g1a, g1b) = if defer_g1_role {
         (pa, pb)
     } else if ring.pre3 && ring.b_rowmajor {
@@ -1615,7 +1620,11 @@ pub fn gemm_tdm_stage_f4_ring(name: &str, sh: F4Shape, coop: bool, grouped: bool
                     (ga, ga, gsa, gsa)
                 }
                 _ => {
-                    let gb = g1(b, pb, b_org, 1, Opnd::I32(slice), rpb / 16, Opnd::Val(p16), slice as u16, mask_col, None);
+                    let gb = if ring.b_rowmajor {
+                        g1(b, pb, b_org, 1, Opnd::I32(64 * sh.ks), rpb, Opnd::Val(pitch), (64 * sh.ks) as u16, mask_col, rpad)
+                    } else {
+                        g1(b, pb, b_org, 1, Opnd::I32(slice), rpb / 16, Opnd::Val(p16), slice as u16, mask_col, None)
+                    };
                     let gsb = g1(b, psb, sb_org, 4, Opnd::I32(32 * sh.ks), rpb / 32, Opnd::Val(k4), (32 * sh.ks) as u16, mask_col, None);
                     (gb, gb, gsb, gsb)
                 }
@@ -1623,7 +1632,7 @@ pub fn gemm_tdm_stage_f4_ring(name: &str, sh: F4Shape, coop: bool, grouped: bool
         } else {
             (g1a, g1b, g1sa, g1sb)
         };
-        let mut body = TdmF4Body { sh, a: ra.clone(), b: rb.clone(), sa: rsa.clone(), sb: rsb.clone(), pa, pb, psa, psb, a_org, b_org, sa_org, sb_org, g1a, g1a_h, g1b_h, g1b, g1sa, g1sb, abase, bbase, sabase, sbbase, wl, acc: Vec::new(), steady: false, leader, depth: 3, roles: ring.roles, stamps: ring.stamps, nopf: ring.nopf, hoist: ring.hoist, nowin: ring.nowin, ahead2: ring.ahead2, defer: name.contains("_defer"), natural: ring.natural, zc: name.contains("_zc"), zc_first: false, tdm_hoist: name.contains("_tdmh"), thv: name.contains("_thv"), disc: if name.contains("_dsc2") { 2 } else if name.contains("_dsc1") { 1 } else { 0 }, op1, op1m: name.contains("_op1m"), xmut_wait: name.contains("_xmutwait"), wsel: Opnd::Val(wsl), org_off, g1f, pending: None, dov: name.contains("_dov"), pre3: ring.pre3, pre3b: ring.pre3 && !ring.b_rowmajor, row1: ring.row1, xpipe: name.contains("_xpipe"), xbub: name.contains("_xbub"), spread: name.contains("_spread"), spread_ord: name.contains("_spreadord"), vloop: name.contains("_vloop"), vipf: name.contains("_vipf"), vnocarry2: name.contains("_vnocarry2"), sp3: name.contains("_sp3"), vfour: name.contains("_vfour"), vburst: name.contains("_vburst"), skew: name.contains("_skew"), vrg: name.contains("_vrg"), vrg_mode: if name.contains("_vrgy") { 1 } else if name.contains("_vrgx") { 2 } else { 0 }, tdmq: name.find("_tdmq").map(|p| name[p + 5..].chars().take_while(|c| c.is_ascii_digit()).collect::<String>().parse::<i32>().unwrap_or(16)).unwrap_or(-1), pending_q: None, jit0: name.find("_jit").map(|p| name[p + 4..].chars().take_while(|c| c.is_ascii_digit()).collect::<String>().parse::<i32>().unwrap_or(6)).unwrap_or(-1), scw: name.contains("_scw"), scf: name.contains("_scf"), abl_l: name.contains("_abll"), role_b: false, vlite: name.contains("_vlite"), rcarry: ring.rcarry, xnocopy: name.contains("_xnocopy"), xnowmma: name.contains("_xnowmma"), xnoload: name.contains("_xnoload"), xpair: name.contains("_xpipe2"), xpar: 2, xnext: Vec::new(), xvars: Vec::new(), noscale: name.contains("_noscale"), wsc: name.contains("_wsc"), krot: None, th_data: name_th(name).0, th_scale: name_th(name).1, wmma_order: if name.contains("_ord1") { 1 } else if name.contains("_ord2") { 2 } else if name.contains("_ord3") { 3 } else { 0 }, dov_stores: if name.contains("_bf16") { 128 / (if name.contains("_cw128") { 128 } else if name.contains("_cw64") { 64 } else { 32 }) } else { sh.tm }, first_win: None, slot_bases: Vec::new(), ovl: ovl_ctx.clone(), pc_c: pc, perm: ring.perm(), stamp_vars: Vec::new(), st_t1: None, st_t2: None, carry: ring.carry, first_tile: first_cond, next_orgs: carry_next, next_live: next_live_c, row_pad, scale_shuf: ring.scale_shuf };
+        let mut body = TdmF4Body { sh, a: ra.clone(), b: rb.clone(), sa: rsa.clone(), sb: rsb.clone(), pa, pb, psa, psb, a_org, b_org, sa_org, sb_org, g1a, g1a_h, g1b_h, g1b, g1sa, g1sb, abase, bbase, sabase, sbbase, wl, acc: Vec::new(), steady: false, leader, depth: 3, roles: ring.roles, stamps: ring.stamps, nopf: ring.nopf, hoist: ring.hoist, nowin: ring.nowin, ahead2: ring.ahead2, defer: name.contains("_defer"), natural: ring.natural, zc: name.contains("_zc"), zc_first: false, tdm_hoist: name.contains("_tdmh"), thv: name.contains("_thv"), disc: if name.contains("_dsc2") { 2 } else if name.contains("_dsc1") { 1 } else { 0 }, op1, op1m: name.contains("_op1m"), xmut_wait: name.contains("_xmutwait"), wsel: Opnd::Val(wsl), org_off, g1f, pending: None, dov: name.contains("_dov"), pre3: ring.pre3, pre3b: ring.pre3 && !ring.b_rowmajor, row1: ring.row1, xpipe: name.contains("_xpipe"), xbub: name.contains("_xbub"), spread: name.contains("_spread"), spread_ord: name.contains("_spreadord"), vloop: name.contains("_vloop"), vipf: name.contains("_vipf"), vnocarry2: name.contains("_vnocarry2"), sp3: name.contains("_sp3"), vfour: name.contains("_vfour"), vburst: name.contains("_vburst"), skew: name.contains("_skew"), vrg: name.contains("_vrg"), vrg_mode: if name.contains("_vrgy") { 1 } else if name.contains("_vrgx") { 2 } else { 0 }, tdmq: name.find("_tdmq").map(|p| name[p + 5..].chars().take_while(|c| c.is_ascii_digit()).collect::<String>().parse::<i32>().unwrap_or(16)).unwrap_or(-1), pending_q: None, jit0: name.find("_jit").map(|p| name[p + 4..].chars().take_while(|c| c.is_ascii_digit()).collect::<String>().parse::<i32>().unwrap_or(6)).unwrap_or(-1), scw: name.contains("_scw"), scf: name.contains("_scf"), abl_l: name.contains("_abll"), role_b: false, vlite: name.contains("_vlite"), rcarry: ring.rcarry, xnocopy: name.contains("_xnocopy"), xnowmma: name.contains("_xnowmma"), xnoload: name.contains("_xnoload"), xpair: name.contains("_xpipe2"), xpar: 2, xnext: Vec::new(), xvars: Vec::new(), noscale: name.contains("_noscale"), wsc: name.contains("_wsc"), krot: None, th_data: name_th(name).0, th_scale: name_th(name).1, wmma_order: if name.contains("_ord1") { 1 } else if name.contains("_ord2") { 2 } else if name.contains("_ord3") { 3 } else if name.contains("_ord4") { 4 } else { 0 }, dov_stores: if name.contains("_bf16") { 128 / (if name.contains("_cw128") { 128 } else if name.contains("_cw64") { 64 } else { 32 }) } else { sh.tm }, first_win: None, slot_bases: Vec::new(), slot_bases_y: Vec::new(), ovl: ovl_ctx.clone(), pc_c: pc, perm: ring.perm(), stamp_vars: Vec::new(), st_t1: None, st_t2: None, carry: ring.carry, first_tile: first_cond, next_orgs: carry_next, next_live: next_live_c, row_pad, scale_shuf: ring.scale_shuf };
         if name.contains("_krot") && clustered {
             // per-cluster K start: cid = (3 x cluster column + cluster row) & 3, rot = cid x (K / 2048) x 512 K elements (a whole number of 512-K slots below K)
             let (cxid, cyid) = cl_ids.expect("cluster ids");
@@ -1636,12 +1645,26 @@ pub fn gemm_tdm_stage_f4_ring(name: &str, sh: F4Shape, coop: bool, grouped: bool
             body.krot = Some((rot, kk));
         }
         if name.contains("_static") {   // opt-in: measured neutral to -4 % in mode 0, no gain in mode 2
+            let sbg = name.contains("_sbg");
             for k in 0..ring.slots as i32 {
                 let sl = SlotIdx::new(k, 0);
                 let va = b.bind_i32(ra.at(&sl).base() + ev(abase));
                 let vb = b.bind_i32(rb.at(&sl).base() + ev(bbase));
                 let vsa = b.bind_i32(rsa.at(&sl).base() + ev(sabase));
                 let vsb = b.bind_i32(rsb.at(&sl).base() + ev(sbbase));
+                if sbg {
+                    for v in [va, vb, vsa, vsb] {
+                        b.reg_group(amdgpu_dsl::RegRef::Val(v), 2);
+                    }
+                    let vay = b.let_(Op::MinI32(Opnd::Val(va), Opnd::Val(va)));
+                    let vby = b.let_(Op::MinI32(Opnd::Val(vb), Opnd::Val(vb)));
+                    let vsay = b.let_(Op::MinI32(Opnd::Val(vsa), Opnd::Val(vsa)));
+                    let vsby = b.let_(Op::MinI32(Opnd::Val(vsb), Opnd::Val(vsb)));
+                    for v in [vay, vby, vsay, vsby] {
+                        b.reg_group(amdgpu_dsl::RegRef::Val(v), 1);
+                    }
+                    body.slot_bases_y.push([vay, vby, vsay, vsby]);
+                }
                 body.slot_bases.push([va, vb, vsa, vsb]);
             }
         }
@@ -2111,64 +2134,62 @@ pub fn gemm_tdm_stage_f4_ring(name: &str, sh: F4Shape, coop: bool, grouped: bool
             // padding the loads use (interval 64 dwords, 4 dwords of padding)
             assert!(epi_rot_c && sh.tm == 4 && sh.tn == 8 && sh.bf16 && !name.contains("_diag"), "_pad272: the carry epilogue, 128 x 128 wave tiles, bf16");
             let rowp: i32 = 272;
-            let nm = if role == Role::A { "EPIA" } else { "EPIB" };
-            let epr = if role == Role::A { epi_a.as_ref().expect("EPIA") } else { epi_b.as_ref().expect("EPIB") };
-            let g32 = b.let_(Op::ShlI32(Opnd::Val(g), Opnd::I32(if ring.natural { 4 } else { 5 })));
-            let m_r = b.mul_i32(m, Opnd::I32(rowp));
-            for half in 0..2i32 {
-                // the carry forms (`_vcarry` / `_vnocarry`) declare the staging over ring slots 2 (half 0 of every wave) and 3 (half 1): slice
-                // 2 half + wave, as the `_hv` path - the wave-major slice (2 wave + half) put a wave's half-1 staging into the slot-2 bytes another
-                // wave reloads right after the half-0 stores retire (GV-TILE-RACE, tail stores)
-                let key = if (name.contains("_vcarry") || name.contains("_vnocarry")) && !name.contains("_xmutkey") { b.bind_i32(ev(wsl) + half * 2) } else { b.bind_i32(ev(wsl) * 2 + half) };   // (`_xmutkey`: the former wave-major slice, mutation test only)
-                let wbh = b.bind_i32(epr.mine(key).base());
-                b.tile_produce(nm, Opnd::Val(key), Opnd::I32(0));
-                let l0 = b.add_i32(wbh, m_r);
-                let l0 = b.add_i32(l0, g32);
-                for jj in 0..4i32 {
-                    let j = half * 4 + jj;
-                    for i in 0..sh.tm {
-                        let acc = body.acc[(i * sh.tn + j) as usize];
-                        for h in 0..2i32 {
-                            let mut parts: Vec<Opnd> = Vec::new();
-                            for q in 0..4i32 {
-                                let x0 = b.frag_slice(Opnd::Var(acc), (h * 8 + 2 * q) as u8, 1);
-                                let x1 = b.frag_slice(Opnd::Var(acc), (h * 8 + 2 * q + 1) as u8, 1);
-                                let f0 = b.bitcast_f32(x0);
-                                let f1 = b.bitcast_f32(x1);
-                                parts.push(Opnd::Val(b.let_(Op::CvtPkBf16F32(Opnd::Val(f0), Opnd::Val(f1)))));
+            let emit_pad272 = |b: &mut FnBuilder, r_epi: Role| {
+                let nm = if r_epi == Role::A { "EPIA" } else { "EPIB" };
+                let epr = if r_epi == Role::A { epi_a.as_ref().expect("EPIA") } else { epi_b.as_ref().expect("EPIB") };
+                let g32 = b.let_(Op::ShlI32(Opnd::Val(g), Opnd::I32(if ring.natural { 4 } else { 5 })));
+                let m_r = b.mul_i32(m, Opnd::I32(rowp));
+                for half in 0..2i32 {
+                    let key = if (name.contains("_vcarry") || name.contains("_vnocarry")) && !name.contains("_xmutkey") { b.bind_i32(ev(wsl) + half * 2) } else { b.bind_i32(ev(wsl) * 2 + half) };
+                    let wbh = b.bind_i32(epr.mine(key).base());
+                    b.tile_produce(nm, Opnd::Val(key), Opnd::I32(0));
+                    let l0 = b.add_i32(wbh, m_r);
+                    let l0 = b.add_i32(l0, g32);
+                    for jj in 0..4i32 {
+                        let j = half * 4 + jj;
+                        for i in 0..sh.tm {
+                            let acc = body.acc[(i * sh.tn + j) as usize];
+                            for h in 0..2i32 {
+                                let mut parts: Vec<Opnd> = Vec::new();
+                                for q in 0..4i32 {
+                                    let x0 = b.frag_slice(Opnd::Var(acc), (h * 8 + 2 * q) as u8, 1);
+                                    let x1 = b.frag_slice(Opnd::Var(acc), (h * 8 + 2 * q + 1) as u8, 1);
+                                    let f0 = b.bitcast_f32(x0);
+                                    let f1 = b.bitcast_f32(x1);
+                                    parts.push(Opnd::Val(b.let_(Op::CvtPkBf16F32(Opnd::Val(f0), Opnd::Val(f1)))));
+                                }
+                                let v4 = b.frag_cat(&parts);
+                                let addr = b.bind_i32(ev(l0) + (jj * 16 * rowp + i * 64 + (if padb { (i >> 1) * 8 } else { 0 }) + h * (if ring.natural { 32 } else { 16 })));
+                                b.store_lds_b128(addr, v4);
                             }
-                            let v4 = b.frag_cat(&parts);
-                            let addr = b.bind_i32(ev(l0) + (jj * 16 * rowp + i * 64 + (if padb { (i >> 1) * 8 } else { 0 }) + h * (if ring.natural { 32 } else { 16 })));
-                            b.store_lds_b128(addr, v4);
                         }
                     }
+                    b.tile_end();
+                    b.wait_lds(0);
+                    b.tile_consume(nm, Opnd::Val(key), Opnd::I32(0));
+                    let r0 = b.mul_i32(wj, Opnd::I32(sh.tn * 16));
+                    let r0 = b.add_i32(r0, row0);
+                    let r0 = b.add_i32(r0, Opnd::I32(half * 64));
+                    let c0 = b.mul_i32(wi, Opnd::I32(sh.tm * 32));
+                    let c0 = b.add_i32(c0, col0);
+                    let lin = b.mul_i32(r0, nn);
+                    let lin = b.add_i32(lin, c0);
+                    let org = b.let_(Op::ShlI32(Opnd::Val(lin), Opnd::I32(1)));
+                    let org_s = b.let_(Op::ReadFirstLane(Opnd::Val(org)));
+                    let lw_s = b.let_(Op::ReadFirstLane(Opnd::Val(wbh)));
+                    let nn2 = b.mul_i32(nn, Opnd::I32(2));
+                    let tile = TensorTile { data_size: 1, tensor_dim: [Opnd::I32(256), Opnd::I32(64)], stride0: Opnd::Val(nn2), tile: [272, 64], pad: None, wg_mask: 0 };
+                    let _ = padb;
+                    let (g0, g1) = b.tensor_desc_2d(&tile, Opnd::Val(pc), Opnd::Val(org_s), Opnd::Val(lw_s));
+                    if !name.contains("_nostore") {
+                        b.tensor_store_from_lds(Opnd::Val(g0), Opnd::Val(g1), None, amdgpu_dsl::TdmCpol::default());
+                    }
+                    b.tile_end();
                 }
-                b.tile_end();
-                b.wait_lds(0);
-                b.tile_consume(nm, Opnd::Val(key), Opnd::I32(0));
-                let r0 = b.mul_i32(wj, Opnd::I32(sh.tn * 16));
-                let r0 = b.add_i32(r0, row0);
-                let r0 = b.add_i32(r0, Opnd::I32(half * 64));
-                let c0 = b.mul_i32(wi, Opnd::I32(sh.tm * 32));
-                let c0 = b.add_i32(c0, col0);
-                let lin = b.mul_i32(r0, nn);
-                let lin = b.add_i32(lin, c0);
-                let org = b.let_(Op::ShlI32(Opnd::Val(lin), Opnd::I32(1)));
-                let org_s = b.let_(Op::ReadFirstLane(Opnd::Val(org)));
-                let lw_s = b.let_(Op::ReadFirstLane(Opnd::Val(wbh)));
-                // the vendor's store (descriptor decoded from its epilogue): bytes as elements, the TILE is 272 bytes wide (the LDS source rows are contiguous at the 272-byte pitch: no pad bits) over a tensor extent of 256 bytes:
-                // the hardware drops what lies beyond the extent, so the 16 pad bytes of every row are never written
-                let nn2 = b.mul_i32(nn, Opnd::I32(2));
-                let tile = TensorTile { data_size: 1, tensor_dim: [Opnd::I32(256), Opnd::I32(64)], stride0: Opnd::Val(nn2), tile: [272, 64], pad: None, wg_mask: 0 };
-                let _ = padb;
-                let (g0, g1) = b.tensor_desc_2d(&tile, Opnd::Val(pc), Opnd::Val(org_s), Opnd::Val(lw_s));
-                if !name.contains("_nostore") {
-                    b.tensor_store_from_lds(Opnd::Val(g0), Opnd::Val(g1), None, amdgpu_dsl::TdmCpol::default());
-                }
-                b.tile_end();
-            }
+            };
+            emit_pad272(b, role);
             if !ring.rcarry {
-                if !name.contains("_vnocarry2") {
+                if !persistent || !name.contains("_vnocarry2") {
                     b.wait_tensor(0);
                 }
                 if persistent {
@@ -2205,7 +2226,7 @@ pub fn gemm_tdm_stage_f4_ring(name: &str, sh: F4Shape, coop: bool, grouped: bool
             } else if ring.rcarry {
                 b.bind_i32(epi_w.as_ref().expect("EPIW").mine(e3_key).base())
             } else {
-                b.mul_i32(wid, Opnd::I32(32768))
+                b.mul_i32(wid, Opnd::I32(sh.tm * 32 * sh.tn * 16 * 2))
             };
             if ring.rcarry {
                 // the previous tile's tensor stores (older than every stage of this tile) have read the staging: at most the carried stages (2 ops per wave each) stay outstanding
@@ -2306,7 +2327,7 @@ pub fn gemm_tdm_stage_f4_ring(name: &str, sh: F4Shape, coop: bool, grouped: bool
                             parts.push(Opnd::Val(b.let_(Op::CvtPkBf16F32(Opnd::Val(f0), Opnd::Val(f1)))));
                         }
                         let v4 = b.frag_cat(&parts);
-                        let addr = b.bind_i32(ev(l0) + (((i * 32) / cw) * (128 * cb) + j * 16 * cb + ((i * 32) % cw) * 2 + h * (if ring.natural { 32 } else { 16 })));
+                        let addr = b.bind_i32(ev(l0) + (((i * 32) / cw) * (sh.tn * 16 * cb) + j * 16 * cb + ((i * 32) % cw) * 2 + h * (if ring.natural { 32 } else { 16 })));
                         b.store_lds_b128(addr, v4);
                     }
                 }
@@ -2335,7 +2356,7 @@ pub fn gemm_tdm_stage_f4_ring(name: &str, sh: F4Shape, coop: bool, grouped: bool
                 let lin = b.add_i32(lin, c0);
                 let org = b.let_(Op::ShlI32(Opnd::Val(lin), Opnd::I32(1)));
                 let org_s = b.let_(Op::ReadFirstLane(Opnd::Val(org)));
-                let lw = b.bind_i32(ev(wbase) + i * (128 * cb));
+                let lw = b.bind_i32(ev(wbase) + i * (sh.tn * 16 * cb));
                 let lw_s = b.let_(Op::ReadFirstLane(Opnd::Val(lw)));
                 let (g0, g1) = b.tensor_desc_2d(&tile, Opnd::Val(pc), Opnd::Val(org_s), Opnd::Val(lw_s));
                 if !name.contains("_nostore") && rows3 > 0 {   // (timing-only diagnostic: the staged tile is never written to C)
@@ -2894,6 +2915,9 @@ for q in 0..8i32 {
     if name.contains("_whold8") {
         f.lower_opts.push("wmmahold=8".to_string());
     }
+    if name.contains("_whold12") {
+        f.lower_opts.push("wmmahold=12".to_string());
+    }
     if name.contains("_whold16") {
         f.lower_opts.push("wmmahold=16".to_string());
     }
@@ -2919,6 +2943,16 @@ for q in 0..8i32 {
     }
     if name.contains("_wbatch") {
         f.kd.push(("wmma_wait_batch".into(), 1));
+    }
+    if name.contains("_rwide") {
+        f.kd.push(("wmma_reuse".into(), 2));   // wide operand reuse across intervening ds_load / s_set_vgpr_msb / SALU (checked by GV-1250-WMMA-REUSE)
+    }
+    if name.contains("_lp2048") {
+        f.kd.push(("loop_pad:1".into(), 2048));
+        f.kd.push(("loop_pad:2".into(), 2048));
+    }
+    if name.contains("_vloop") {
+        f.kd.push(("preload_max".into(), 20));   // preload all 80B of kernarg (up to 20 dwords) when SGPRs fit
     }
     if name.contains("_zc") {
         f.lower_opts.push("zeroc".to_string());   // the peeled first step's zero-C WMMAs take src2 = inline 0 and drop accumulator zeroing moves

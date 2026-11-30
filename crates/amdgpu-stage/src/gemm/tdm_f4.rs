@@ -187,6 +187,7 @@ pub struct TdmF4Body {
     /// per STATIC ring slot, the lane's fragment base addresses (slot base + lane offset) of the A, B, A-scale and B-scale rings, computed once before the loops: the window's `ds_load`s then address
     /// `base + immediate` with no VALU address arithmetic inside the WMMA loop (a VALU -> LDS address dependency costs an `s_wait_alu va_vdst` drain in expert scheduling mode 2)
     pub slot_bases: Vec<[ValueId; 4]>,
+    pub slot_bases_y: Vec<[ValueId; 4]>,
     /// drain overlap (carry mode): the previous tile's `dov_stores` tensor stores per wave may still be in flight at the prologue (waited only down to that count), and the first window issues its stage in
     /// the middle after the drain + a workgroup and a cluster barrier (`first_win` = (it == 0, it != 0) of the window being emitted)
     pub dov: bool,
@@ -309,13 +310,20 @@ fn add_to(b: &mut FnBuilder, var: VarId, delta: ValueId) {
 }
 
 impl TdmF4Body {
-    fn stage_prep(&mut self, b: &mut FnBuilder, role: Role, key0: &amdgpu_dsl::I32, slot: &SlotIdx) -> (Option<ValueId>, Option<ValueId>, Option<ValueId>, Option<ValueId>, Option<ValueId>, Option<ValueId>) {
+    fn stage_prep(
+        &mut self,
+        b: &mut FnBuilder,
+        role: Role,
+        key0: &amdgpu_dsl::I32,
+        slot: &SlotIdx,
+        ptile: [Option<ValueId>; 4],
+    ) -> (Option<ValueId>, Option<ValueId>, Option<ValueId>, Option<ValueId>, Option<ValueId>, Option<ValueId>) {
         let (do_a, do_b) = match (self.roles, role) {
             (true, Role::A) => (true, false),
             (true, Role::B) => (false, true),
             _ => (true, true),
         };
-        let key0 = &(if let Some((r, kk)) = self.krot {
+        let key_v = if let Some((r, kk)) = self.krot {
             let kv = b.bind_i32(key0.clone());
             let s = b.add_i32(Opnd::Val(kv), Opnd::Val(r));
             let c = b.bind_cond(ev(s).lt(ev(kk)));
@@ -323,14 +331,25 @@ impl TdmF4Body {
             let d = b.add_i32(Opnd::Val(s), Opnd::Val(negk));
             let w = b.let_(Op::Select { ty: DType::I32, cond: Opnd::Val(c), a: Opnd::Val(s), b: Opnd::Val(d) });
             b.assume_trusted(w, amdgpu_dsl::Ext::c(0), amdgpu_dsl::Ext::ka(40) - amdgpu_dsl::Ext::c(512), "rotated K offset: (key + rot) mod K with key <= K - 512 a multiple of 512 and rot = cid (K / 2048) 512 < K a multiple of 512 (cid <= 3): the sum is < 2 K, one conditional subtraction leaves a multiple of 512 in [0, K - 512]");
-            ev(w)
+            w
         } else {
-            key0.clone()
-        });
-        let kb = b.bind_i32(key0.clone().lshr(1));
-        let ks = if self.scale_shuf { b.bind_i32(key0.clone()) } else { b.bind_i32(key0.clone().lshr(5)) };
-        let kb_a = if self.pre3 { b.let_(Op::ShlI32(Opnd::Val(kb), Opnd::I32(4))) } else { kb };
-        let kb_b = if self.pre3 && self.pre3b { kb_a } else { kb };
+            b.bind_i32(key0.clone())
+        };
+        let ks = if self.scale_shuf { key_v } else { b.bind_i32(ev(key_v).lshr(5)) };
+        let kb_a = if do_a {
+            Some(if self.pre3 { b.let_(Op::ShlI32(Opnd::Val(key_v), Opnd::I32(3))) } else { b.bind_i32(ev(key_v).lshr(1)) })
+        } else {
+            None
+        };
+        let kb_b = if do_b {
+            Some(if self.pre3 && self.pre3b {
+                kb_a.unwrap_or_else(|| b.let_(Op::ShlI32(Opnd::Val(key_v), Opnd::I32(3))))
+            } else {
+                b.bind_i32(ev(key_v).lshr(1))
+            })
+        } else {
+            None
+        };
         let (ra, rb, rsa, rsb) = (self.a.at(slot), self.b.at(slot), self.sa.at(slot), self.sb.at(slot));
         let vl_static = self.vloop;
         let lds = |b: &mut FnBuilder, r: &amdgpu_tile::shared::SlotRef<'_>| {
@@ -341,41 +360,53 @@ impl TdmF4Body {
             }
         };
         let wl = self.wl;
-        let g0a = if do_a {
-            let oa = b.add_i32(self.a_org, kb_a);
+        let g0a = if let Some(ka) = kb_a {
+            let (base, off) = match ptile[0] {
+                Some(p) => (p, ka),
+                None => (self.pa, b.add_i32(self.a_org, ka)),
+            };
             let la = lds(b, &ra);
             let la = Opnd::Val(b.add_i32(la, wl[0]));
-            Some(tdm_group0(b, self.pa, oa, la))
+            Some(tdm_group0(b, base, off, la))
         } else {
             None
         };
-        let g0b = if do_b {
-            let ob = b.add_i32(self.b_org, kb_b);
+        let g0b = if let Some(kb) = kb_b {
+            let (base, off) = match ptile[1] {
+                Some(p) => (p, kb),
+                None => (self.pb, b.add_i32(self.b_org, kb)),
+            };
             let lb = lds(b, &rb);
             let lb = Opnd::Val(b.add_i32(lb, wl[1]));
-            Some(tdm_group0(b, self.pb, ob, lb))
+            Some(tdm_group0(b, base, off, lb))
         } else {
             None
         };
         let g0sa = if do_a && !self.noscale {
-            let osa = b.add_i32(self.sa_org, ks);
+            let (base, off) = match ptile[2] {
+                Some(p) => (p, ks),
+                None => (self.psa, b.add_i32(self.sa_org, ks)),
+            };
             let lsa = lds(b, &rsa);
             let lsa = Opnd::Val(b.add_i32(lsa, wl[2]));
-            Some(tdm_group0(b, self.psa, osa, lsa))
+            Some(tdm_group0(b, base, off, lsa))
         } else {
             None
         };
         let g0sb = if do_b && !self.noscale {
-            let osb = b.add_i32(self.sb_org, ks);
+            let (base, off) = match ptile[3] {
+                Some(p) => (p, ks),
+                None => (self.psb, b.add_i32(self.sb_org, ks)),
+            };
             let lsb = lds(b, &rsb);
             let lsb = Opnd::Val(b.add_i32(lsb, wl[3]));
-            Some(tdm_group0(b, self.psb, osb, lsb))
+            Some(tdm_group0(b, base, off, lsb))
         } else {
             None
         };
         let half_bytes = (64 * self.sh.ks) as i32 / 2;
-        let g0a_h = if do_a && self.g1a_h.is_some() {
-            let oa = b.add_i32(self.a_org, kb_a);
+        let g0a_h = if let (Some(ka), Some(_)) = (kb_a, self.g1a_h) {
+            let oa = b.add_i32(self.a_org, ka);
             let oa2 = b.add_i32(oa, Opnd::I32(half_bytes));
             let la = lds(b, &ra);
             let la = Opnd::Val(b.add_i32(la, wl[0]));
@@ -384,8 +415,8 @@ impl TdmF4Body {
         } else {
             None
         };
-        let g0b_h = if do_b && self.g1b_h.is_some() {
-            let ob = b.add_i32(self.b_org, kb_b);
+        let g0b_h = if let (Some(kb), Some(_)) = (kb_b, self.g1b_h) {
+            let ob = b.add_i32(self.b_org, kb);
             let ob2 = b.add_i32(ob, Opnd::I32(half_bytes));
             let lb = lds(b, &rb);
             let lb = Opnd::Val(b.add_i32(lb, wl[1]));
@@ -640,6 +671,7 @@ impl TdmF4Body {
         let (abase, bbase, sabase, sbbase) = (self.abase, self.bbase, self.sabase, self.sbbase);
         let (a_s, b_s, sa_s, sb_s) = (self.a.clone(), self.b.clone(), self.sa.clone(), self.sb.clone());
         let slot_bases = self.slot_bases.clone();
+        let slot_bases_y = self.slot_bases_y.clone();
         let leader = self.leader;
         let (tm, tn) = (sh.tm, sh.tn);
         #[derive(Clone, Copy)]
@@ -686,6 +718,7 @@ impl TdmF4Body {
         };
         let emit_item = |b: &mut FnBuilder, slot: &SlotIdx, s: i32, it: It, pd: &mut Pend| {
             let sbs: Option<[ValueId; 4]> = match slot.slot {
+                Opnd::I32(k) if s == 1 && (k as usize) < slot_bases_y.len() => Some(slot_bases_y[k as usize]),
                 Opnd::I32(k) if (k as usize) < slot_bases.len() => Some(slot_bases[k as usize]),
                 _ => None,
             };
@@ -859,6 +892,15 @@ impl TdmF4Body {
                         }
                     }
                 }
+                4 => {
+                    // Snake within each 8-accumulator VGPR window `i`: keeps all 8 WMMAs of `i` in one 256-VGPR window while reusing `B` at every `i -> i + 1` turn (`matrix_b_reuse`)
+                    for i in 0..tm {
+                        for k in 0..tn {
+                            let j = if i % 2 == 0 { k } else { tn - 1 - k };
+                            o.push((i, j));
+                        }
+                    }
+                }
                 _ => o.extend((0..tm).flat_map(|i| (0..tn).map(move |j| (i, j)))),
             }
             o
@@ -870,6 +912,21 @@ impl TdmF4Body {
             Some(b.bind_i32(ev(kq) - (ks_stage as i32)))
         } else {
             None
+        };
+        let ptile: [Option<ValueId>; 4] = if self.tdm_hoist && !self.op1 && self.stamp_vars.is_empty() && self.g1a_h.is_none() && self.g1b_h.is_none() {
+            let (do_a, do_b) = match (self.roles, role) {
+                (true, Role::A) => (true, false),
+                (true, Role::B) => (false, true),
+                _ => (true, true),
+            };
+            [
+                do_a.then(|| b.let_(Op::PtrAdd { base: Opnd::Val(self.pa), byte_off: Opnd::Val(self.a_org) })),
+                do_b.then(|| b.let_(Op::PtrAdd { base: Opnd::Val(self.pb), byte_off: Opnd::Val(self.b_org) })),
+                (do_a && !self.noscale).then(|| b.let_(Op::PtrAdd { base: Opnd::Val(self.psa), byte_off: Opnd::Val(self.sa_org) })),
+                (do_b && !self.noscale).then(|| b.let_(Op::PtrAdd { base: Opnd::Val(self.psb), byte_off: Opnd::Val(self.sb_org) })),
+            ]
+        } else {
+            [None; 4]
         };
         // one back edge (4 steps of 64 WMMAs). kind: 0 = the special first edge of a persistent tile (straight-line code: the ring is refilled behind the carried stages and the stores), 1 = a steady edge (`e_op` is the
         // loop counter), 2 = the last edge of a persistent tile (carries the next tile's stages 0 and 1), 3 = a steady edge of a non-persistent kernel (stage indices clamped to the last stage)
@@ -907,6 +964,15 @@ impl TdmF4Body {
                 }
             }
             let accs = this.acc.clone();
+            let op1_active = this.op1 && this.roles && !this.noscale && this.g1f.iter().all(|g| g.is_some());
+            let hoist_edge = this.tdm_hoist && !op1_active && this.stamp_vars.is_empty() && matches!(kind, 1 | 3);
+            let hoist_base = if hoist_edge {
+                let gen1 = b.bind_i32(e_x.clone() + 1);
+                let ek = b.bind_i32(ev(gen1) * (4 * ks_stage));
+                Some((gen1, ek))
+            } else {
+                None
+            };
             let mut carried: Option<Frag> = None;   // the next step's first set, as SSA values inside the edge (the loop-carried variables only at the edge boundary: no register copies)
             for j in 0..4i32 {
                 let slot_j = SlotIdx::new(Opnd::I32(j), e_op);
@@ -936,8 +1002,22 @@ impl TdmF4Body {
                     b.barrier_signal(-3);
                     b.end_if();
                 }
+                let do_prep = this.tdm_hoist && !op1_active && this.stamp_vars.is_empty() && matches!((kind, j), (1 | 3, _) | (0, 3));
+                let mut prepped = None;
                 let zfirst = this.zc_first && j == 0;
                 for (wi, &(i, jj)) in order.iter().enumerate() {
+                    if wi == 24 && do_prep {
+                        // `tdmh`: prepare the step's SGPR descriptor words during the quiet 8-WMMA tail (`wi = 24..31`) of sub-step 0, hiding SALU latency behind WMMAs and leaving `s_barrier_signal -1 .. s_barrier_wait -1` SALU-free
+                        let kmax = kmax_h.expect("kmax");
+                        let (gen1, raw) = match hoist_base {
+                            Some((g1v, ek)) => (g1v, if j == 0 { ek } else { b.bind_i32(ev(ek) + j * ks_stage) }),
+                            None => (b.bind_i32(e_x.clone() + 1), b.bind_i32((e_x.clone() * 4 + (j + 4)) * ks_stage)),
+                        };
+                        let key = b.bind_i32(ev(raw).min(ev(kmax)).max(0));
+                        let sj = SlotIdx::new(Opnd::I32(j), Opnd::Val(gen1));
+                        let pr = this.stage_prep(b, role, &ev(key), &sj, ptile);
+                        prepped = Some((sj, pr));
+                    }
                     let acc = accs[(i * tn + jj) as usize];
                     let c_op = if zfirst { None } else { Some(Opnd::Var(acc)) };
                     let d = b.wmma_scaled(WmmaKind::ScaleF4_32x16x128, cur.fa[i as usize], cur.fb[jj as usize], c_op, WmmaScale { sa: cur.sa[i as usize], sb: cur.sb[if row1 { (jj / 2) as usize } else { jj as usize }], b_row1: row1 && jj % 2 == 1 });
@@ -978,19 +1058,6 @@ impl TdmF4Body {
                 }
                 b.wait_lds(0);
                 b.barrier_signal(-1);
-                // `tdmh`: prepare the step's SGPR descriptor words right after `s_barrier_signal -1`, so the SALU address math executes in the 4-WMMA shadow before `s_barrier_wait -1`
-                let op1_active = this.op1 && this.roles && !this.noscale && this.g1f.iter().all(|g| g.is_some());
-                let prepped = if this.tdm_hoist && !op1_active && this.stamp_vars.is_empty() && matches!((kind, j), (1 | 3, _) | (0, 3)) {
-                    let kmax = kmax_h.expect("kmax");
-                    let raw = b.bind_i32((e_x.clone() * 4 + (j + 4)) * ks_stage);
-                    let key = b.bind_i32(ev(raw).min(ev(kmax)).max(0));
-                    let gen1 = b.bind_i32(e_x.clone() + 1);
-                    let sj = SlotIdx::new(Opnd::I32(j), Opnd::Val(gen1));
-                    let pr = this.stage_prep(b, role, &ev(key), &sj);
-                    Some((sj, pr))
-                } else {
-                    None
-                };
                 let skip_next = (kind == 2 || kind == 4 || kind == 5 || kind == 6 || this.vburst) && j == 3;   // the last step of a persistent tile: the next tile's first fragments are read by the next tile (its prologue), nothing of this tile reads a carried stage
                 let mut nextp = new_pend();
                 let mut n_next = 0usize;
@@ -1530,6 +1597,7 @@ impl PipeBody for TdmF4Body {
         let (a_s, b_s, sa_s, sb_s) = (self.a.clone(), self.b.clone(), self.sa.clone(), self.sb.clone());
         let (ra, rb, rsa, rsb) = (a_s.at(&t.cur), b_s.at(&t.cur), sa_s.at(&t.cur), sb_s.at(&t.cur));
         let (perm_c, scale_shuf_c, pre3_c, row1_c, noscale_c, wsc_c) = (self.perm, self.scale_shuf, self.pre3, self.row1, self.noscale, self.wsc);
+        let pre3b_c = self.pre3 && self.pre3b;
         let sb_static: Option<[ValueId; 4]> = match t.cur.slot {
             Opnd::I32(k) if (k as usize) < self.slot_bases.len() => Some(self.slot_bases[k as usize]),
             _ => None,
@@ -1611,7 +1679,7 @@ impl PipeBody for TdmF4Body {
                 for j in 0..sh.tn {
                     let mut parts: Vec<Opnd> = Vec::new();
                     for piece in 0..2 {
-                        let addr = b.bind_i32((match sb_static { Some(v) => ev(v[1]), None => rb.base() + ev(bbase) }) + (if pre3_c { j * (1024 * sh.ks) + s * 1024 + piece * 512 } else { j * 16 * brow + s * 64 + piece * 32 }));
+                        let addr = b.bind_i32((match sb_static { Some(v) => ev(v[1]), None => rb.base() + ev(bbase) }) + (if pre3b_c { j * (1024 * sh.ks) + s * 1024 + piece * 512 } else { j * 16 * brow + s * 64 + piece * 32 }));
                         parts.push(Opnd::Val(b.load_lds_b128(addr)));
                     }
                     f.fb.push(Opnd::Val(b.frag_cat(&parts)));
@@ -1681,7 +1749,7 @@ impl PipeBody for TdmF4Body {
                 for j in 0..sh.tn {
                     let mut parts: Vec<Opnd> = Vec::new();
                     for piece in 0..2 {
-                        let addr = b.bind_i32((match sb_static { Some(v) => ev(v[1]), None => nrb.base() + ev(bbase) }) + (if pre3_c { j * (1024 * sh.ks) + s * 1024 + piece * 512 } else { j * 16 * brow + s * 64 + piece * 32 }));
+                        let addr = b.bind_i32((match sb_static { Some(v) => ev(v[1]), None => nrb.base() + ev(bbase) }) + (if pre3b_c { j * (1024 * sh.ks) + s * 1024 + piece * 512 } else { j * 16 * brow + s * 64 + piece * 32 }));
                         parts.push(Opnd::Val(b.load_lds_b128(addr)));
                     }
                     f.fb.push(Opnd::Val(b.frag_cat(&parts)));
@@ -1782,7 +1850,7 @@ impl PipeBody for TdmF4Body {
                 pd.psa.push(Opnd::Val(b.load_lds_b32(addr)));
             }),
             It::B(j, piece) => rb.read(b, |b| {
-                let addr = b.bind_i32((match sb_static { Some(v) => ev(v[1]), None => rb.base() + ev(bbase) }) + (if pre3_c { j * (1024 * sh.ks) + s * 1024 + piece * 512 } else { j * 16 * brow + s * 64 + piece * 32 }));
+                let addr = b.bind_i32((match sb_static { Some(v) => ev(v[1]), None => rb.base() + ev(bbase) }) + (if pre3b_c { j * (1024 * sh.ks) + s * 1024 + piece * 512 } else { j * 16 * brow + s * 64 + piece * 32 }));
                 pd.pb[j as usize].push(Opnd::Val(b.load_lds_b128(addr)));
             }),
             It::Sb(p) => rsb.read(b, |b| {

@@ -421,13 +421,56 @@ fn allocate_policy_once(m: &MFunction, policy: Policy) -> Result<Alloc, String> 
     let hold_n: usize = std::env::var("AMDC_WMMA_HOLD").ok().and_then(|v| v.parse().ok()).unwrap_or(m.reg_hints.wmma_hold as usize);
     if hold_n > 0 && matches!(policy, Policy::TwoPhase) {
         let is_mm = |op: MOp| matches!(op, MOp::VWmmaScaleF32_32x16x128F4 | MOp::VWmmaScaleF32_32x16x128F4Z);
+        let mm_blocks: Vec<Vec<usize>> = m
+            .blocks
+            .iter()
+            .map(|b| b.insts.iter().enumerate().filter(|(_, i)| is_mm(i.op)).map(|(k, _)| k).collect())
+            .collect();
         for (bi, b) in m.blocks.iter().enumerate() {
-            let mm: Vec<usize> = b.insts.iter().enumerate().filter(|(_, i)| is_mm(i.op)).map(|(k, _)| k).collect();
+            let mm = &mm_blocks[bi];
             for (j, &ii) in mm.iter().enumerate() {
                 let at = idx_of[bi][ii];
                 let end_ii = mm.get(j + hold_n).copied().unwrap_or(b.insts.len().saturating_sub(1));
                 let end = idx_of[bi].get(end_ii).copied().unwrap_or(at);
-                for s in &b.insts[ii].srcs {
+                // When fewer than `hold_n` matrix ops remain in block `bi`, propagate the residual hold across CFG successor blocks (avoids cross-block LIFO reuse right after a barrier split)
+                let mut extra: Vec<(usize, usize)> = Vec::new();
+                if j + hold_n >= mm.len() {
+                    let rem0 = (j + hold_n) - (mm.len() - 1);
+                    let mut stack: Vec<(usize, usize)> = succs[bi].iter().map(|&sb| (sb, rem0)).collect();
+                    let mut seen = vec![0usize; m.blocks.len()];
+                    while let Some((sb, rem)) = stack.pop() {
+                        if rem == 0 || sb >= m.blocks.len() || seen[sb] >= rem {
+                            continue;
+                        }
+                        seen[sb] = rem;
+                        let Some(&sb_start) = idx_of[sb].first() else {
+                            for &nb in &succs[sb] {
+                                if nb != bi {
+                                    stack.push((nb, rem));
+                                }
+                            }
+                            continue;
+                        };
+                        let smm = &mm_blocks[sb];
+                        if smm.len() >= rem {
+                            let e_ii = smm[rem - 1];
+                            extra.push((sb_start, idx_of[sb][e_ii]));
+                        } else {
+                            let sb_end = idx_of[sb].last().copied().unwrap_or(sb_start);
+                            extra.push((sb_start, sb_end));
+                            let next_rem = rem - smm.len();
+                            for &nb in &succs[sb] {
+                                if nb != bi {
+                                    stack.push((nb, next_rem));
+                                }
+                            }
+                        }
+                    }
+                }
+                for (si, s) in b.insts[ii].srcs.iter().enumerate() {
+                    if si == 2 && b.insts[ii].op == MOp::VWmmaScaleF32_32x16x128F4 {
+                        continue; // accumulator (src2 == dst) is already live across the loop
+                    }
                     if let Src::Reg(r) = s {
                         let mut t0 = *r;
                         while let Some(&(u, _)) = m.alias.get(&t0) {
@@ -435,6 +478,11 @@ fn allocate_policy_once(m: &MFunction, policy: Policy) -> Result<Alloc, String> 
                         }
                         if m.vreg_class(t0).is_vector() && !segs[t0 as usize].is_empty() {
                             segs[t0 as usize].push((at, end));
+                            if m.vreg_class(t0) == RClass::V1 {
+                                for &(ea, eb) in &extra {
+                                    segs[t0 as usize].push((ea, eb));
+                                }
+                            }
                             merge_segs(&mut segs[t0 as usize]);
                         }
                     }
@@ -788,8 +836,12 @@ fn allocate_policy_once(m: &MFunction, policy: Policy) -> Result<Alloc, String> 
                 _ => segs[r as usize].clone(),
             };
             let forbid = plan.forbidden(r, s, e, &start, &end, &phys, m);
+            let (s_lo, s_hi) = match group_of.get(&r) {
+                Some(&g) => ((256 * g as usize).max(V_RESERVED()), (256 * g as usize + 256).min(vgpr_count())),
+                None => (V_RESERVED(), if low_only.contains(&r) { 256.min(vgpr_count()) } else { vgpr_count() }),
+            };
             let mut best: Option<(usize, usize)> = None; // (slack, register)
-            for i in V_RESERVED()..vgpr_count() {
+            for i in s_lo..s_hi {
                 if forbid[i] || !occ[i].iter().all(|(os, oe)| my.iter().all(|(ms, me)| *oe < *ms || *me < *os)) {
                     continue;
                 }
@@ -2045,4 +2097,85 @@ pub fn check_workgroup_budget(m: &crate::mir::MFunction, a: &Alloc) -> Result<()
         ));
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::mir::{Block, MFunction, MInst, MOp, Pred, RClass, Src, Term};
+
+    #[test]
+    fn wmmahold_terminates_across_deep_wmma_free_cycles_and_empty_blocks() {
+        crate::target::with_target(crate::target::by_name("gfx1250").unwrap(), || {
+            let vregs = vec![RClass::V1, RClass::V1, RClass::V16, RClass::V8, RClass::V16, RClass::V1];
+            let (sa, sb, fa, fb, acc, sa2) = (0u32, 1u32, 2u32, 3u32, 4u32, 5u32);
+            let mut blocks = Vec::new();
+
+            let mut b0 = Block::new(0);
+            b0.insts.push(MInst::new(MOp::VMovB32).def(sa).src(Src::Imm(0)));
+            b0.insts.push(MInst::new(MOp::VMovB32).def(sb).src(Src::Imm(0)));
+            b0.insts.push(MInst::new(MOp::LdsReadB128).def(fa).srcreg(sa).imm(0));
+            b0.insts.push(MInst::new(MOp::LdsReadB128).def(fb).srcreg(sa).imm(0));
+            b0.insts.push(MInst::new(MOp::VWmmaScaleF32_32x16x128F4Z).def(acc).srcreg(fa).srcreg(fb).srcreg(sa).srcreg(sb));
+            b0.term = Term::Goto(1);
+            blocks.push(b0);
+
+            // Block 1: empty forwarding block -> block 2
+            let mut b1 = Block::new(1);
+            b1.term = Term::Goto(2);
+            blocks.push(b1);
+
+            for idx in 2..68u32 {
+                let mut bi = Block::new(idx);
+                bi.insts.push(MInst::new(MOp::SNop).imm(0));
+                bi.term = Term::Goto(idx + 1);
+                blocks.push(bi);
+            }
+            // Block 68 <-> Block 69 WMMA-free cycle (both >= 64), exiting to block 70
+            let mut b68 = Block::new(68);
+            b68.insts.push(MInst::new(MOp::SCmpEqU32).src(Src::Imm(0)).src(Src::Imm(1)));
+            b68.term = Term::CondGoto { on: Pred::Scc1, target: 69, fall: 70 };
+            blocks.push(b68);
+
+            let mut b69 = Block::new(69);
+            b69.insts.push(MInst::new(MOp::SNop).imm(0));
+            b69.term = Term::Goto(68);
+            blocks.push(b69);
+
+            let mut b70 = Block::new(70);
+            b70.insts.push(MInst::new(MOp::VMovB32).def(sa2).src(Src::Imm(1)));
+            b70.term = Term::Endpgm;
+            blocks.push(b70);
+
+            let mut m = MFunction {
+                name: "t_whold_deep_cycle".into(),
+                args: Vec::new(),
+                kernarg_size: 0,
+                workgroup_size: 32,
+                lds_bytes: 0,
+                fp_mode: None,
+                exact: false,
+                blocks,
+                vregs,
+                loops: Vec::new(),
+                alias: Default::default(),
+                elide_fallthrough: false,
+                edge_pad: false,
+                ra_dword: false,
+                ra_compact: false,
+                vopd: false,
+                vopd_cnd: false,
+                vopd_cnd_regions: Vec::new(),
+                msb_group: false,
+                mode2: false,
+                ra_lru: false,
+                agpr_pin: Default::default(),
+                reg_hints: Default::default(),
+            };
+            m.reg_hints.wmma_hold = 8;
+
+            let alloc = allocate(&m).expect("allocation must terminate and succeed");
+            assert_ne!(alloc.phys[sa as usize], alloc.phys[sa2 as usize]);
+        });
+    }
 }

@@ -18,8 +18,14 @@ fn gemms_declare_their_output_type() {
 fn the_ab_shuffled_kernel_declares_its_layouts() {
     for (name, mode_line, has_xb2) in [
         ("gemm_g1250_tdm_stage_f4_256x256_ks2_s4_epit_roles_c4x4_lock_bf16_cw128_persist_static_vloop_pre3_vchunk_vfour_mode2_msbg_sshuf_row1_vrow1_nat_vsch_vrg", ".amdc_b_preshuffle: 3", false),
-        ("gemm_g1250_tdm_stage_f4_256x256_ks2_s4_epit_roles_c4x4_lock_bf16_cw128_pad272_persist_static_vloop_pre3_vcarry_vlite_wo2_mode2_msbg_sshuf_row1_vrow1_nat_vsch_vrg_zc_xb2_rastc_cfe_mulshl_tdmh_whold8_msbtie", ".amdc_b_preshuffle: 3", true),
-        ("gemm_g1250_tdm_stage_f4_256x256_ks2_s4_epit_roles_c4x4_lock_bf16_cw128_pad272_persist_static_vloop_pre3_vcarry_vlite_brm_wo2_mode2_msbg_sshuf_row1_vrow1_nat_vsch_vrg_zc_xb2_rastc_cfe_mulshl_tdmh_whold8_msbtie", ".amdc_b_preshuffle: 6", true),
+        ("gemm_g1250_tdm_stage_f4_256x256_ks2_s4_epit_roles_c4x4_lock_bf16_cw128_pad272_persist_static_vloop_pre3_vcarry_vlite_wo2_mode2_msbg_sshuf_row1_vrow1_nat_vsch_vrg_zc_xb2_rastc_cfe_mulshl_tdmh_whold12_msbtie_sbg_ord4_rwide", ".amdc_b_preshuffle: 3", true),
+        ("gemm_g1250_tdm_stage_f4_256x256_ks2_s4_epit_roles_c4x4_lock_bf16_cw128_pad272_persist_static_vloop_pre3_vcarry_vlite_brm_wo2_mode2_msbg_sshuf_row1_vrow1_nat_vsch_vrg_zc_xb2_rastc_cfe_mulshl_tdmh_whold12_msbtie_sbg_ord4_rwide", ".amdc_b_preshuffle: 6", true),
+        ("gemm_g1250_tdm_stage_f4_256x256_ks2_s4_epit_roles_c4x4_lock_bf16_cw128_pad272_static_vloop_pre3_vnocarry_vnocarry2_wo2_mode2_msbg_sshuf_row1_vrow1_nat_vsch_vrg_zc_xb2_cfe_mulshl_tdmh_whold8_msbtie", ".amdc_b_preshuffle: 3", true),
+        ("gemm_g1250_tdm_stage_f4_256x256_ks2_s4_epit_roles_c4x4_lock_bf16_cw128_pad272_static_vloop_pre3_vnocarry_vnocarry2_brm_wo2_mode2_msbg_sshuf_row1_vrow1_nat_vsch_vrg_zc_xb2_cfe_mulshl_tdmh_whold8_msbtie", ".amdc_b_preshuffle: 6", true),
+        ("gemm_g1250_tdm_stage_f4_256x128_ks4_s2_epit_roles_c4x4_lock_bf16_cw64_pre3_sshuf_row1_nat_mode2_msbg_xb2_cfe_mulshl", ".amdc_b_preshuffle: 3", true),
+        ("gemm_g1250_tdm_stage_f4_256x128_ks4_s2_epit_roles_c4x4_lock_bf16_cw64_pre3_brm_sshuf_row1_nat_mode2_msbg_xb2_cfe_mulshl", ".amdc_b_preshuffle: 6", true),
+        ("gemm_g1250_tdm_stage_f4_128x128_ks4_s2_epit_roles_bf16_cw64_pre3_sshuf_row1_nat_mode2_msbg_xb2_cfe_mulshl", ".amdc_b_preshuffle: 3", true),
+        ("gemm_g1250_tdm_stage_f4_128x128_ks4_s2_epit_roles_bf16_cw64_pre3_brm_sshuf_row1_nat_mode2_msbg_xb2_cfe_mulshl", ".amdc_b_preshuffle: 6", true),
     ] {
         assert_eq!(meta(name), ".amdc_out_type: bf16");
         let f = amdgpu_kernels::kernel_by_name(name).unwrap();

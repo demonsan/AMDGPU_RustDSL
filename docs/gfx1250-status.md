@@ -153,6 +153,14 @@ the sequence bounds / page ids, full page pairs + the sequence's last page compu
 without mask code), the lean softmax (exponents / exps / sums batched: no TRANS-WAR `v_nop`), the GEMM compile policy. 128 x 4096 and
 128 x 8192 are at or ahead of the vendor (node A: 0.93 / 0.97; node B: 0.95 / 1.01). Structure: [`gfx1250-replica.md`](gfx1250-replica.md) §9.
 
+#### Short sequences (1 .. 4 pages) aligned + `g1250_mla_dispatch`, 2026-11-29 update
+
+Dedicated single-step short-sequence kernels (`mla_g1250_qh16_p1`, `_p2`, `_p4`) plus `g1250_mla_dispatch::choose_mla_qh16` (and `g1250_mla_host --auto`) close the 1 .. 4 page gap against the vendor ASM (`mla_a8w8_qh16_1tg_16mx1_32nx4_np_3p.co`):
+- **Opt-in 120B kernarg preload** (`kd` `preload_max = 30`, plus `opt_pro` bit 56 on `_ws`/`_ws2`/`_ws4`) removes scalar kernarg load round trips in the prologue.
+- **Zero-loop single-step short-page kernels**: `_p1` (`54,400 B` raw LDS / `55,296 B` at 2 KiB granule, `208` VGPRs -> 4 WGs/WGP, `0` `s_set_vgpr_msb`), `_p2` (`92,416 B` raw / `94,208 B` rounded LDS, `336` VGPRs -> 3 WGs/WGP), and `_p4` (`152,064 B` raw / `153,600 B` rounded LDS, `784` VGPRs -> 1 WG/WGP) eliminate the 308 KiB multi-slot ring, loop/rescale VALU, and redundant accumulator zeroing (`declare_vars_undef` + zero-C PV WMMAs).
+- **Dispatch (`choose_mla_qh16`)**: 1 page -> `_p1`, 2 pages -> `_p2`, 3 .. 4 pages -> `_p4`, 5 .. 6 pages -> `_ws2`, 7+ pages -> `_ws`.
+- **Paired MI450-B0 results** (18 shapes, `ctx = 64 .. 4096`, `B = 1 .. 128`, all `MLA_OK`): ours beats vendor ASM on **all 18/18 shapes** (`1.02x .. 1.53x` on 1 .. 4 pages, `1.31x .. 1.77x` on 5+ pages).
+
 **MXFP4 GEMM** (all bit-exact against the CPU reference; ours f32 output with natural row-major A / B / scales, the vendor's bf16
 output with preshuffled B, 4 x 4 cluster, persistent grid):
 
