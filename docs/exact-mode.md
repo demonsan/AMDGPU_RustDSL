@@ -131,7 +131,7 @@ LLVM's hazard recognizer, or the ISA document. There are no silent allowances.
 
 | WAITS: LDS read consumed with no wait, older than two newer reads (`lgkmcnt(2)` needed; the vendor's A-loop bf16-init sequence, 6 sites) | counter-guaranteed wait required | none (relies on the reads completing within the issue time of a 32x32x64 MFMA + ~14 ALU + 2 newer reads) | `tools/timing_probe.sh` (generic pattern, not the vendor's exact code): 8 waves with LDS traffic. With the counter-guaranteed wait, 6 / 6 runs are exact. Without it, at a gap of 16 VALU instructions, 4 of 6 runs read stale data (80-384 of 512 threads), and gaps of 0 / 2 / 8 also fail | **refuted**: the replica adds the 6 waits ("1:1 except 6 added `s_waitcnt lgkmcnt(2)`, under full proof"). `TrustWait` stays available for a "1:1 with 6 trusted waits" variant; its reason must cite this probe as refuting |
 
-| VALU writes a lane mask (VOP3 `v_cmp_*_e64 s[..]`, VOP2 `v_cmp_*_e32 vcc`) -> `v_cndmask_b32` reads it as the mask (`hazard-value` / `hazard-valu-sgpr`) | 2 | 0 or 1 (~1100 sites in the lifted kernel) | `tools/lanemask_hazard_probe.sh` (node 53 GPU 2): e64 into four SGPR pairs and e32 into vcc, read by cndmask e64 / e32, are correct at 0, 1 and 2 wait states (512 threads, 5 runs). LLVM asks 2 | relaxed to 1 (`valu-sgpr-mask`; lead decision: the margin is deliberate). The vendor's ~6 back-to-back sites are named deviations (`s_nop 0`) |
+| VALU writes a lane mask (VOP3 `v_cmp_*_e64 s[..]`, VOP2 `v_cmp_*_e32 vcc`) -> `v_cndmask_b32` reads it as the mask (`hazard-value` / `hazard-valu-sgpr`) | 2 | 0 or 1 (~1100 sites in the lifted kernel) | `tools/lanemask_hazard_probe.sh` (MI355X / gfx950): e64 into four SGPR pairs and e32 into vcc, read by cndmask e64 / e32, are correct at 0, 1 and 2 wait states (512 threads, 5 runs). LLVM asks 2 | relaxed to 1 (`valu-sgpr-mask`; lead decision: the margin is deliberate). The vendor's ~6 back-to-back sites are named deviations (`s_nop 0`) |
 | VALU VGPR write -> `v_readfirstlane` read (`valu-readfirstlane`) | 2 | 1 | `tools/readfirstlane_hazard_probe.sh`: stale at 0 wait states in every configuration, correct at 1 and 2 (512 threads, 4 VGPRs, 3 writer kinds, 5 runs) | relaxed to 1 (W4: 144 kernels' md5 changed, perf_ab all families OK, port_gate PASS) |
 | transcendental result -> plain VALU read (`trans-valu`; other readers keep `trans-result` = 5) | 5 | 1 / 2 | `tools/trans_hazard_probe.sh`: v_exp / v_rcp / v_log / v_sqrt read by v_mov / v_add_f32 / v_cndmask_e64: stale at 0, correct at 1-3 (512 threads, 5 runs); LLVM TransForwardingHazard: 1 | relaxed to 1 (same W4 gate) |
 | SALU M0 write -> LDS-DMA (`m0-pad`) | 1 | 0 (56 sites) | `tools/m0_hazard_probe.sh`: inconclusive (failures at every distance, so the probe's LDS layout is at fault, not M0 timing) | not relaxed; the replica's 56 sites are named deviations (`s_nop 0`) |
@@ -212,7 +212,7 @@ Registers merge at joins that are not loop headers. E5 expresses all of this wit
   - strict `gpu_verify` 0 errors;
   - irv1 round trip;
   - mutation tests: placement not before an `if`, unknown anchor, anchor declared twice — each rejected with its message.
-- Hardware probe `tools/e5_probe.sh`: the placed and the plain kernel, n = 1..8, every lane right (E5_PROBE_OK, node 53 GPU 0).
+- Hardware probe `tools/e5_probe.sh`: the placed and the plain kernel, n = 1..8, every lane right (E5_PROBE_OK on MI355X / gfx950).
 
 ## 9. The vendor FMHA replica: proof, trust and deviations
 

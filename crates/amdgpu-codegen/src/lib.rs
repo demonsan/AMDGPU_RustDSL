@@ -14,6 +14,7 @@ pub mod fxhash;
 pub mod env_flags;
 pub mod gpu_verify;
 pub mod gpu_verify_1250;
+pub mod lean_export;
 pub mod lds_banks;
 pub mod vgpr_banks;
 pub mod functional_proofs;
@@ -82,6 +83,9 @@ pub fn compile_with_mir(f: &amdgpu_dsl::Function, tail: &dyn backend::TailBacken
             timing::time("verify-gpu", || gpu_verify::enforce(f, &m, &alloc))?;
         }
         let asm = timing::time("emit-tail", || tail.finish(&m, &alloc))?;
+        if target::cur().name == "gfx950" {
+            asm_check::check_gfx950_pk_f32_opsel(&asm)?;
+        }
         let c = Compiled { asm, vgpr: alloc.max_v, sgpr: alloc.max_s };
         Ok((c, m, alloc))
     })

@@ -1,4 +1,4 @@
-<!-- GENERATED on node 53 / GPU 1 (2026-11-12) by tools/compose_search.py check-moe / check-mla (5 - 7 interleaved repetitions, median): the sweeps behind the MoE block_m and MLA form rules in dispatch.rs. D 4096, I 256 (the host's sizes; the rule depends on the rows per expert and the pair count) -->
+<!-- GENERATED on MI355X / gfx950 (2026-11-12) by tools/compose_search.py check-moe / check-mla (5 - 7 interleaved repetitions, median): the sweeps behind the MoE block_m and MLA form rules in dispatch.rs. D 4096, I 256 (the host's sizes; the rule depends on the rows per expert and the pair count) -->
 
 # MoE block_m and MLA form: search evidence
 
@@ -24,7 +24,7 @@ Rule (`dispatch::moe_block_m(m, topk, E, I, cus)`): bm64 when pairs < 128 E (the
 fits the CUs (r = 128 exactly: half of them). The grid test is what the first attempt (without I) got wrong: perf_ab on E16 D2048 I768 bf16 M320 / M384 showed the 64-row form 35 % SLOWER there (I768: 12 N tiles x 32 blocks = 384 CTAs > 256, the 128-row form already fills the
 CUs), so the rule now takes `inter` and `cus`; unknown `I` keeps the old rule. The previous rule (r < 128 only) left 4 - 25 % on the table for r = 128 .. 192 at E 16 / 32 with I256.
 
-Gate (`perf_ab.py --families moe,mla`, old = the tree before, node 53 / GPU 1, 5 repetitions): MLA 13 cases geomean **1.230**, all OK, 7 IMPROVED (1.21 - 1.94x); MoE 26 stage rows geomean **1.031**: fp8 / fp4 band shapes IMPROVED (stage 1 +11 - 16 %, stage 2 +5 - 11 %; fp4 E16 M384 and E32 M512 included although the sweep
+Gate (`perf_ab.py --families moe,mla`, old = the tree before, MI355X / gfx950, 5 repetitions): MLA 13 cases geomean **1.230**, all OK, 7 IMPROVED (1.21 - 1.94x); MoE 26 stage rows geomean **1.031**: fp8 / fp4 band shapes IMPROVED (stage 1 +11 - 16 %, stage 2 +5 - 11 %; fp4 E16 M384 and E32 M512 included although the sweep
 measured fp8 / bf16 only), bf16 E16 I768 unchanged. One row flags (`moe/bf16/M384D2048I768E16K8#stage1` 0.945 / 0.948 in two runs): a measurement artifact, not a code change: both sides run the byte-identical code objects (md5 of `gemm_moe1_bf16_silu.co` / `gemm_moe2_bf16.co` equal) and the same block_m 128,
 the A/A control (old = new) gives 1.001 (allowed drop 11.3 %), the swapped control (old = new tree, new = old tree) gives 0.957 with the roles reversed (the first-listed side is the faster one), and the forward re-run gives 0.989 (OK).
 

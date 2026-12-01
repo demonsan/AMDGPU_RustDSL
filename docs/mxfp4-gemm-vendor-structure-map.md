@@ -279,7 +279,7 @@ The vendor kernels with their steady-loop TDM issues removed: BpreShuffle 218.6 
 
 The aiter layouts. The tiled-operand kernel takes aiter's ABpreShuffle inputs as they are (host `BPRESHUF=3`, metadata `.amdc_b_preshuffle: 3`: A and B in 16 x 16-byte tiles in natural row order, plain `shuffle_scale_f4` scales): the exchange of bits 3 / 4 of the row index that the swapped epilogue needs is folded into the epilogue's staging addresses (the lane's two 16-byte pieces at 16 g + 32 h instead of 32 g + 16 h), not into the weights' fragment reads (that variant is bit-exact but its b128 reads are 2-way bank-conflicted: +11.5 % energy); it costs nothing (27.18 vs 27.27 nJ per WMMA). The B-only kernel on aiter's BpreShuffle layout (host mode 6: tiled natural weights, row-major activations, plain SB) is bit-exact and 5.7 % behind the shipped kernel on our own layout (30.5 vs 28.8 nJ): the whole difference is its epilogue staging (the row-major activations ring's padding leaves 2 KB too little LDS for the normal chunk staging, the fallback `vchunk2` costs +10 % on any loop). A pad every two rows to fit the normal staging hangs on hardware (under analysis); a per-row pad of 8 bytes fits but has 2-way read conflicts.
 
-### 10.16 Closing the large-shape TDM / epilogue gap and shipping aiter BpreShuffle & ABpreShuffle (MI450-B0 node, docker, 2026-11-28)
+### 10.16 Closing the large-shape TDM / epilogue gap and shipping aiter BpreShuffle & ABpreShuffle (MI450 / gfx1250, docker, 2026-11-28)
 
 Four root-cause changes close the epilogue penalty on `BpreShuffle` (mode 6) and most of the 16384^2 steady-loop gap on both `BpreShuffle` and `ABpreShuffle` (mode 3), all verified bit-exact (including 16384^2 x 8192 512-row band checks):
 
@@ -290,7 +290,7 @@ Four root-cause changes close the epilogue penalty on `BpreShuffle` (mode 6) and
 
 Hardware probe of the 320 KiB LDS top (`probe_g1250_ldstop_c0..c3`, 1 and 20 launches, plus `bnat_vchunkd` at `327,680 B` on 4 x 4 clusters up to `8192^3`): all bit-exact (`bad = 0`), zero hangs — the earlier `_vchunkd` timeout was a wedged GPU left by the preceding `_padp` cross-row padding run; the interim `LDS_TOP` guard is retired.
 
-Sustained paired measurements on MI450-B0 (docker, 2 s x 2 rounds, >= 10 s cool-down, microseconds per launch):
+Sustained paired measurements on MI450 / gfx1250 (docker, 2 s x 2 rounds, >= 10 s cool-down, microseconds per launch):
 
 | shape | `P_S3` (old mode 1) | `P_S3_ZC` (`_zc_xb2`, mode 1) | `choose_bf16_aiter_b_shuffled` (mode 6) | vendor `BpreShuffle` | mode 6 vs vendor B | old `AB_V4` (mode 3) | `choose_bf16_ab_shuffled` (mode 3) | vendor `ABpreShuffle` | mode 3 vs vendor AB |
 |---|---|---|---|---|---|---|---|---|---|
@@ -302,7 +302,7 @@ Sustained paired measurements on MI450-B0 (docker, 2 s x 2 rounds, >= 10 s cool-
 
 (*`P_S3 + _zc` prior to `_xb2`.) `choose_bf16_aiter_b_shuffled` (`BPRESHUF=6`) accepts aiter's `BpreShuffle` weights directly, beats `P_S3` by 6.4 - 10.5 %, ties/beats vendor `BpreShuffle` at `8192^3` (-1.5 %), and stays within 1.0 - 3.0 % at `16384^2`; `choose_bf16_ab_shuffled` (`BPRESHUF=3`) cuts the `16384^2 x 8192` gap from +12.6 % down to +3.7 % (+1.0 % at K = 4096).
 
-### 10.17 Compiler codegen & weaver pass optimizations: eliminating redundant branches, multiplies, MSB switches, and WAR drains (MI450-B0 node, docker, 2026-11-28)
+### 10.17 Compiler codegen & weaver pass optimizations: eliminating redundant branches, multiplies, MSB switches, and WAR drains (MI450 / gfx1250, docker, 2026-11-28)
 
 Auditing the emitted assembly of `PCC_BF16_AB_RASTC` (6,839 instruction lines, 58 basic blocks, 34 `s_branch`, 73 `s_mul_i32`, 16 `v_mul_lo_u32`, 674 `s_set_vgpr_msb`, 291 `s_wait_alu` incl. 38 full `va_vdst == 0` drains) and `PCC_BF16_BNAT_RASTC` (6,921 lines, 85 `s_mul_i32`, 48 `va_vdst == 0` drains) exposed five compiler/codegen redundancies, fixed behind opt-in tokens (`_cfe`, `_cfopt`, `_mulshl`, `_tdmh`, `_whold8`, `_msbtie`):
 
@@ -311,7 +311,7 @@ Auditing the emitted assembly of `PCC_BF16_AB_RASTC` (6,839 instruction lines, 5
 3. **Hoisting steady-loop TDM SGPR descriptor math ahead of `s_barrier_wait -1` (`_tdmh`)**: splitting `stage_prep` (before `s_barrier_wait -1`, inside the 4-WMMA barrier shadow) from `stage_fire` (immediately after `s_barrier_wait -1`) and single-clamping `key` removes ~20 SALU instructions from the post-barrier critical path (-2.0 % sustained time on both mode 3 and mode 6).
 4. **Holding WMMA source registers (`wmmahold=8` / `_whold8`) + scheduler VGPR-window tie-breaking (`msbtie` / `_msbtie`)**: holding matrix source VGPRs across 8 WMMAs prevents LIFO scale-VGPR reuse (`va_vdst == 0` full matrix-core drains cut from `38 -> 22` on mode 3 and `48 -> 26` on mode 6), while `msbtie` clusters same-window `ds_load`s at equal `(start_cycle, height)` (`s_set_vgpr_msb` `694 -> 642` on mode 6, `674 -> 656` on mode 3; total lines `-167` on mode 3, `-257` on mode 6).
 
-Sustained paired measurements on MI450-B0 (docker, 2.5 kW socket power cap, 2 s x 2 rounds, >= 10 s cool-down, microseconds per launch and nJ/WMMA; 512-row x 16384-col band checks at `16384^2 x 8192` = 0 wrong elements):
+Sustained paired measurements on MI450 / gfx1250 (docker, 2.5 kW socket power cap, 2 s x 2 rounds, >= 10 s cool-down, microseconds per launch and nJ/WMMA; 512-row x 16384-col band checks at `16384^2 x 8192` = 0 wrong elements):
 
 | shape | `choose_bf16_aiter_b_shuffled` (mode 6) | vendor `BpreShuffle` | **mode 6 vs vendor B** | `choose_bf16_ab_shuffled` (mode 3) | vendor `ABpreShuffle` | **mode 3 vs vendor AB** |
 |---|---:|---:|---:|---:|---:|---:|
@@ -321,14 +321,14 @@ Sustained paired measurements on MI450-B0 (docker, 2.5 kW socket power cap, 2 s 
 | 16384^2 x 8192 | **344.20 us (25.46 nJ)** | 343.58 us (25.41 nJ) | **+0.2 % (parity)** | **334.28 us (24.68 nJ)** | 327.49 us (24.18 nJ) | **+2.1 %** |
 | 16384^3 | **666.86 us (24.71 nJ)** | 673.90 us (24.91 nJ) | **-1.0 % (faster)** | **642.83 us (23.87 nJ)** | 627.70 us (23.24 nJ) | **+2.4 %** |
 
-### 10.18 Closing the remaining `4096^3` mode 6 and `16384^2` mode 3 gaps + non-persistent `< 256`-tile / `K < 2048` coverage (MI450-B0 node, docker, 2026-11-29)
+### 10.18 Closing the remaining `4096^3` mode 6 and `16384^2` mode 3 gaps + non-persistent `< 256`-tile / `K < 2048` coverage (MI450 / gfx1250, docker, 2026-11-29)
 
 Five targeted changes close the last gaps in the aiter `BpreShuffle` (mode 6) and `ABpreShuffle` (mode 3) tables and extend both dispatches to `< 256` tiles and `K < 2048` (`K >= 512`):
 
 1. **1-tile/WGP non-persistent `vloop` (`M4_BF16_{AB,BNAT}_1T`, `4096^3`) + generalized `defer_g1_role`**: deferring group-1 descriptor construction into each role arm for `b_rowmajor` eliminates the SGPR preload retry (`G1250_NO_PRELOAD = &[]`), and dispatching `4096^3` (256 tiles = 1 tile/WGP) to non-persistent `vloop` drops mode 6 `4096^3` from `13.30 us` (`+4.4 %`) to **`12.49 us` vs vendor B `12.71 us` (`-1.7 %`, faster)**.
 2. **Per-substep VGPR window pinning (`_sbg`, `regalloc.rs` `TwoPhase` `group_of` window bounds on `singles`) + serpentine B-reuse order (`_ord4`) + wide WMMA reuse hints (`_rwide`)**: pinning `slot_bases_y` to group 1 and `slot_bases` to group 2 cuts steady-loop `s_set_vgpr_msb` down to `70` (mode 3) / `68` (mode 6) and adds `matrix_b_reuse` hints at every row-group turn (`1,318` A + `142` B hints).
 3. **Hoisting lean `stage_prep` out of the `s_barrier_signal -1 .. s_barrier_wait -1` shadow (`tdmh`, `whold12`)**: pre-adding tile base pointers (`pa + a_org`, `psa + sa_org`) once before the K-loop, collapsing `(key >> 1) << 4` to `key << 3`, hoisting `e_k = (e + 1) * 4 * ks_stage` once per 4-stage edge, and preparing descriptors during the quiet 8-WMMA tail of sub-step 0 (`wi = 24..31`) removes all SALU instructions from the 4-WMMA barrier shadow (`s_barrier_signal -1; 4x WMMA; s_barrier_wait -1; 2x tensor_load_to_lds`) and cuts steady-loop SALU from `107 -> 82` (`wmmahold=12` reduces `s_wait_alu` from `23 -> 15`).
-4. **Pure-cycle (`DATA_ZERO=1`) and sustained paired results on MI450-B0 (`16384^2 x 8192` and `16384^3`, bit-exact 512-row band check = 0 wrong elements)**:
+4. **Pure-cycle (`DATA_ZERO=1`) and sustained paired results on MI450 / gfx1250 (`16384^2 x 8192` and `16384^3`, bit-exact 512-row band check = 0 wrong elements)**:
    - Pure cycles (`DATA_ZERO=1`, `16384^2 x 8192`): mode 3 **`212.88 .. 214.70 us` (`20.5 - 20.7 PF/s`) vs vendor AB `239.74 .. 240.96 us` (`-11.0 %`)**; mode 6 **`232.06 .. 234.48 us` (`18.8 - 19.0 PF/s`) vs vendor B `267.08 .. 267.37 us` (`-12.7 %`)**.
    - Sustained 2.5 kW power-cap (`SCALE_LO=124 SCALE_N=7`, 2 s x 2 rounds, 10 s cool-down, matched thermal state): mode 3 `16384^2 x 8192` **`333.9 .. 334.7 us` vs vendor AB `335.3 us` (`-0.3 .. +0.6 %`, parity)**, `16384^3` **`652.4 .. 655.9 us` vs vendor AB `647.0 us` (`+0.7 .. +0.8 %`)**; mode 6 `16384^2 x 8192` **`345.6 .. 348.6 us` vs vendor B `349.0 us` (`-0.5 %`)**, `16384^3` **`686.3 .. 689.4 us` vs vendor B `689.9 us` (`-0.3 %`)**.
 5. **Non-persistent `< 256`-tile & `K < 2048` coverage for `choose_bf16_ab_shuffled` (mode 3) and `choose_bf16_aiter_b_shuffled` (mode 6)**: added `T256X128_BF16_{AB,BNAT}` (`256 x 128` 4 x 4 cluster for `4096 x 2048` / `2048 x 4096`), `T128_BF16_{AB,BNAT}` (`128 x 128`), `M4_BF16_{AB,BNAT}` (`256 x 256` 4 x 4 cluster), and `D_BF16_{AB,BNAT}` (`256 x 256` non-cluster), fixing `PipeBody` `pre3b_c` and `EPIW` `128x128` / `256x128` bounds; all verified bit-exact (`bad = 0`, including `K = 512` safe non-persistent).

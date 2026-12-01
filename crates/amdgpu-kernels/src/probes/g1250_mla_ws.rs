@@ -1770,14 +1770,14 @@ fn mla_ws_with(name: &str, dsplit: bool, branchless: u64, pipe: bool) -> Functio
         let npairs = b.bind_i32(ev(nf) >> 1);
         let z0 = b.c_i32(0);
         let gl = b.declare_vars(&[(DType::I32, Opnd::Val(z0))])[0];
-        b.assume(gl, Ext::c(0), Ext::c(MAX_PAGES as i64));
+        b.assume_trusted(gl, Ext::c(0), Ext::c(MAX_PAGES as i64), "loop latch break_if(kn >= npairs) bounds gl = 2 * kp2 <= MAX_PAGES");
         masked_now.set(false);
         let any_pair = b.cmp(CmpPred::Gt, CmpTy::I32, npairs, Opnd::I32(0));
         b.begin_if(any_pair);
         let z = b.c_i32(0);
         let pv2 = b.begin_loop(&[(DType::I32, Opnd::Val(z))]);
         let kp2 = pv2[0];
-        b.assume(kp2, Ext::c(0), Ext::c((MAX_PAGES / 8) as i64));
+        b.assume_trusted(kp2, Ext::c(0), Ext::c((MAX_PAGES / 8) as i64), "loop latch break_if(kn >= npairs) bounds kp2 < npairs <= MAX_PAGES / 8");
         let l0 = b.bind_i32(amdgpu_dsl::varx(kp2) * 2);
         let l1 = b.bind_i32(ev(l0) + 1);
         let l2 = b.bind_i32(ev(l0) + 2);
@@ -1832,7 +1832,7 @@ fn mla_ws_with(name: &str, dsplit: bool, branchless: u64, pipe: bool) -> Functio
         let z = b.c_i32(0);
         let pv2 = b.begin_loop(&[(DType::I32, Opnd::Val(z))]);
         let kp2 = pv2[0];
-        b.assume(kp2, Ext::c(0), Ext::c((MAX_PAGES / 8) as i64));
+        b.assume_trusted(kp2, Ext::c(0), Ext::c((MAX_PAGES / 8) as i64), "loop latch break_if(kn >= npairs) bounds kp2 < npairs <= MAX_PAGES / 8");
         let l0 = b.bind_i32(amdgpu_dsl::varx(kp2) * 2);
         let l1 = b.bind_i32(ev(l0) + 1);
         let l2 = b.bind_i32(ev(l0) + 2);
@@ -1868,7 +1868,7 @@ fn mla_ws_with(name: &str, dsplit: bool, branchless: u64, pipe: bool) -> Functio
         let z = b.c_i32(0);
         let pv2 = b.begin_loop(&[(DType::I32, Opnd::Val(z))]);
         let kp2 = pv2[0];
-        b.assume(kp2, Ext::c(0), Ext::c((MAX_PAGES / 8) as i64));
+        b.assume_trusted(kp2, Ext::c(0), Ext::c((MAX_PAGES / 8) as i64), "loop latch break_if(kn >= npairs) bounds kp2 < npairs <= MAX_PAGES / 8");
         let l0 = b.bind_i32(amdgpu_dsl::varx(kp2) * 2);
         let l1 = b.bind_i32(ev(l0) + 1);
         let l2 = b.bind_i32(ev(l0) + 2);
@@ -1906,7 +1906,7 @@ fn mla_ws_with(name: &str, dsplit: bool, branchless: u64, pipe: bool) -> Functio
         let z = b.c_i32(0);
         let lv2 = b.begin_loop(&[(DType::I32, Opnd::Val(z))]);
         let kp2 = lv2[0];
-        b.assume(kp2, Ext::c(0), Ext::c((MAX_PAGES / 8) as i64));
+        b.assume_trusted(kp2, Ext::c(0), Ext::c((MAX_PAGES / 8) as i64), "loop latch break_if(kn >= npairs) bounds kp2 < npairs <= MAX_PAGES / 8");
         for h in 0..2usize {
             // page i = 2 k + 1 + h in slot s = 1 - h; page i - 1 in slot 1 - s
             let s = 1 - h;

@@ -2944,6 +2944,454 @@ fn cone_has_val(f: &Function, o: &Opnd, target: u32) -> bool {
     go(f, o, target, &mut HashSet::default())
 }
 
+// --------------------------------------------------------------------------------------------------------------------------------------------
+// Lean 4 `SharedLifetime` export (`formal/Core/SharedLifetime.lean`)
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct LeanTileDecl {
+    pub name: String,
+    pub private_: bool,
+    pub owned: bool,
+    pub global_: bool,
+    pub base: i64,
+    pub slot_size: i64,
+    pub slots: u32,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct LeanProtoEv {
+    pub id: usize,
+    pub role: usize,
+    pub produce: bool,
+    pub tile: usize,
+    pub slot: i64,
+    pub ver: i64,
+    pub ord: u32,
+    pub stmt: usize,
+    pub start: usize,
+    pub done: Option<usize>,
+    pub publish: Option<u32>,
+    pub done_ord: u32,
+    pub released: bool,
+    pub acquired_after_pub: bool,
+    pub tensor: bool,
+    pub owner: bool,
+    pub first_only: bool,
+    pub carried: bool,
+    pub iter2: bool,
+    pub lo: i64,
+    pub hi: i64,
+    pub own_reuses: Vec<usize>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct LeanTailStore {
+    pub store_ev_id: usize,
+    pub publish_phase: Option<u32>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct LeanProtoSpec {
+    pub tiles: Vec<LeanTileDecl>,
+    pub reuses: Vec<(usize, usize)>,
+    pub events: Vec<LeanProtoEv>,
+    pub tail_stores: Vec<LeanTailStore>,
+    pub arrival_balanced: bool,
+}
+
+/// Export simulated compatible role-trace scenarios of `f` into `LeanProtoSpec` records for
+/// machine checking against `formal/Core/SharedLifetime.lean` (`checkProtoBool_sound`).
+pub fn export_proto_specs(f: &Function, rep: &Report) -> Vec<LeanProtoSpec> {
+    let tiles = &f.contract.tiles;
+    if tiles.is_empty() {
+        return Vec::new();
+    }
+    let tile_decls: Vec<LeanTileDecl> = tiles
+        .iter()
+        .map(|t| LeanTileDecl {
+            name: t.name.clone(),
+            private_: t.private,
+            owned: t.owned.is_some(),
+            global_: t.global,
+            base: t.base,
+            slot_size: t.slot_size,
+            slots: t.slots,
+        })
+        .collect();
+    let mut reuses: Vec<(usize, usize)> = Vec::new();
+    for (p, q) in &f.contract.tile_reuses {
+        if let (Some(i), Some(j)) = (tiles.iter().position(|t| &t.name == p), tiles.iter().position(|t| &t.name == q)) {
+            let pair = if i <= j { (i, j) } else { (j, i) };
+            if !reuses.contains(&pair) {
+                reuses.push(pair);
+            }
+        }
+    }
+
+    // Compute the exact same simulation horizon `nmax` as `verify_tiles_cap` (`gpu_protocol.rs:2582..2629`)
+    // so Lean checks every simulated trip count and every compatible role combination.
+    let max_slots = tiles.iter().map(|t| t.slots as usize).max().unwrap_or(1);
+    let base_h = 10usize.max(2 * max_slots + 4);
+    let (m, mul_log2) = period_bits(f);
+    let pbound = 1usize << m.min(20);
+    const HORIZON_CAP: usize = 70;
+    let cone = periodic_cone(f);
+    let fs_period = *cone.as_ref().unwrap_or(&1);
+    let pbound = if fs_period > 1 { lcm(pbound, fs_period) } else { pbound };
+    let need = base_h.max(2 * pbound + 2);
+    let nmax = match (&f.contract.tile_trust, cone) {
+        (Some(_), _) | (None, Err(_)) => base_h,
+        (None, Ok(_)) if mul_log2 >= 16 || need > HORIZON_CAP => base_h,
+        (None, Ok(_)) => need,
+    };
+    let trip_m = f.kd.iter().rev().find(|(k, _)| k == "g5:loop_trip_multiple").map_or(1, |(_, v)| (*v).max(1) as usize);
+    let trip_r = f.kd.iter().rev().find(|(k, _)| k == "g5:loop_trip_residue").map_or(0, |(_, v)| (*v).max(0) as usize) % trip_m;
+
+    let div = divergent_ifs(f);
+    let own_reuse = &rep.own_reuse;
+    let owned = &rep.owned;
+    let roles = role_split(f, &div);
+    let mut diags: Vec<(&'static str, Severity, usize, String)> = Vec::new();
+    let mut untagged: BTreeSet<usize> = BTreeSet::new();
+
+    let build_one = |pick: &[&Trace]| -> LeanProtoSpec {
+        let bar_counts: Vec<usize> = pick.iter().map(|t| t.items.iter().filter(|i| matches!(i, Item::Barrier { .. })).count()).collect();
+        let arrival_balanced = bar_counts.windows(2).all(|w| w[0] == w[1])
+            && !rep.findings.iter().any(|fd| fd.code == "GV-BAR" && fd.severity == Severity::Error);
+        let slot_span = |e: &Ev| {
+            let t = &tiles[e.tile];
+            (t.base + e.slot * t.slot_size, t.base + (e.slot + 1) * t.slot_size)
+        };
+        let span = |e: &Ev| {
+            if e.bytes_unknown || e.bytes.is_empty() {
+                slot_span(e)
+            } else {
+                e.bytes.iter().fold((i64::MAX, i64::MIN), |a, b| (a.0.min(b.0), a.1.max(b.1)))
+            }
+        };
+        let is_owner = |ev: &Ev| tiles[ev.tile].owned.is_some() && owned.get(&ev.stmt).copied().unwrap_or(false);
+
+        let mut events: Vec<LeanProtoEv> = Vec::new();
+        let mut trace_ev_to_id: Vec<Vec<Option<usize>>> = Vec::with_capacity(pick.len());
+
+        // First pass: assign dense ids and collect producer publish phases for consumer global-acquire checks.
+        for (role, t) in pick.iter().enumerate() {
+            let mut map = vec![None; t.evs.len()];
+            for (k, ev) in t.evs.iter().enumerate() {
+                if ev.n_acc == 0 {
+                    continue;
+                }
+                let ti = &t.infos[k];
+                let id = events.len();
+                map[k] = Some(id);
+                let (lo, hi) = span(ev);
+                let mut own_reuses = Vec::new();
+                if ev.produce && !tiles[ev.tile].private {
+                    for (pi, pt) in tiles.iter().enumerate() {
+                        if pt.private && own_reuse.get(&(ev.stmt, pt.name.clone())).copied().unwrap_or(false) {
+                            own_reuses.push(pi);
+                        }
+                    }
+                }
+                events.push(LeanProtoEv {
+                    id,
+                    role,
+                    produce: ev.produce,
+                    tile: ev.tile,
+                    slot: ev.slot,
+                    ver: ev.ver,
+                    ord: ev.ord,
+                    stmt: ev.stmt,
+                    start: ev.start,
+                    done: ti.done,
+                    publish: ti.publish,
+                    done_ord: ti.done_ord,
+                    released: ti.released,
+                    acquired_after_pub: true,
+                    tensor: ev.tensor,
+                    owner: is_owner(ev),
+                    first_only: t.first_only.contains(&k),
+                    carried: ev.carried,
+                    iter2: ev.iter2,
+                    lo,
+                    hi,
+                    own_reuses,
+                });
+            }
+            trace_ev_to_id.push(map);
+        }
+
+        // Compute `acquired_after_pub` on global-region consumers (`gpu_protocol.rs` lines 2317..2325).
+        let snap = events.clone();
+        for ev in &mut events {
+            if !ev.produce && tiles[ev.tile].global {
+                let need = snap
+                    .iter()
+                    .filter(|p| p.produce && p.tile == ev.tile && p.slot == ev.slot && p.ver == ev.ver && p.ord <= ev.ord)
+                    .filter_map(|p| p.publish)
+                    .max();
+                if let Some(pub_ord) = need {
+                    let tr = pick[ev.role];
+                    let coherent = tr.evs.iter().find(|x| x.stmt == ev.stmt && x.start == ev.start).map_or(false, |x| x.coherent);
+                    ev.acquired_after_pub = tr.items.iter().take(ev.start).any(|it| match it {
+                        Item::Acquire { ord, inv } => *ord >= pub_ord && (*inv || coherent),
+                        _ => false,
+                    });
+                }
+            }
+        }
+
+        // Mark original event ids referenced by `tail_stores` so they are never merged into another producer.
+        let mut tail_ref_ids: HashSet<usize> = HashSet::default();
+        for (role, t) in pick.iter().enumerate() {
+            for &si in &t.tail_stores {
+                if let Some(orig_id) = trace_ev_to_id[role].get(si).copied().flatten() {
+                    tail_ref_ids.insert(orig_id);
+                }
+            }
+        }
+
+        // Coalesce identical shared non-carried consumer/producer sub-chunks within the same `(role, tile, slot, ver, ord, ...)`
+        // (e.g. 8–32 `buffer_load_lds` / `ds_load` markers of the same slot in one barrier phase), preserving exact obligations:
+        // - consumers keep `min start` and conservative span union `[min lo, max hi)`;
+        // - shared producers (not referenced as `tail_stores` source) with identical `(done.is_some(), publish, done_ord, released, tensor, owner, first_only, iter2, own_reuses)`
+        //   keep `max start` (strictest for `CarrySafe`) and conservative span union `[min lo, max hi)`.
+        // Pre-collect completed private producers per `(role, tile)` so private consumer/producer sub-chunks
+        // can also be coalesced whenever they observe the exact same completed-producer prefix.
+        let priv_prod_dones: Vec<usize> = events
+            .iter()
+            .filter(|p| p.produce && tiles[p.tile].private && p.done.is_some())
+            .map(|p| p.id)
+            .collect();
+        let priv_completed_sig = |evs_ref: &[LeanProtoEv], role: usize, tile: usize, start: usize| -> usize {
+            priv_prod_dones
+                .iter()
+                .filter(|&&pid| {
+                    let p = &evs_ref[pid];
+                    p.role == role && p.tile == tile && p.done.map_or(false, |d| d < start)
+                })
+                .count()
+        };
+        let events_snap_priv = events.clone();
+
+        let mut coalesced: Vec<LeanProtoEv> = Vec::with_capacity(events.len());
+        let mut old_to_new: Vec<usize> = vec![0; events.len()];
+        let mut cons_seen: HashMap<(usize, usize, i64, i64, u32, u32, bool, bool, bool, bool), usize> = HashMap::default();
+        let mut priv_cons_seen: HashMap<(usize, usize, i64, u32, u32, bool, usize), usize> = HashMap::default();
+        let mut priv_prod_seen: HashMap<(usize, usize, i64, u32, Option<usize>, Option<u32>, u32, bool, bool), usize> = HashMap::default();
+        let mut prod_seen: HashMap<
+            (
+                (usize, usize, i64, i64, u32, bool, Option<u32>),
+                (u32, bool, bool, bool, bool, bool, Vec<usize>),
+            ),
+            usize,
+        > = HashMap::default();
+        for mut ev in events {
+            let old_id = ev.id;
+            if !ev.produce && !tiles[ev.tile].private && !ev.tensor && !ev.carried {
+                let key = (
+                    ev.role,
+                    ev.tile,
+                    ev.slot,
+                    ev.ver,
+                    ev.ord,
+                    ev.done_ord,
+                    ev.acquired_after_pub,
+                    ev.owner,
+                    ev.carried,
+                    ev.iter2,
+                );
+                if let Some(&existing_idx) = cons_seen.get(&key) {
+                    let ex = &mut coalesced[existing_idx];
+                    ex.start = ex.start.min(ev.start);
+                    ex.lo = ex.lo.min(ev.lo);
+                    ex.hi = ex.hi.max(ev.hi);
+                    old_to_new[old_id] = existing_idx;
+                    continue;
+                }
+                let new_id = coalesced.len();
+                ev.id = new_id;
+                cons_seen.insert(key, new_id);
+                old_to_new[old_id] = new_id;
+                coalesced.push(ev);
+            } else if !ev.produce && tiles[ev.tile].private && !ev.tensor && !ev.carried {
+                let psig = priv_completed_sig(&events_snap_priv, ev.role, ev.tile, ev.start);
+                let pckey = (ev.role, ev.tile, ev.ver, ev.ord, ev.done_ord, ev.iter2, psig);
+                if let Some(&existing_idx) = priv_cons_seen.get(&pckey) {
+                    let ex = &mut coalesced[existing_idx];
+                    ex.start = ex.start.min(ev.start);
+                    ex.lo = ex.lo.min(ev.lo);
+                    ex.hi = ex.hi.max(ev.hi);
+                    old_to_new[old_id] = existing_idx;
+                    continue;
+                }
+                let new_id = coalesced.len();
+                ev.id = new_id;
+                priv_cons_seen.insert(pckey, new_id);
+                old_to_new[old_id] = new_id;
+                coalesced.push(ev);
+            } else if ev.produce && tiles[ev.tile].private && !ev.tensor && !ev.carried && !tail_ref_ids.contains(&old_id) {
+                let ppkey = (ev.role, ev.tile, ev.ver, ev.ord, ev.done, ev.publish, ev.done_ord, ev.first_only, ev.iter2);
+                if let Some(&existing_idx) = priv_prod_seen.get(&ppkey) {
+                    let ex = &mut coalesced[existing_idx];
+                    ex.start = ex.start.max(ev.start);
+                    ex.lo = ex.lo.min(ev.lo);
+                    ex.hi = ex.hi.max(ev.hi);
+                    old_to_new[old_id] = existing_idx;
+                    continue;
+                }
+                let new_id = coalesced.len();
+                ev.id = new_id;
+                priv_prod_seen.insert(ppkey, new_id);
+                old_to_new[old_id] = new_id;
+                coalesced.push(ev);
+            } else if ev.produce && !tiles[ev.tile].private && !ev.carried && !tail_ref_ids.contains(&old_id) {
+                let pkey = (
+                    (
+                        ev.role,
+                        ev.tile,
+                        ev.slot,
+                        ev.ver,
+                        ev.ord,
+                        ev.done.is_some(),
+                        ev.publish,
+                    ),
+                    (
+                        ev.done_ord,
+                        ev.released,
+                        ev.tensor,
+                        ev.owner,
+                        ev.first_only,
+                        ev.iter2,
+                        ev.own_reuses.clone(),
+                    ),
+                );
+                if let Some(&existing_idx) = prod_seen.get(&pkey) {
+                    let ex = &mut coalesced[existing_idx];
+                    ex.start = ex.start.max(ev.start);
+                    ex.lo = ex.lo.min(ev.lo);
+                    ex.hi = ex.hi.max(ev.hi);
+                    old_to_new[old_id] = existing_idx;
+                    continue;
+                }
+                let new_id = coalesced.len();
+                ev.id = new_id;
+                prod_seen.insert(pkey, new_id);
+                old_to_new[old_id] = new_id;
+                coalesced.push(ev);
+            } else {
+                let new_id = coalesced.len();
+                ev.id = new_id;
+                old_to_new[old_id] = new_id;
+                coalesced.push(ev);
+            }
+        }
+        let events = coalesced;
+
+        let mut tail_stores = Vec::new();
+        for (role, t) in pick.iter().enumerate() {
+            for (q, &si) in t.tail_stores.iter().enumerate() {
+                if let Some(orig_id) = trace_ev_to_id[role].get(si).copied().flatten() {
+                    let store_ev_id = old_to_new[orig_id];
+                    let publish_phase = t.tail_publish.get(q).copied().flatten();
+                    tail_stores.push(LeanTailStore { store_ev_id, publish_phase });
+                }
+            }
+        }
+
+        LeanProtoSpec {
+            tiles: tile_decls.clone(),
+            reuses: reuses.clone(),
+            events,
+            tail_stores,
+            arrival_balanced,
+        }
+    };
+
+    let canonical_proto = |sp: &LeanProtoSpec| -> LeanProtoSpec {
+        let mut ts = Vec::with_capacity(sp.events.len() * 2);
+        for ev in &sp.events {
+            ts.push(ev.start);
+            if let Some(d) = ev.done {
+                ts.push(d);
+            }
+        }
+        ts.sort_unstable();
+        ts.dedup();
+        let mut events = sp.events.clone();
+        for ev in &mut events {
+            ev.stmt = 0;
+            ev.start = ts.binary_search(&ev.start).unwrap_or(0);
+            ev.done = ev.done.map(|d| ts.binary_search(&d).unwrap_or(0));
+        }
+        LeanProtoSpec {
+            tiles: sp.tiles.clone(),
+            reuses: sp.reuses.clone(),
+            events,
+            tail_stores: sp.tail_stores.clone(),
+            arrival_balanced: sp.arrival_balanced,
+        }
+    };
+
+    let mut specs: Vec<LeanProtoSpec> = Vec::new();
+    let mut seen_canon: HashSet<LeanProtoSpec> = HashSet::default();
+    let mut push_dedup = |specs: &mut Vec<LeanProtoSpec>, sp: LeanProtoSpec| {
+        if seen_canon.insert(canonical_proto(&sp)) {
+            specs.push(sp);
+        }
+    };
+
+    for n in 1..=nmax {
+        if n % trip_m != trip_r {
+            continue;
+        }
+        if let Some(reps) = &roles {
+            let per: Vec<Vec<Trace>> = reps
+                .iter()
+                .enumerate()
+                .map(|(r, &tid)| enumerate_traces_at(f, r, n, &div, &mut diags, &mut untagged, Some(tid)))
+                .collect();
+            if per.iter().all(|p| !p.is_empty()) {
+                let mut idx = vec![0usize; per.len()];
+                loop {
+                    let pick: Vec<&Trace> = idx.iter().enumerate().map(|(r, &k)| &per[r][k]).collect();
+                    if pick.iter().enumerate().all(|(x, a)| pick.iter().skip(x + 1).all(|b| compatible(a, b))) {
+                        push_dedup(&mut specs, build_one(&pick));
+                    }
+                    let mut r = 0;
+                    let mut done = false;
+                    loop {
+                        if r == idx.len() {
+                            done = true;
+                            break;
+                        }
+                        idx[r] += 1;
+                        if idx[r] < per[r].len() {
+                            break;
+                        }
+                        idx[r] = 0;
+                        r += 1;
+                    }
+                    if done {
+                        break;
+                    }
+                }
+            }
+        } else {
+            let t0 = enumerate_traces(f, 0, n, &div, &mut diags, &mut untagged);
+            let t1 = enumerate_traces(f, 1, n, &div, &mut diags, &mut untagged);
+            for a in &t0 {
+                for b in &t1 {
+                    if compatible(a, b) {
+                        push_dedup(&mut specs, build_one(&[a, b]));
+                    }
+                }
+            }
+        }
+    }
+    specs
+}
+
 #[cfg(test)]
 mod plan_ring_tests {
     use super::*;

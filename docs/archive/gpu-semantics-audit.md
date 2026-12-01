@@ -4,7 +4,7 @@ Auditor: `kernel-occ`. Branch: **`gpu-semantics-occ`** (this doc). Tested **`ori
 (v4 generalized protocol engine `gpu_protocol.rs`: arrival / completion / visibility / generation;
 LDS instance + global regions + last-arriver pattern + counted trust ledger).
 On the tested tree: **17/17 `gpu_protocol`**, **14/14 independent `gpu_protocol_audit`**,
-**2/2 `contract_host_truth`**, and `--shipped --strict` is clean. Hardware: MI355X/gfx950, node 53,
+**2/2 `contract_host_truth`**, and `--shipped --strict` is clean. Hardware: MI355X/gfx950,
 GPU 6 (probes only).
 
 ## 1. Axis-separation attacks (independent `gpu_protocol_audit`)

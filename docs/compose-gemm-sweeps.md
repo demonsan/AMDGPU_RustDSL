@@ -1,4 +1,4 @@
-<!-- GENERATED on node 53 / GPU 1 (2026-11-12) by tools/compose_search.py check-gemm (7 interleaved repetitions, median) and tools/perf_ab.py --families gemm: the sweeps behind the 256-tile fill threshold and the 64-row split model in dispatch.rs -->
+<!-- GENERATED on MI355X / gfx950 (2026-11-12) by tools/compose_search.py check-gemm (7 interleaved repetitions, median) and tools/perf_ab.py --families gemm: the sweeps behind the 256-tile fill threshold and the 64-row split model in dispatch.rs -->
 
 # GEMM rule sweeps and gate
 
@@ -162,7 +162,7 @@ Families:
 | gemm/i8_rowcol/2048x7168x7168 | 1770 | 2202 | 1.244 | 2.3% | IMPROVED | - | - | - |
 ```
 
-## Split-K S = 8 at small M (node 53 / GPU 1, 2026-11-12, 7 interleaved repetitions, median us; N = 4096, 64-row form)
+## Split-K S = 8 at small M (MI355X / gfx950, 2026-11-12, 7 interleaved repetitions, median us; N = 4096, 64-row form)
 
 `tools/compose_search.py check-gemm --kinds bf16,i8_rowcol,fp8_rowcol --ms 1,4,16,32,64,128 --ns 4096,7168,8192 --ks 4096,8192,14336` with the split candidates S = 2, 4, 8, 16. At N = 4096 the grid of the 64-row form is c = 32 CTAs, so S = 4 fills 128 of the 256 CUs and S = 8 fills them all:
 

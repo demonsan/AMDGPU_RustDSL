@@ -1,6 +1,6 @@
 # Small-tile i8 GEMM (`gemm_a8w8_i8_64`) vs aiter `I8gemm_bf16_perTokenI8_BpreShuffle_64x128`: counters and ATT, 256 x 7168 x 4096
 
-Node 58 (MI355X, GPU 4), `opcov-moe` ccf0ca14, `vgh ours_v4_i8 ... 256 7168 4096 64 128` / `vgh asm_i8 ...`. Same-run: ours 19.7 - 20.0 us, vendor 13.9 - 14.6 us (1.42x). 224 CTAs of 256 threads (one round on 256 CUs), 32 K tiles of 128 B per CTA.
+MI355X (gfx950), `opcov-moe` ccf0ca14, `vgh ours_v4_i8 ... 256 7168 4096 64 128` / `vgh asm_i8 ...`. Same-run: ours 19.7 - 20.0 us, vendor 13.9 - 14.6 us (1.42x). 224 CTAs of 256 threads (one round on 256 CUs), 32 K tiles of 128 B per CTA.
 Trace: ours VGPR 60 + AGPR, LDS 53760 B; vendor VGPR 256, LDS 65536 B. ATT: one SIMD of CU 1; per-wave numbers (the traces hold one wave: 512 MFMA 16x16x64 for ours, 1024 MFMA 16x16x32 for the vendor, the same work).
 
 ## Counters (ours / vendor)

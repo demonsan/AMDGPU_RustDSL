@@ -603,6 +603,16 @@ fn enc_vop3(i: &Inst, op: u32) -> Result<Vec<u8>, String> {
             }
         }
     }
+    // gfx950 packed-FP32 op_sel restriction (LLVM #232016 / #233970 `hasPkF32InvalidOpSel`, `AMDGPUAsmParser::validateOpSel`):
+    // - `v_pk_add_f32` / `v_pk_mul_f32` reject `op_sel[1:0] == 2'b10` (`op_sel:[0,1]`).
+    // - `v_pk_fma_f32` rejects `op_sel[2:1] != 2'b00` (`op_sel` bit set on `src1` or `src2`).
+    let opsel_lo = (d0 >> 11) & 0x7;
+    if matches!(mn, "v_pk_add_f32" | "v_pk_mul_f32") && (opsel_lo & 0x3) == 0x2 {
+        return Err(format!("{mn}: invalid gfx950 op_sel:[0,1] (hasPkF32InvalidOpSel; LLVM #232016 / #233970)"));
+    }
+    if mn == "v_pk_fma_f32" && (opsel_lo & 0x6) != 0 {
+        return Err(format!("{mn}: invalid gfx950 op_sel on src1/src2 (hasPkF32InvalidOpSel; LLVM #232016 / #233970)"));
+    }
     if p {
         // op_sel_hi defaults to all ones: bits 27, 28 (dword 1) and 14 (dword 0)
         let hi = md(i, "op_sel_hi").map_or(vec![1, 1, 1], sel_bits);
@@ -857,4 +867,44 @@ fn enc_global(i: &Inst, op: u32) -> Result<Vec<u8>, String> {
     let mut v = d32(d0);
     v.extend(d32(d1));
     Ok(v)
+}
+
+#[cfg(test)]
+mod pk_f32_opsel_tests {
+    use super::encode_line;
+
+    fn enc(line: &str) -> Result<Vec<u8>, String> {
+        encode_line(line, 0, &|_| None)
+    }
+
+    #[test]
+    fn gfx950_pk_f32_accepts_legal_opsel_and_rejects_erratum_forms() {
+        for ok_line in [
+            "v_pk_add_f32 v[0:1], v[2:3], v[4:5]",
+            "v_pk_add_f32 v[0:1], v[2:3], v[4:5] op_sel:[0,0]",
+            "v_pk_add_f32 v[0:1], v[2:3], v[4:5] op_sel:[1,0]",
+            "v_pk_add_f32 v[0:1], v[2:3], v[4:5] op_sel:[1,1]",
+            "v_pk_mul_f32 v[0:1], v[2:3], v[4:5] op_sel:[0,0] op_sel_hi:[0,1]",
+            "v_pk_mul_f32 v[0:1], v[2:3], v[4:5] op_sel:[1,0] op_sel_hi:[1,0]",
+            "v_pk_fma_f32 v[0:1], v[2:3], v[4:5], v[6:7]",
+            "v_pk_fma_f32 v[0:1], v[2:3], v[4:5], v[6:7] op_sel:[0,0,0]",
+            "v_pk_fma_f32 v[0:1], v[2:3], v[4:5], v[6:7] op_sel:[1,0,0] op_sel_hi:[1,0,1]",
+        ] {
+            assert!(enc(ok_line).is_ok(), "expected legal gfx950 encoding for `{ok_line}`");
+        }
+
+        for bad_line in [
+            "v_pk_add_f32 v[0:1], v[2:3], v[4:5] op_sel:[0,1]",
+            "v_pk_add_f32 v[0:1], v[0:1], v[0:1] op_sel:[0,1] op_sel_hi:[1,0]",
+            "v_pk_mul_f32 v[0:1], v[2:3], v[4:5] op_sel:[0,1]",
+            "v_pk_mul_f32 v[0:1], v[2:3], v[4:5] op_sel:[0,1] op_sel_hi:[1,0]",
+            "v_pk_fma_f32 v[0:1], v[2:3], v[4:5], v[6:7] op_sel:[0,1,0]",
+            "v_pk_fma_f32 v[0:1], v[2:3], v[4:5], v[6:7] op_sel:[0,0,1]",
+            "v_pk_fma_f32 v[0:1], v[2:3], v[4:5], v[6:7] op_sel:[1,1,0]",
+            "v_pk_fma_f32 v[0:1], v[2:3], v[4:5], v[6:7] op_sel:[1,1,1]",
+        ] {
+            let err = enc(bad_line).expect_err(&format!("expected gfx950 encoder to reject `{bad_line}`"));
+            assert!(err.contains("invalid gfx950 op_sel"), "unexpected error message: {err}");
+        }
+    }
 }

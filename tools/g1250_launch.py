@@ -6,7 +6,7 @@ Checks before launch (refuses on any failure, never "tries"):
   - cluster requirement: a kernel whose code uses cluster barriers (`s_barrier_signal -3` / `s_barrier_wait 0xfffd`), reads the cluster id
     registers (ttmp6) or issues TDM loads is a CLUSTER kernel unless --no-cluster-ok is given with a reason; it is launched only with explicit
     cluster dims (--cluster X,Y,Z). A cluster kernel launched 1x1 or with wrong dims can hang the GPU (TDM cluster loads outside a cluster are not
-    downgraded on MI450 / MI430; cluster barriers need a cluster id);
+    downgraded on gfx1250; cluster barriers need a cluster id);
   - the run is wrapped in `timeout -s KILL` (SIGTERM is not enough for a wedged process); the host itself polls with a deadline.
 Only the PID this script starts is ever signalled.
 

@@ -183,4 +183,4 @@ docs/                   当前状态、设计、教程、验证器、厂商 spec
 
 ## 许可
 
-内部研究项目；第三方 kernel（aiter `fwd_hd128_mxfp8.co`、aiter GEMM code object）仅用于对照，不随仓库分发。
+第三方参考 kernel（如公开 `ROCm/aiter` code object）仅用于基准对照，不随仓库分发。

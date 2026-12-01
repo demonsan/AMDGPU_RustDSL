@@ -52,6 +52,5 @@ LLVM's DPP hazards (`GCNHazardRecognizer::checkDPPHazards`: 2 wait states betwee
 ## Lane permutes
 
 - A lane permute must not directly follow a `v_cmpx` (G5 `GV-1250-PERMLANE-CMPX`; LLVM's `fixVcmpxPermlaneHazards` is the public counterpart). The compiler emits no `v_cmpx`.
-- The hardware documentation's lists that name `v_permlane16` / `v_permlanex16` and "any DPP instruction" among other cross-lane and 64-bit operations are the instructions that cannot take part in the single-use-VDST register hint (as producer or consumer). The compiler never emits that hint, so these lists impose nothing here.
 - The lane permutes are VALU instructions for the rules above (the TRANS co-execution and WMMA windows); they read their destination's old value (lanes not written keep it).
 - Semantics checked on MI450 (`probe_g1250_permlane`, `tools/mi450/permlane_probe.sh`; 1 and 64 workgroups, and with EXEC narrowed around every permute): `v_permlane16_b32` / `v_permlanex16_b32` and their `_var` forms with fetch-invalid / bound-ctrl, and the group forms `v_permlane_bcast_b32`, `_up`, `_down`, `_xor`, which read disabled source lanes and take no `op_sel`.

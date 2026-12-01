@@ -839,7 +839,7 @@ fn pos_tdm_desc() {
     // padding once per row (interval = the 256-byte row) and twice per row (interval 32 dwords): 8 rows + 7 x 16 bytes fit
     compile_positive(&tdm_desc_kernel(1, TYPE2, 0, 0x20000 | 1 << 20 | 5 << 22 | 3 << 25, 64, 8, 4096));
     compile_positive(&tdm_desc_kernel(1, TYPE2, 0, 0x20000 | 1 << 20 | 4 << 22 | 3 << 25, 64, 8, 4096));
-    // tensor ops up to the exact top of a full 320 KiB LDS (hardware-verified on MI450-B0 by probe_g1250_ldstop_c0..c3 and bnat_vchunkd)
+    // tensor ops up to the exact top of a full 320 KiB LDS (hardware-verified on gfx1250 by probe_g1250_ldstop_c0..c3 and bnat_vchunkd)
     let tdm = |f: &Function| verify_ir(f).into_iter().filter(|x| x.rule == "GV-1250-TDM-DESC").map(|x| x.msg).collect::<Vec<_>>();
     assert!(tdm(&tdm_store_clip_kernel(64, 64, 327_680 - 4096, 327_680)).is_empty(), "{:?}", tdm(&tdm_store_clip_kernel(64, 64, 327_680 - 4096, 327_680)));
     assert!(tdm(&tdm_desc_kernel(1, TYPE2, 327_680 - 256, 0x20000, 64, 1, 327_680)).is_empty());
@@ -1200,7 +1200,7 @@ fn pos_mode2_wait() {
 
 #[test]
 fn mut_forbidden_op() {
-    asm_mutation(&inject("tensor_load_to_lds", &["v_nop_power"]), "GV-1250-FORBIDDEN-OP");
+    asm_mutation(&inject("tensor_load_to_lds", &["s_add_pc_i64 s[2:3]"]), "GV-1250-FORBIDDEN-OP");
 }
 
 #[test]

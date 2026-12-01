@@ -51,7 +51,7 @@ Soundness findings of the round, all fixed with regression tests ([`current-stat
 If a kernel runs out of SGPRs with the set, it is recompiled without it, which gives the lowering it had before. Only
 `fmha_fwd_hd192_hd128_bf16_v3_causal` does this; `waveuni` pushes it past the SGPR file.
 
-perf_ab `--quick`, 12 families, 3 interleaved repetitions (node 53 GPU 0), family geomean new / old:
+perf_ab `--quick`, 12 families, 3 interleaved repetitions (MI355X / gfx950), family geomean new / old:
 
 | conv | decode | fmha_bf16 | fmha_bwd | fmha_fp8pt | fmha_hd192 | fmha_mxfp8 | gemm | gemv | membound | mla | moe |
 |---|---|---|---|---|---|---|---|---|---|---|---|

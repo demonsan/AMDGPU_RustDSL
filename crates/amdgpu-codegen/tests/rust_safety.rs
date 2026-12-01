@@ -15,19 +15,30 @@ fn workspace_root() -> PathBuf {
 
 fn crates() -> Vec<(&'static str, PathBuf)> {
     let root = workspace_root();
-    ["amdgpu-dsl", "amdgpu-codegen", "amdgpu-safeasm", "amdgpu-layout", "amdgpu-isa", "amdgpu-tile", "amdgpu-kernels", "amdgpu-sym", "amdc"]
-        .iter()
-        .map(|c| (*c, root.join("crates").join(c)))
-        .collect()
+    [
+        "amdgpu-dsl",
+        "amdgpu-codegen",
+        "amdc",
+        "amdgpu-safeasm",
+        "amdgpu-layout",
+        "amdgpu-isa",
+        "amdgpu-tile",
+        "amdgpu-stage",
+        "amdgpu-graph",
+        "amdgpu-kernels",
+        "amdgpu-sym",
+        "amdgpu-target",
+    ]
+    .iter()
+    .map(|c| (*c, root.join("crates").join(c)))
+    .collect()
 }
 
 fn rs_files(dir: &Path, out: &mut Vec<PathBuf>) {
     for e in std::fs::read_dir(dir).unwrap() {
         let p = e.unwrap().path();
         if p.is_dir() {
-            if p.file_name().unwrap() != "target" {
-                rs_files(&p, out);
-            }
+            rs_files(&p, out);
         } else if p.extension().map(|x| x == "rs").unwrap_or(false) {
             out.push(p);
         }

@@ -30,6 +30,7 @@ fn usage() {
     eprintln!("  amdc ir-check <file.ir> [--verify]      parse + check an irv1 DSL IR file (docs/ir-text.md); --from-ir <file> works with emit / gpu-verify / jit-info / print-ir / regplan");
     eprintln!("  amdc jit-info <kernel> [--specialize name=value[,..]] [--backend ..]   JSON metadata for the Python JIT (docs/jit.md)");
     eprintln!("  amdc gpu-verify <kernel>|--all|--shipped [-v] [--strict] [--specialize ..]");
+    eprintln!("  amdc lean-verify <kernel>...|--shipped|--all [--target gfx950|gfx1250] [--emit-lean DIR] [--export-only] [--jobs N]");
     eprintln!("      --backend llvm-tail runs the pinned llc tail (ROCM_LLVM_BIN overrides the tool dir);");
     eprintln!("      --mir-out writes the exported post-RA MIR only (no llc needed) and exits.");
     eprintln!("  amdc gen-host <kernel>|--shipped [--out <dir>]   generate C++ ABI/validate/launch header + JSON metadata");
@@ -671,6 +672,315 @@ fn main() -> ExitCode {
             }
             println!("certificate (all kernels listed): {tot_trusted} trusted assumes, {tot_contracts} trusted contracts, {tot_unproven} unproven, {tot_untracked} untracked (bounds-checked, not race-checked)");
             if strict && bad {
+                ExitCode::from(1)
+            } else {
+                ExitCode::SUCCESS
+            }
+        }
+        "lean-verify" => {
+            let flag = |n: &str| {
+                args.windows(2)
+                    .find(|w| w[0] == n)
+                    .map(|w| w[1].clone())
+                    .or_else(|| args.iter().find_map(|a| a.strip_prefix(&format!("{n}=")).map(|s| s.to_string())))
+            };
+            let explicit_tgt = flag("--target");
+            if let Some(ref t) = explicit_tgt {
+                if !matches!(t.as_str(), "gfx950" | "gfx1250") {
+                    eprintln!("lean-verify: unknown target `{t}` (expected `gfx950` or `gfx1250`)");
+                    return ExitCode::from(2);
+                }
+            }
+            let emit_dir = flag("--emit-lean");
+            let export_only = args.iter().any(|a| a == "--export-only");
+            if let Some(raw_jobs) = flag("--jobs") {
+                if raw_jobs.parse::<usize>().ok().filter(|&n| n >= 1).is_none() {
+                    eprintln!("lean-verify: invalid `--jobs {raw_jobs}` (expected positive integer)");
+                    return ExitCode::from(2);
+                }
+            }
+            let jobs: usize = flag("--jobs")
+                .and_then(|s| s.parse::<usize>().ok())
+                .unwrap_or_else(|| std::thread::available_parallelism().map_or(8, |n| n.get().min(32)))
+                .max(1);
+
+            let mut tasks: Vec<(String, String)> = Vec::new();
+            if args.iter().any(|a| a == "--shipped") {
+                if explicit_tgt.as_deref() != Some("gfx1250") {
+                    for k in [
+                        "fmha_fwd_hd128_mxfp8_v3_vs128",
+                        "fmha_fwd_hd128_mxfp8_v3_t128",
+                        "fmha_fwd_hd128_mxfp8_v3_kvsplit",
+                        "fmha_fwd_hd128_mxfp8_v3_kvsplit_combine8h",
+                        "gemm_mxfp8_bs_v4",
+                    ] {
+                        tasks.push((k.to_string(), "gfx950".to_string()));
+                    }
+                }
+                if explicit_tgt.as_deref() != Some("gfx950") {
+                    for k in amdgpu_kernels::probes::g1250_gemm_dispatch::shipped_kernel_names() {
+                        tasks.push((k.to_string(), "gfx1250".to_string()));
+                    }
+                    for k in amdgpu_kernels::probes::g1250_mla_dispatch::shipped_mla_kernel_names() {
+                        tasks.push(((*k).to_string(), "gfx1250".to_string()));
+                    }
+                }
+            } else if args.iter().any(|a| a == "--all") {
+                if explicit_tgt.as_deref() != Some("gfx1250") {
+                    for k in amdgpu_kernels::kernel_names() {
+                        tasks.push(((*k).to_string(), "gfx950".to_string()));
+                    }
+                }
+                if explicit_tgt.as_deref() != Some("gfx950") {
+                    for k in amdgpu_kernels::gfx1250_kernel_names() {
+                        tasks.push(((*k).to_string(), "gfx1250".to_string()));
+                    }
+                }
+            } else {
+                let mut skip_next = false;
+                for a in args.iter().skip(1) {
+                    if skip_next {
+                        skip_next = false;
+                        continue;
+                    }
+                    if matches!(a.as_str(), "--target" | "--emit-lean" | "--jobs" | "--specialize" | "--from-ir") {
+                        skip_next = true;
+                        continue;
+                    }
+                    if matches!(a.as_str(), "--export-only" | "-v")
+                        || a.starts_with("--target=")
+                        || a.starts_with("--emit-lean=")
+                        || a.starts_with("--jobs=")
+                        || a.starts_with("--specialize=")
+                        || a.starts_with("--from-ir=")
+                    {
+                        continue;
+                    }
+                    if a.starts_with('-') {
+                        eprintln!("lean-verify: unknown option `{a}`");
+                        usage();
+                        return ExitCode::from(2);
+                    }
+                    let tgt = match &explicit_tgt {
+                        Some(t) => t.clone(),
+                        None => {
+                            if amdgpu_kernels::gfx1250_kernel_names().contains(&a.as_str()) || a.contains("g1250") {
+                                "gfx1250".to_string()
+                            } else {
+                                "gfx950".to_string()
+                            }
+                        }
+                    };
+                    tasks.push((a.clone(), tgt));
+                }
+            }
+
+            if tasks.is_empty() {
+                usage();
+                return ExitCode::from(2);
+            }
+
+            if let Some(ref d) = emit_dir {
+                if let Err(e) = fs::create_dir_all(d) {
+                    eprintln!("cannot create {d}: {e}");
+                    return ExitCode::from(2);
+                }
+            }
+
+            let lean_env = if export_only {
+                None
+            } else {
+                let Some(lake) = amdgpu_codegen::lean_export::lake_bin() else {
+                    eprintln!("lean-verify: `lake` (Lean 4) not found (install Lean v4.35.0 or set AMDC_LEAN_LAKE / ELAN_HOME)");
+                    return ExitCode::from(2);
+                };
+                let formal_dir = match amdgpu_codegen::lean_export::find_formal_dir() {
+                    Ok(d) => d,
+                    Err(e) => {
+                        eprintln!("lean-verify: {e}");
+                        return ExitCode::from(2);
+                    }
+                };
+                match amdgpu_codegen::lean_export::prepare_lean_env(&lake, &formal_dir) {
+                    Ok(env) => Some(env),
+                    Err(e) => {
+                        eprintln!("{e}");
+                        return ExitCode::from(1);
+                    }
+                }
+            };
+
+            let t0 = std::time::Instant::now();
+            let next_idx = std::sync::atomic::AtomicUsize::new(0);
+            let exported: std::sync::Mutex<Vec<(usize, Result<amdgpu_codegen::lean_export::LeanKernelBundle, String>)>> =
+                std::sync::Mutex::new(Vec::with_capacity(tasks.len()));
+            let workers = jobs.min(tasks.len());
+
+            // Phase 1: compile and export all requested kernels in parallel.
+            std::thread::scope(|s| {
+                for _ in 0..workers {
+                    s.spawn(|| loop {
+                        let idx = next_idx.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        if idx >= tasks.len() {
+                            break;
+                        }
+                        let (ref kname, ref tgt) = tasks[idx];
+                        let res = (|| -> Result<amdgpu_codegen::lean_export::LeanKernelBundle, String> {
+                            let (f, _) = kernel_spec(kname, &args).map_err(|_| format!("failed to load kernel `{kname}`"))?;
+                            let bundle = amdgpu_codegen::lean_export::export_kernel_lean(&f, tgt)?;
+                            if let Some(ref d) = emit_dir {
+                                let p = std::path::Path::new(d).join(format!("{}.lean", bundle.mod_name));
+                                fs::write(&p, &bundle.lean_source).map_err(|e| format!("write {}: {e}", p.display()))?;
+                            }
+                            Ok(bundle)
+                        })();
+                        if let Ok(mut g) = exported.lock() {
+                            g.push((idx, res));
+                        }
+                    });
+                }
+            });
+
+            let mut bundles = match exported.into_inner() {
+                Ok(v) => v,
+                Err(p) => p.into_inner(),
+            };
+            bundles.sort_by_key(|(idx, _)| *idx);
+
+            // Phase 2: check exported bundles in Lean (batched into shards of up to 8 namespaces per `lean` process, with per-kernel fallback on failure).
+            let mut outcomes: Vec<Result<String, String>> = vec![Ok(String::new()); tasks.len()];
+            let mut valid_indices: Vec<usize> = Vec::new();
+            for (pos, (idx, ref b)) in bundles.iter().enumerate() {
+                match b {
+                    Ok(bundle) => {
+                        outcomes[*idx] = Ok(format!(
+                            "ok  {} ({}) [proto={} scenarios, asm={} blocks/{} insts, contracts={}, trusted={}, untracked={}]",
+                            bundle.kernel_name,
+                            bundle.target,
+                            bundle.proto_scenarios,
+                            bundle.asm_blocks,
+                            bundle.asm_insts,
+                            bundle.host_contracts,
+                            bundle.trusted_assumes,
+                            bundle.untracked_accesses
+                        ));
+                        valid_indices.push(pos);
+                    }
+                    Err(e) => outcomes[*idx] = Err(e.clone()),
+                }
+            }
+
+            if let Some(ref lenv) = lean_env {
+                struct ShardItem<'a> {
+                    task_idx: usize,
+                    need_asm: bool,
+                    weight: usize,
+                    tag: String,
+                    src: &'a str,
+                }
+                let mut items: Vec<ShardItem<'_>> = Vec::new();
+                for &pos in &valid_indices {
+                    let task_idx = bundles[pos].0;
+                    if let Ok(ref b) = bundles[pos].1 {
+                        if !b.verify_shards.is_empty() {
+                            let n = b.verify_shards.len();
+                            for (si, sh) in b.verify_shards.iter().enumerate() {
+                                items.push(ShardItem {
+                                    task_idx,
+                                    need_asm: si == 0 && b.target == "gfx1250",
+                                    weight: sh.len().max(1_000),
+                                    tag: format!("{}_s{si}of{n}", b.mod_name),
+                                    src: sh,
+                                });
+                            }
+                        } else {
+                            items.push(ShardItem {
+                                task_idx,
+                                need_asm: b.target == "gfx1250",
+                                weight: b.lean_source.len().max(1_000),
+                                tag: b.mod_name.clone(),
+                                src: &b.lean_source,
+                            });
+                        }
+                    }
+                }
+
+                // Balance all shard items across up to 48 `lean` processes via Longest-Processing-Time-First (LPT)
+                // scheduling weighted by generated Lean source byte size.
+                let num_buckets = jobs.min(items.len().max(1)).min(48);
+                let mut order: Vec<usize> = (0..items.len()).collect();
+                order.sort_by(|&a, &b| items[b].weight.cmp(&items[a].weight));
+                let mut batches: Vec<Vec<usize>> = vec![Vec::new(); num_buckets];
+                let mut loads: Vec<usize> = vec![0; num_buckets];
+                for ii in order {
+                    let best = loads
+                        .iter()
+                        .enumerate()
+                        .min_by_key(|&(_, &w)| w)
+                        .map_or(0, |(b, _)| b);
+                    batches[best].push(ii);
+                    loads[best] += items[ii].weight;
+                }
+                batches.retain(|b| !b.is_empty());
+
+                let batch_next = std::sync::atomic::AtomicUsize::new(0);
+                let lean_errs: std::sync::Mutex<Vec<(usize, String)>> = std::sync::Mutex::new(Vec::new());
+                let lworkers = batches.len().max(1);
+
+                std::thread::scope(|s| {
+                    for _ in 0..lworkers {
+                        s.spawn(|| loop {
+                            let bi = batch_next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                            if bi >= batches.len() {
+                                break;
+                            }
+                            let slice = &batches[bi];
+                            let need_asm = slice.iter().any(|&ii| items[ii].need_asm);
+                            let srcs: Vec<&str> = slice.iter().map(|&ii| items[ii].src).collect();
+                            let combined = amdgpu_codegen::lean_export::combine_lean_sources(&srcs, need_asm);
+                            if amdgpu_codegen::lean_export::check_lean_with_env(lenv, &combined, &format!("batch_{bi}")).is_err() {
+                                for &ii in slice {
+                                    let it = &items[ii];
+                                    if let Err(e) = amdgpu_codegen::lean_export::check_lean_with_env(lenv, it.src, &it.tag) {
+                                        if let Ok(mut g) = lean_errs.lock() {
+                                            if !g.iter().any(|(k, _)| *k == it.task_idx) {
+                                                g.push((it.task_idx, e));
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        });
+                    }
+                });
+
+                let errs = match lean_errs.into_inner() {
+                    Ok(v) => v,
+                    Err(p) => p.into_inner(),
+                };
+                for (idx, e) in errs {
+                    outcomes[idx] = Err(e);
+                }
+            }
+
+            let mut failed = 0usize;
+            for (idx, res) in outcomes.into_iter().enumerate() {
+                match res {
+                    Ok(line) => println!("{line}"),
+                    Err(e) => {
+                        failed += 1;
+                        eprintln!("FAIL {} ({}): {e}", tasks[idx].0, tasks[idx].1);
+                    }
+                }
+            }
+            println!(
+                "lean-verify: {}/{} kernel(s) {} in {:.2}s",
+                tasks.len().saturating_sub(failed),
+                tasks.len(),
+                if export_only { "exported (Lean skipped: --export-only)" } else { "verified" },
+                t0.elapsed().as_secs_f64(),
+            );
+            if failed > 0 {
                 ExitCode::from(1)
             } else {
                 ExitCode::SUCCESS

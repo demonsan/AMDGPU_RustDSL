@@ -1,6 +1,6 @@
 # gfx950 loop-control microbenchmarks (round 2)
 Files: `gen2.py` (kernels, 123 incl. pads; writes mb2_{0,1,2}.s, tests2.json, groups2.json), `analyze2.py`, `run2_raw.txt` (raw, 4 reps x waves 1/4/8, rep 0 dropped),
-`run2_analysis.txt` (all numbers), `host.cpp` reused unchanged. Node 53, GPU 1, ROCm 7.0.2. Same method as RESULTS.md (s_memtime, 2.39 GHz, 48-cycle timing overhead subtracted, 256-VGPR kernels, pad kernel first).
+`run2_analysis.txt` (all numbers), `host.cpp` reused unchanged. MI355X (gfx950), ROCm 7.0.2. Same method as RESULTS.md (s_memtime, 2.39 GHz, 48-cycle timing overhead subtracted, 256-VGPR kernels, pad kernel first).
 Loop kernels: 2000 iterations (500 for the 256-instr body), timed around the whole loop; iteration count verified in a register and stored: every loop kernel returned 0x7d0=2000 (0x1f4=500;
 vccz-not-taken variants 0x7cf because the cmp precedes the count). All numbers are cycles/iteration per wave, body = N independent v_mul_f32 (4 cyc each; 16 -> 64).
 Unrolled (u_*, t5_*) kernels run the block twice and time only the 2nd pass (warm I-cache; cold pass inflated per-instr cost ~1.5 cyc), minus a measured mark overhead (40-41 cyc).

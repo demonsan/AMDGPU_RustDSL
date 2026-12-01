@@ -59,3 +59,59 @@ pub fn check_lite_contract_ex(asm: &str, allow_plain_stores: bool) -> Result<(),
         Err(errs)
     }
 }
+
+/// Reject `gfx950` CDNA4 packed-FP32 invalid `op_sel` encodings (`hasPkF32InvalidOpSel`, LLVM #232016 / #233970):
+/// - `v_pk_add_f32` / `v_pk_mul_f32` with `op_sel[1:0] == 2'b10` (`op_sel:[0,1]`)
+/// - `v_pk_fma_f32` with `op_sel[2:1] != 2'b00` (`op_sel` bit set on `src1` or `src2`)
+pub fn check_gfx950_pk_f32_opsel(asm: &str) -> Result<(), String> {
+    for (idx, raw) in asm.lines().enumerate() {
+        let l = raw.split("//").next().unwrap_or(raw).split(';').next().unwrap_or(raw).trim();
+        let mn = l.split_whitespace().next().unwrap_or("");
+        if !matches!(mn, "v_pk_add_f32" | "v_pk_mul_f32" | "v_pk_fma_f32") {
+            continue;
+        }
+        let Some(pos) = l.find("op_sel:[") else {
+            continue;
+        };
+        let after = &l[pos + "op_sel:[".len()..];
+        let Some(end) = after.find(']') else {
+            continue;
+        };
+        let bits: Vec<u32> = after[..end]
+            .split(',')
+            .map(|x| x.trim().parse::<u32>().unwrap_or(0) & 1)
+            .collect();
+        let s0 = bits.first().copied().unwrap_or(0);
+        let s1 = bits.get(1).copied().unwrap_or(0);
+        let s2 = bits.get(2).copied().unwrap_or(0);
+        if matches!(mn, "v_pk_add_f32" | "v_pk_mul_f32") && s0 == 0 && s1 == 1 {
+            return Err(format!(
+                "line {}: `{l}`: invalid gfx950 op_sel:[0,1] on {mn} (hasPkF32InvalidOpSel; LLVM #232016 / #233970)",
+                idx + 1
+            ));
+        }
+        if mn == "v_pk_fma_f32" && (s1 != 0 || s2 != 0) {
+            return Err(format!(
+                "line {}: `{l}`: invalid gfx950 op_sel on src1/src2 of {mn} (hasPkF32InvalidOpSel; LLVM #232016 / #233970)",
+                idx + 1
+            ));
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod gfx950_pk_f32_tests {
+    use super::check_gfx950_pk_f32_opsel;
+
+    #[test]
+    fn text_gate_rejects_invalid_pk_f32_opsel() {
+        assert!(check_gfx950_pk_f32_opsel("    v_pk_add_f32 v[0:1], v[2:3], v[4:5]\n").is_ok());
+        assert!(check_gfx950_pk_f32_opsel("    v_pk_mul_f32 v[0:1], v[2:3], v[4:5] op_sel:[0,0] op_sel_hi:[0,1]\n").is_ok());
+        assert!(check_gfx950_pk_f32_opsel("    v_pk_fma_f32 v[0:1], v[2:3], v[4:5], v[6:7] op_sel:[1,0,0]\n").is_ok());
+        assert!(check_gfx950_pk_f32_opsel("    v_pk_add_f32 v[0:1], v[2:3], v[4:5] op_sel:[0,1]\n").is_err());
+        assert!(check_gfx950_pk_f32_opsel("    v_pk_mul_f32 v[0:1], v[2:3], v[4:5] op_sel:[0,1] op_sel_hi:[1,0]\n").is_err());
+        assert!(check_gfx950_pk_f32_opsel("    v_pk_fma_f32 v[0:1], v[2:3], v[4:5], v[6:7] op_sel:[0,1,0]\n").is_err());
+        assert!(check_gfx950_pk_f32_opsel("    v_pk_fma_f32 v[0:1], v[2:3], v[4:5], v[6:7] op_sel:[0,0,1]\n").is_err());
+    }
+}

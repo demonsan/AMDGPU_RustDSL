@@ -58,7 +58,7 @@ pub const RULES: &[Rule] = &[
     Rule { id: "GV-1250-DPP", layer: Layer::Asm, what: "DPP only where the hardware supports it: not with a literal operand; not on a 64-bit operation (no 64-bit DPP on this part); not on the instructions without a DPP form (lane reads / writes, swaps, permutes, v_nop, the FMAMK / FMAAK forms, the packed / dot / WMMA VOP3P ops other than FMA_MIX); the 32-bit multiplies of the double-precision unit only with row_share" },
     Rule { id: "GV-1250-VOPD", layer: Layer::Asm, what: "every dual-issue (VOPD) instruction is a legal combination: opcodes from the X / Y sets, destinations of opposite parity, each source slot of the two components in different register banks unless the same register, the second source a VGPR, no literal, at most two scalar operands, the Y component not reading the X destination" },
     Rule { id: "GV-1250-CLAUSE-TYPE", layer: Layer::Asm, what: "an instruction clause holds instructions of one memory type only (scalar loads, vector memory, flat, LDS)" },
-    Rule { id: "GV-1250-FORBIDDEN-OP", layer: Layer::Asm, what: "an instruction known to hang the device (v_nop_power): forbidden" },
+    Rule { id: "GV-1250-FORBIDDEN-OP", layer: Layer::Asm, what: "an unusable / forbidden instruction on gfx1250 (`s_add_pc_i64`, LLVM `FeatureUnusableSAddPCI64`): forbidden" },
     Rule { id: "GV-1250-MODE2-WAIT", layer: Layer::Asm, what: "in the relaxed scheduling mode 2 every dependency the hardware leaves to the program is waited for on every path of the final text: a non-VALU instruction touching a VGPR an outstanding VALU writes (or writing one it reads) after `s_wait_alu` va_vdst, an instruction overwriting a VGPR an outstanding vector-memory / LDS operation reads after vm_vsrc (or the operation's counter wait) - with the per-class completion order" },
     Rule { id: "GV-1250-PREFETCH-BOUNDS", layer: Layer::Asm, what: "every instruction-prefetch window (s_prefetch_inst: base + offset, (soffset + length) & 31 + 1 lines of 128 bytes) lies provably inside the kernel's code (a window past the end of the code faults): the base a s_get_pc_i64 of the same block, the soffset a constant move of the same block" },
     Rule { id: "GV-1250-PERMPK16", layer: Layer::Asm, what: "a packed lookup-table convert (v_perm_pk16_*) only with its mitigation (public LLVM fixVPermPk16Hazard / isVPermPk16SafeInstr): the kernel entry prologue (s_mov_b64 s[n:n+1], 0; v_nop; global_prefetch_b8 v0, s[n:n+1] before any other vector memory), the very next instruction a safe VALU (or v_nop), EXEC never written in the kernel (so it is non-zero at the instruction), and both table sources VGPRs or both SGPRs" },
@@ -2752,15 +2752,15 @@ mod mode2 {
     }
 
     #[derive(Clone, Copy)]
-    struct OpRole {
-        lo: u16,
-        hi: u16,
-        slot: Option<u8>,
-        wr: bool,
-        rd: bool,
+    pub(super) struct OpRole {
+        pub(super) lo: u16,
+        pub(super) hi: u16,
+        pub(super) slot: Option<u8>,
+        pub(super) wr: bool,
+        pub(super) rd: bool,
     }
 
-    enum M2Action {
+    pub(super) enum M2Action {
         None,
         SetMode(Option<u8>),
         SetMsb([Option<u8>; 4]),
@@ -2776,13 +2776,13 @@ mod mode2 {
         },
     }
 
-    struct PreM2 {
-        act: M2Action,
-        fall: bool,
-        br_target: Option<usize>,
+    pub(super) struct PreM2 {
+        pub(super) act: M2Action,
+        pub(super) fall: bool,
+        pub(super) br_target: Option<usize>,
     }
 
-    fn predecode_asm(insts: &[Inst], labels: &HashMap<String, usize>) -> Vec<PreM2> {
+    pub(super) fn predecode_asm(insts: &[Inst], labels: &HashMap<String, usize>) -> Vec<PreM2> {
         insts
             .iter()
             .map(|ins| {
@@ -3446,9 +3446,9 @@ pub fn verify_asm(asm: &str) -> Vec<Violation> {
                 }
             }
         }
-        // instructions that can hang the device whatever runs next (in any wave): never emitted
-        if ins.mn.starts_with("v_nop_power") {
-            viol(&mut v, "GV-1250-FORBIDDEN-OP", format!("line {}: `{}`: known to hang the device; forbidden", ins.line, ins.mn));
+        // instructions marked unusable on gfx1250 in public LLVM (`FeatureUnusableSAddPCI64`): never emitted
+        if ins.mn == "s_add_pc_i64" {
+            viol(&mut v, "GV-1250-FORBIDDEN-OP", format!("line {}: `{}`: unusable on gfx1250 (`FeatureUnusableSAddPCI64`); forbidden", ins.line, ins.mn));
         }
         // DPP
         if is_dpp(&ins.ops) || ins.mn.ends_with("_dpp") {
@@ -3554,4 +3554,872 @@ pub fn enforce(f: &Function, _m: &MFunction, _a: &Alloc) -> Result<(), String> {
 /// Final-instruction-stream enforcement, run on the emitted text of both tails.
 pub fn enforce_asm(name: &str, asm: &str) -> Result<(), String> {
     fail(name, &verify_asm(asm))
+}
+
+// --------------------------------------------------------------------------------------------------------------------------------------------
+// Lean 4 `AsmLifetime` CFG & fixpoint witness export (`formal/Core/AsmLifetime.lean`)
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LeanRoleRange {
+    pub lo: u16,
+    pub hi: u16,
+    pub slot: Option<u8>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum LeanAsmInst {
+    Nop,
+    SetSchedMode(Option<u8>),
+    SetSchedXdlNoStall,
+    SetVgprMsb([Option<u8>; 4]),
+    SetWaveMode,
+    GetRegReqIdle,
+    WaitIdle,
+    SLoad { dsts: Vec<u32>, srcs: Vec<u32> },
+    WaitKm(u32),
+    WaitCtr { ctr: u8, n: u32 },
+    WaitAlu { vd: u32, vm: u32 },
+    TensorOp { is_store: bool, sgprs_read: Vec<u32> },
+    AsyncLdsOp { rd_roles: Vec<LeanRoleRange>, sgprs_read: Vec<u32> },
+    BarrierSignal { bar_id: i32, is_first: bool },
+    BarrierWait { bar_id: i32, imm_ok: bool },
+    Clause { len: u32, mem_cat: u8 },
+    Sleep { forever: bool },
+    SccProducer { is_compare: bool, rd_sgprs: Vec<u32>, wr_sgprs: Vec<u32> },
+    CbranchScc,
+    BranchOther { rd_sgprs: Vec<u32> },
+    ValuOp {
+        val_class: u8,
+        val_w: u32,
+        is_cmpx: bool,
+        is_perm_lane: bool,
+        vopd_ok: bool,
+        dpp_ok: bool,
+        reuse_ok: bool,
+        rd_roles: Vec<LeanRoleRange>,
+        wr_roles: Vec<LeanRoleRange>,
+        rd_sgprs: Vec<u32>,
+    },
+    MemOp {
+        mem_ctr: u8,
+        mem_class: u8,
+        clause_cat: u8,
+        rd_roles: Vec<LeanRoleRange>,
+        wr_roles: Vec<LeanRoleRange>,
+        rd_sgprs: Vec<u32>,
+    },
+    ForbiddenOp(String),
+    Endpgm,
+}
+
+#[derive(Clone, Debug)]
+pub struct LeanAsmBlock {
+    pub id: usize,
+    pub insts: Vec<LeanAsmInst>,
+    pub succs: Vec<usize>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct LeanVgprSpan {
+    pub lo: u32,
+    pub hi: u32,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LeanVaItem {
+    pub val_class: u8,
+    pub same: u32,
+    pub dst: Vec<LeanVgprSpan>,
+    pub src: Vec<LeanVgprSpan>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LeanVmItem {
+    pub mem_class: u8,
+    pub same: u32,
+    pub ctr: u8,
+    pub cy: u32,
+    pub src: Vec<LeanVgprSpan>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LeanAsmState {
+    pub tdm_out: u32,
+    pub async_out: u32,
+    pub pending_smem: Vec<u32>,
+    pub scc_from_cmp: bool,
+    pub just_set_mode: bool,
+    pub just_cmpx: bool,
+    pub just_idle: bool,
+    pub clause_rem: u32,
+    pub clause_cat: u8,
+    pub mode: Option<u8>,
+    pub msb: [Option<u8>; 4],
+    pub va_items: Vec<LeanVaItem>,
+    pub vm_items: Vec<LeanVmItem>,
+}
+
+impl Default for LeanAsmState {
+    fn default() -> Self {
+        Self {
+            tdm_out: 0,
+            async_out: 0,
+            pending_smem: Vec::new(),
+            scc_from_cmp: false,
+            just_set_mode: false,
+            just_cmpx: false,
+            just_idle: false,
+            clause_rem: 0,
+            clause_cat: 0,
+            mode: Some(0),
+            msb: [Some(0); 4],
+            va_items: Vec::new(),
+            vm_items: Vec::new(),
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct LeanAsmExport {
+    pub name: String,
+    pub cluster_wgs: u32,
+    pub named_barriers: u32,
+    pub blocks: Vec<LeanAsmBlock>,
+    pub witness: Vec<LeanAsmState>,
+}
+
+fn sgpr_vec(ops: &str) -> Vec<u32> {
+    let m = sgpr_mask(ops);
+    let mut out = Vec::new();
+    for r in 0..128u32 {
+        if (m >> r) & 1 != 0 {
+            out.push(r);
+        }
+    }
+    out
+}
+
+fn merge_spans(mut spans: Vec<LeanVgprSpan>) -> Vec<LeanVgprSpan> {
+    if spans.len() <= 1 {
+        return spans;
+    }
+    spans.sort_unstable();
+    let mut out: Vec<LeanVgprSpan> = Vec::with_capacity(spans.len());
+    for sp in spans {
+        if let Some(last) = out.last_mut() {
+            if sp.lo <= last.hi + 1 {
+                last.hi = last.hi.max(sp.hi);
+                continue;
+            }
+        }
+        out.push(sp);
+    }
+    out
+}
+
+fn resolve_role_spans(msb: &[Option<u8>; 4], rs: &[LeanRoleRange]) -> Vec<LeanVgprSpan> {
+    let mut out = Vec::new();
+    for rr in rs {
+        match rr.slot {
+            None => out.push(LeanVgprSpan { lo: rr.lo as u32, hi: rr.hi as u32 }),
+            Some(s) => match msb[s as usize] {
+                Some(w) => out.push(LeanVgprSpan { lo: 256 * (w as u32) + rr.lo as u32, hi: 256 * (w as u32) + rr.hi as u32 }),
+                None => {
+                    for w in 0..4u32 {
+                        out.push(LeanVgprSpan { lo: 256 * w + rr.lo as u32, hi: 256 * w + rr.hi as u32 });
+                    }
+                }
+            },
+        }
+    }
+    merge_spans(out)
+}
+
+fn coalesce_state(st: &mut LeanAsmState) {
+    st.pending_smem.sort_unstable();
+    st.pending_smem.dedup();
+    // Coalesce `va_items` by `(val_class, same.min(14))` (`vd` is 4-bit `0..15`, so `>= 14` is indistinguishable in `s_wait_alu`).
+    let mut va_map: BTreeMap<(u8, u32), (Vec<LeanVgprSpan>, Vec<LeanVgprSpan>)> = BTreeMap::new();
+    for it in st.va_items.drain(..) {
+        let key = (it.val_class, it.same.min(14));
+        let e = va_map.entry(key).or_default();
+        e.0.extend(it.dst);
+        e.1.extend(it.src);
+    }
+    st.va_items = va_map
+        .into_iter()
+        .map(|((val_class, same), (dst, src))| LeanVaItem { val_class, same, dst: merge_spans(dst), src: merge_spans(src) })
+        .collect();
+
+    // Coalesce `vm_items` by `(mem_class, same.min(6), ctr, cy.min(63))`.
+    let mut vm_map: BTreeMap<(u8, u32, u8, u32), Vec<LeanVgprSpan>> = BTreeMap::new();
+    for it in st.vm_items.drain(..) {
+        let key = (it.mem_class, it.same.min(6), it.ctr, it.cy.min(63));
+        vm_map.entry(key).or_default().extend(it.src);
+    }
+    st.vm_items = vm_map
+        .into_iter()
+        .map(|((mem_class, same, ctr, cy), src)| LeanVmItem { mem_class, same, ctr, cy, src: merge_spans(src) })
+        .collect();
+}
+
+fn sim_step_lean(st: &LeanAsmState, inst: &LeanAsmInst) -> LeanAsmState {
+    let mut nxt = st.clone();
+    nxt.just_set_mode = false;
+    nxt.just_cmpx = false;
+    nxt.just_idle = false;
+    let step_clause = |st: &mut LeanAsmState, cat: u8| {
+        if st.clause_rem > 0 {
+            if cat != 0 && cat == st.clause_cat {
+                st.clause_rem -= 1;
+                if st.clause_rem == 0 {
+                    st.clause_cat = 0;
+                }
+            }
+        }
+    };
+    match inst {
+        LeanAsmInst::Nop => {
+            if nxt.clause_rem > 0 {
+                nxt.clause_rem -= 1;
+                if nxt.clause_rem == 0 {
+                    nxt.clause_cat = 0;
+                }
+            }
+        }
+        LeanAsmInst::SetSchedXdlNoStall
+        | LeanAsmInst::GetRegReqIdle
+        | LeanAsmInst::BarrierWait { .. }
+        | LeanAsmInst::Sleep { .. }
+        | LeanAsmInst::CbranchScc
+        | LeanAsmInst::BranchOther { .. }
+        | LeanAsmInst::ForbiddenOp(_)
+        | LeanAsmInst::Endpgm => {}
+        LeanAsmInst::SetSchedMode(m) => nxt.mode = *m,
+        LeanAsmInst::SetVgprMsb(m) => nxt.msb = *m,
+        LeanAsmInst::SetWaveMode => nxt.just_set_mode = true,
+        LeanAsmInst::WaitIdle => {
+            nxt.tdm_out = 0;
+            nxt.async_out = 0;
+            nxt.pending_smem.clear();
+            nxt.just_idle = true;
+            nxt.va_items.clear();
+            nxt.vm_items.clear();
+        }
+        LeanAsmInst::SLoad { dsts, .. } => {
+            step_clause(&mut nxt, 1);
+            nxt.pending_smem.extend(dsts.iter().copied());
+        }
+        LeanAsmInst::WaitKm(n) => {
+            if *n == 0 {
+                nxt.pending_smem.clear();
+            }
+        }
+        LeanAsmInst::WaitCtr { ctr, n } => {
+            if *ctr == 4 {
+                nxt.tdm_out = nxt.tdm_out.min(*n);
+            } else if *ctr == 3 {
+                nxt.async_out = nxt.async_out.min(*n);
+            }
+            if *ctr <= 3 {
+                nxt.vm_items.retain(|it| !(it.ctr == *ctr && (*n == 0 || it.cy >= *n)));
+            }
+        }
+        LeanAsmInst::WaitAlu { vd, vm } => {
+            let mixed = {
+                let mut cls = nxt.va_items.iter().map(|x| x.val_class);
+                cls.next().map_or(false, |c0| cls.any(|c| c != c0))
+            };
+            nxt.va_items.retain(|it| *vd >= 15 || !(*vd == 0 || (!mixed && it.same >= *vd)));
+            nxt.vm_items.retain(|it| *vm >= 7 || !(*vm == 0 || it.same >= *vm));
+            nxt.just_idle = *vd == 0 && *vm == 0;
+        }
+        LeanAsmInst::TensorOp { .. } => {
+            nxt.tdm_out = (nxt.tdm_out + 1).min(12);
+        }
+        LeanAsmInst::AsyncLdsOp { rd_roles, .. } => {
+            step_clause(&mut nxt, 2);
+            nxt.async_out = (nxt.async_out + 1).min(65);
+            let rds = resolve_role_spans(&st.msb, rd_roles);
+            for it in &mut nxt.vm_items {
+                if it.mem_class == 0 {
+                    it.same = (it.same + 1).min(64);
+                }
+                if it.ctr == 3 {
+                    it.cy = (it.cy + 1).min(64);
+                }
+            }
+            if !rd_roles.is_empty() {
+                nxt.vm_items.insert(0, LeanVmItem { mem_class: 0, same: 0, ctr: 3, cy: 0, src: rds });
+            }
+        }
+        LeanAsmInst::BarrierSignal { is_first, .. } => {
+            if *is_first {
+                nxt.scc_from_cmp = true;
+            }
+        }
+        LeanAsmInst::Clause { len, mem_cat } => {
+            nxt.clause_rem = *len;
+            nxt.clause_cat = *mem_cat;
+        }
+        LeanAsmInst::SccProducer { is_compare, .. } => {
+            nxt.scc_from_cmp = *is_compare;
+        }
+        LeanAsmInst::ValuOp { val_class, val_w, is_cmpx, rd_roles, wr_roles, .. } => {
+            let rds = resolve_role_spans(&st.msb, rd_roles);
+            let wrs = resolve_role_spans(&st.msb, wr_roles);
+            for it in &mut nxt.va_items {
+                if it.val_class == *val_class {
+                    it.same = (it.same + *val_w).min(64);
+                }
+            }
+            if !rd_roles.is_empty() || !wr_roles.is_empty() {
+                nxt.va_items.insert(0, LeanVaItem { val_class: *val_class, same: 0, dst: wrs, src: rds });
+            }
+            nxt.just_cmpx = *is_cmpx;
+        }
+        LeanAsmInst::MemOp { mem_ctr, mem_class, clause_cat, rd_roles, .. } => {
+            step_clause(&mut nxt, *clause_cat);
+            let rds = resolve_role_spans(&st.msb, rd_roles);
+            for it in &mut nxt.vm_items {
+                if it.mem_class == *mem_class {
+                    it.same = (it.same + 1).min(64);
+                }
+                if it.ctr == *mem_ctr {
+                    it.cy = (it.cy + 1).min(64);
+                }
+            }
+            if !rd_roles.is_empty() {
+                nxt.vm_items.insert(0, LeanVmItem { mem_class: *mem_class, same: 0, ctr: *mem_ctr, cy: 0, src: rds });
+            }
+        }
+    }
+    nxt
+}
+
+fn join_state_into(dst: &mut LeanAsmState, incoming: &LeanAsmState) -> bool {
+    let before = dst.clone();
+    dst.tdm_out = dst.tdm_out.max(incoming.tdm_out);
+    dst.async_out = dst.async_out.max(incoming.async_out);
+    dst.pending_smem.extend(incoming.pending_smem.iter().copied());
+    dst.scc_from_cmp = dst.scc_from_cmp && incoming.scc_from_cmp;
+    dst.just_set_mode = dst.just_set_mode || incoming.just_set_mode;
+    dst.just_cmpx = dst.just_cmpx || incoming.just_cmpx;
+    dst.just_idle = dst.just_idle && incoming.just_idle;
+    if dst.mode != incoming.mode {
+        dst.mode = None;
+    }
+    for s in 0..4 {
+        if dst.msb[s] != incoming.msb[s] {
+            dst.msb[s] = None;
+        }
+    }
+    dst.va_items.extend(incoming.va_items.iter().cloned());
+    dst.vm_items.extend(incoming.vm_items.iter().cloned());
+    coalesce_state(dst);
+    *dst != before
+}
+
+/// Decode final `gfx1250` `.s` text into `LeanAsmExport` (CFG basic blocks + coalesced fixpoint
+/// witness states) for independent verification by `formal/Lemmas/LifetimeSound.lean` (`checkAsmWitness_sound`).
+pub fn export_asm_cfg_and_witness(name: &str, asm: &str) -> LeanAsmExport {
+    let mut named_barriers = 0u32;
+    let mut cluster_wgs = 1u32;
+    for line in asm.lines() {
+        let t = line.trim();
+        if let Some(rest) = t.strip_prefix(".amdhsa_named_barrier_count") {
+            if let Some(v) = parse_int(rest.trim()) {
+                named_barriers = v.max(0) as u32;
+            }
+        } else if let Some(rest) = t.strip_prefix(".cluster_workgroups:") {
+            if let Some(v) = parse_int(rest.trim()) {
+                cluster_wgs = v.max(1) as u32;
+            }
+        }
+    }
+
+    let (insts, raw, labels) = lex(asm);
+    if insts.is_empty() {
+        return LeanAsmExport {
+            name: name.to_string(),
+            cluster_wgs,
+            named_barriers,
+            blocks: vec![LeanAsmBlock {
+                id: 0,
+                insts: vec![LeanAsmInst::ForbiddenOp("GV-1250-EMPTY-ASM".to_string())],
+                succs: Vec::new(),
+            }],
+            witness: vec![LeanAsmState::default()],
+        };
+    }
+    let n = insts.len();
+    let pre = mode2::predecode_asm(&insts, &labels);
+
+    // Collect per-line structural violations (`vopd`, `wmma_reuse`, `permpk16`, `prefetch_bounds`, `pramp`, raw sleep)
+    let mut bad_vopd: HashSet<usize> = HashSet::default();
+    {
+        let mut vv = Vec::new();
+        vopd_rule(&insts, &mut vv);
+        for x in vv {
+            if let Some(ln) = x.msg.strip_prefix("line ").and_then(|s| s.split(':').next()).and_then(|s| s.parse::<usize>().ok()) {
+                bad_vopd.insert(ln);
+            }
+        }
+    }
+    let bad_reuse: HashSet<usize> = crate::target::gfx1250::reuse::check(asm).into_iter().map(|(ln, _)| ln).collect();
+    let mut bad_other: HashMap<usize, &'static str> = HashMap::default();
+    let mut global_bad: Option<&'static str> = None;
+    {
+        let mut v1 = Vec::new();
+        permpk16_rule(&insts, &mut v1);
+        prefetch_rule(asm, &insts, &mut v1);
+        for x in v1 {
+            if let Some(ln) = x.msg.strip_prefix("line ").and_then(|s| s.split(':').next()).and_then(|s| s.parse::<usize>().ok()) {
+                bad_other.insert(ln, x.rule);
+            } else {
+                global_bad = Some(x.rule);
+            }
+        }
+        for (ln, _) in crate::target::gfx1250::pramp::check(asm) {
+            bad_other.insert(ln, "GV-1250-POWER-RAMP");
+        }
+        for (ln, w) in raw {
+            if w & 0xffff_0000 == 0xbf83_0000 && w & 0x8000 != 0 {
+                bad_other.insert(ln, "GV-1250-SLEEP");
+            }
+        }
+    }
+
+    let clause_cat_of = |mn: &str| -> u8 {
+        match clause_type(mn) {
+            Some("scalar load") => 1,
+            Some("vector memory") => 2,
+            Some("flat") => 3,
+            Some("LDS") => 4,
+            _ => 0,
+        }
+    };
+
+    let mut decoded: Vec<LeanAsmInst> = Vec::with_capacity(n);
+    for (k, ins) in insts.iter().enumerate() {
+        if k == 0 {
+            if let Some(r) = global_bad {
+                decoded.push(LeanAsmInst::ForbiddenOp(r.to_string()));
+                continue;
+            }
+        }
+        if let Some(&r) = bad_other.get(&ins.line) {
+            decoded.push(LeanAsmInst::ForbiddenOp(r.to_string()));
+            continue;
+        }
+        let mn = ins.mn.as_str();
+        if mn == "s_endpgm" {
+            decoded.push(LeanAsmInst::Endpgm);
+            continue;
+        }
+        if mn == "s_add_pc_i64" {
+            decoded.push(LeanAsmInst::ForbiddenOp("GV-1250-FORBIDDEN-OP".to_string()));
+            continue;
+        }
+        if mn == "s_alloc_vgpr" {
+            decoded.push(LeanAsmInst::ForbiddenOp("GV-1250-DVGPR".to_string()));
+            continue;
+        }
+        if mn == "s_sethalt" {
+            decoded.push(LeanAsmInst::ForbiddenOp("GV-1250-PRIV".to_string()));
+            continue;
+        }
+        if mn == "s_clause" {
+            let cnt = parse_int(&ins.ops).map(|x| (x.max(0) as u32) + 1).unwrap_or(0);
+            let mut mcat = 0u8;
+            for j in (k + 1)..(k + 1 + cnt as usize).min(n) {
+                if insts[j].mn != "s_nop" {
+                    mcat = clause_cat_of(&insts[j].mn);
+                    break;
+                }
+            }
+            decoded.push(LeanAsmInst::Clause { len: cnt, mem_cat: mcat });
+            continue;
+        }
+        if mn == "s_sleep" || mn == "s_monitor_sleep" {
+            let forever = parse_int(&ins.ops).map(|x| (x as u64) & 0x8000 != 0).unwrap_or(false);
+            decoded.push(LeanAsmInst::Sleep { forever });
+            continue;
+        }
+        if mn.starts_with("s_setreg") {
+            let num_id = ins.ops.find("hwreg(").and_then(|p| ins.ops[p + 6..].split(|c: char| c == ',' || c == ')').next()).and_then(|x| parse_int(x.trim()));
+            let named;
+            let ops_s: &str = match num_id {
+                Some(1) => {
+                    named = ins.ops.replacen(&format!("hwreg({}", ins.ops[ins.ops.find("hwreg(").unwrap() + 6..].split(|c: char| c == ',' || c == ')').next().unwrap_or("")), "hwreg(HW_REG_WAVE_MODE", 1);
+                    &named
+                }
+                Some(26) => {
+                    named = ins.ops.replacen(&format!("hwreg({}", ins.ops[ins.ops.find("hwreg(").unwrap() + 6..].split(|c: char| c == ',' || c == ')').next().unwrap_or("")), "hwreg(HW_REG_WAVE_SCHED_MODE", 1);
+                    &named
+                }
+                Some(_) => {
+                    decoded.push(LeanAsmInst::ForbiddenOp("GV-1250-PRIV".to_string()));
+                    continue;
+                }
+                None => &ins.ops,
+            };
+            let up = ops_s.to_uppercase();
+            if ["PRIV", "TRAP", "TTMP", "POPS"].iter().any(|p| up.contains(p)) {
+                decoded.push(LeanAsmInst::ForbiddenOp("GV-1250-PRIV".to_string()));
+                continue;
+            }
+            if up.contains("SCHED_MODE") {
+                if sched_mode_problem(mn, ops_s).is_some() {
+                    decoded.push(LeanAsmInst::SetSchedMode(None));
+                } else {
+                    let off_sz: Vec<i64> = ops_s
+                        .find("hwreg(")
+                        .map(|p| ops_s[p + 6..].split(')').next().unwrap_or(""))
+                        .unwrap_or("")
+                        .split(',')
+                        .skip(1)
+                        .filter_map(|x| parse_int(x.trim()))
+                        .collect();
+                    if off_sz.first() == Some(&2) {
+                        decoded.push(LeanAsmInst::SetSchedXdlNoStall);
+                    } else {
+                        let val = ops_s.rsplit(',').next().and_then(parse_int).map(|x| (x & 3) as u8);
+                        decoded.push(LeanAsmInst::SetSchedMode(val));
+                    }
+                }
+                continue;
+            }
+            if up.contains("MODE") {
+                decoded.push(LeanAsmInst::SetWaveMode);
+                continue;
+            }
+        }
+        if mn == "s_set_vgpr_msb" {
+            if let mode2::M2Action::SetMsb(msb) = pre[k].act {
+                decoded.push(LeanAsmInst::SetVgprMsb(msb));
+            } else {
+                decoded.push(LeanAsmInst::SetVgprMsb([None; 4]));
+            }
+            continue;
+        }
+        if mn == "s_getreg_b32" && getreg_needs_idle(&ins.ops) {
+            decoded.push(LeanAsmInst::GetRegReqIdle);
+            continue;
+        }
+        if mn == "s_wait_idle" {
+            decoded.push(LeanAsmInst::WaitIdle);
+            continue;
+        }
+        if mn == "s_wait_alu" {
+            if let mode2::M2Action::WaitAlu(vd, vm) = pre[k].act {
+                decoded.push(LeanAsmInst::WaitAlu { vd, vm });
+            } else {
+                decoded.push(LeanAsmInst::WaitAlu { vd: 15, vm: 7 });
+            }
+            continue;
+        }
+        if mn == "s_wait_kmcnt" {
+            let v = parse_int(&ins.ops).unwrap_or(99);
+            let n_val = if v < 0 { 99 } else { v as u32 };
+            decoded.push(LeanAsmInst::WaitKm(n_val));
+            continue;
+        }
+        if let Some(ctr) = match mn {
+            "s_wait_loadcnt" => Some(0u8),
+            "s_wait_storecnt" => Some(1),
+            "s_wait_dscnt" => Some(2),
+            "s_wait_asynccnt" => Some(3),
+            "s_wait_tensorcnt" => Some(4),
+            "s_wait_xcnt" => Some(5),
+            _ => None,
+        } {
+            let v = parse_int(&ins.ops).unwrap_or(99);
+            let n_val = if v < 0 { 99 } else { v as u32 };
+            decoded.push(LeanAsmInst::WaitCtr { ctr, n: n_val });
+            continue;
+        }
+        if mn.starts_with("s_load_") || mn.starts_with("s_buffer_load_") || mn.starts_with("s_load_dword") {
+            let mut parts = ins.ops.splitn(2, ',');
+            let dsts = sgpr_vec(parts.next().unwrap_or(""));
+            let srcs = sgpr_vec(parts.next().unwrap_or(""));
+            decoded.push(LeanAsmInst::SLoad { dsts, srcs });
+            continue;
+        }
+        if mn.starts_with("tensor_") {
+            decoded.push(LeanAsmInst::TensorOp { is_store: mn.contains("store"), sgprs_read: sgpr_vec(&ins.ops) });
+            continue;
+        }
+        if mn.contains("_async_") || mn.starts_with("async_") {
+            let mut rd_roles = Vec::new();
+            if let mode2::M2Action::Op { ref roles, .. } = pre[k].act {
+                for r in roles {
+                    if r.rd {
+                        rd_roles.push(LeanRoleRange { lo: r.lo, hi: r.hi, slot: r.slot });
+                    }
+                }
+            }
+            decoded.push(LeanAsmInst::AsyncLdsOp { rd_roles, sgprs_read: sgpr_vec(&ins.ops) });
+            continue;
+        }
+        if BARRIER_MNEMONICS.contains(&mn) && mn != "s_get_barrier_state" {
+            let last = ins.ops.split(',').next_back().unwrap_or("").trim();
+            let id16 = parse_int(last).map(|x| if (0x8000..=0xffff).contains(&x) { x - 0x1_0000 } else { x });
+            // At `.s` level, named barriers `1..=16` may appear in raw probes without a `.kd` count; honour `named_barriers.max(max_named_in_asm)` unless trap/invalid.
+            if mn == "s_barrier_wait" {
+                match id16 {
+                    Some(id) => decoded.push(LeanAsmInst::BarrierWait { bar_id: id as i32, imm_ok: true }),
+                    None => decoded.push(LeanAsmInst::BarrierWait { bar_id: -1, imm_ok: false }),
+                }
+                continue;
+            } else if mn == "s_barrier_signal" || mn == "s_barrier_signal_isfirst" {
+                let is_first = mn == "s_barrier_signal_isfirst";
+                match id16 {
+                    Some(id) => decoded.push(LeanAsmInst::BarrierSignal { bar_id: id as i32, is_first }),
+                    None => decoded.push(LeanAsmInst::ForbiddenOp("GV-1250-BARRIER".to_string())),
+                }
+                continue;
+            } else {
+                match id16 {
+                    Some(id) => decoded.push(LeanAsmInst::BarrierSignal { bar_id: id as i32, is_first: false }),
+                    None => decoded.push(LeanAsmInst::ForbiddenOp("GV-1250-BARRIER".to_string())),
+                }
+                continue;
+            }
+        }
+        if mn.starts_with("s_setpc")
+            || mn.starts_with("s_swappc")
+            || mn.starts_with("s_call")
+            || mn.starts_with("s_rfe")
+            || mn.starts_with("s_subvector_loop")
+        {
+            decoded.push(LeanAsmInst::ForbiddenOp("GV-1250-INDIRECT-BRANCH".to_string()));
+            continue;
+        }
+        if mn.starts_with("s_cbranch_scc") {
+            if pre[k].br_target.is_none() {
+                decoded.push(LeanAsmInst::ForbiddenOp("GV-1250-UNRESOLVED-BRANCH".to_string()));
+            } else {
+                decoded.push(LeanAsmInst::CbranchScc);
+            }
+            continue;
+        }
+        if mn == "s_branch" || mn.starts_with("s_cbranch") {
+            if pre[k].br_target.is_none() {
+                decoded.push(LeanAsmInst::ForbiddenOp("GV-1250-UNRESOLVED-BRANCH".to_string()));
+            } else {
+                decoded.push(LeanAsmInst::BranchOther { rd_sgprs: sgpr_vec(&ins.ops) });
+            }
+            continue;
+        }
+        if !pre[k].fall && pre[k].br_target.is_none() {
+            decoded.push(LeanAsmInst::ForbiddenOp("GV-1250-UNRESOLVED-CFG".to_string()));
+            continue;
+        }
+        if writes_scc(mn) {
+            let is_compare = mn.starts_with("s_cmp") || mn.starts_with("s_bitcmp");
+            decoded.push(LeanAsmInst::SccProducer { is_compare, rd_sgprs: sgpr_vec(&ins.ops), wr_sgprs: Vec::new() });
+            continue;
+        }
+        if let mode2::M2Action::Op { valu, val_class, val_w, mem_ctr, mem_class, ref roles } = pre[k].act {
+            let mut rd_roles = Vec::new();
+            let mut wr_roles = Vec::new();
+            for r in roles {
+                if r.rd {
+                    rd_roles.push(LeanRoleRange { lo: r.lo, hi: r.hi, slot: r.slot });
+                }
+                if r.wr {
+                    wr_roles.push(LeanRoleRange { lo: r.lo, hi: r.hi, slot: r.slot });
+                }
+            }
+            let rd_sgprs = sgpr_vec(&ins.ops);
+            if valu {
+                let dpp_ok = if is_dpp(&ins.ops) || mn.ends_with("_dpp") {
+                    let base = mn.trim_end_matches("_dpp").trim_end_matches("_e64").trim_end_matches("_e32");
+                    let bad64 = ["_u64", "_i64", "_b64", "_f64"].iter().any(|s| base.contains(s));
+                    let no_dpp = base.starts_with("v_readfirstlane") || base.starts_with("v_readlane") || base.starts_with("v_writelane")
+                        || base.starts_with("v_swap") || base.starts_with("v_permlane") || base == "v_nop" || base.starts_with("v_fmamk")
+                        || base.starts_with("v_fmaak")
+                        || ((base.starts_with("v_pk_") || base.starts_with("v_dot") || base.starts_with("v_wmma") || base.starts_with("v_swmmac")) && !base.starts_with("v_fma_mix"));
+                    let row_share_only = matches!(base, "v_mul_lo_u32" | "v_mul_hi_u32" | "v_mul_hi_i32" | "v_mad_u32");
+                    !has_literal(&ins.ops) && !bad64 && !no_dpp && (!row_share_only || ins.ops.contains("row_share"))
+                } else {
+                    true
+                };
+                decoded.push(LeanAsmInst::ValuOp {
+                    val_class,
+                    val_w,
+                    is_cmpx: mn.starts_with("v_cmpx"),
+                    is_perm_lane: mn.starts_with("v_permlane"),
+                    vopd_ok: !bad_vopd.contains(&ins.line),
+                    dpp_ok,
+                    reuse_ok: !bad_reuse.contains(&ins.line),
+                    rd_roles,
+                    wr_roles,
+                    rd_sgprs,
+                });
+            } else {
+                decoded.push(LeanAsmInst::MemOp {
+                    mem_ctr,
+                    mem_class,
+                    clause_cat: clause_cat_of(mn),
+                    rd_roles,
+                    wr_roles,
+                    rd_sgprs,
+                });
+            }
+            continue;
+        }
+        let sgs = sgpr_vec(&ins.ops);
+        if sgs.is_empty() && mn == "s_nop" {
+            // Inside a clause `s_nop` is allowed (`gpu_verify_1250.rs` line 3403), whereas non-memory ops are not; keep `s_nop` outside clauses as `Nop`.
+            decoded.push(LeanAsmInst::Nop);
+        } else if sgs.is_empty() {
+            decoded.push(LeanAsmInst::Nop);
+        } else {
+            decoded.push(LeanAsmInst::BranchOther { rd_sgprs: sgs });
+        }
+    }
+
+    // Check if `.s` is a standalone raw asm snippet without `.amdhsa_named_barrier_count` / `.cluster_workgroups`:
+    // only trust directives actually present in `.s` (if `.amdhsa_named_barrier_count` is absent in a raw snippet, check if `.amdhsa_kernel` header exists).
+    let has_kd = asm.contains(".amdhsa_kernel");
+    if !has_kd {
+        // Standalone raw asm snippet (like `hang_rules_1250` asm-only unit tests): `verify_asm` allows `-3` and `1..=16`.
+        cluster_wgs = 2;
+        named_barriers = 16;
+    }
+
+    // Partition `0..n` into basic blocks.
+    let mut is_leader = vec![false; n + 1];
+    is_leader[0] = true;
+    is_leader[n] = true;
+    for &idx in labels.values() {
+        if idx <= n {
+            is_leader[idx] = true;
+        }
+    }
+    for (i, p) in pre.iter().enumerate() {
+        if let Some(t) = p.br_target {
+            if t <= n {
+                is_leader[t] = true;
+            }
+            if i + 1 <= n {
+                is_leader[i + 1] = true;
+            }
+        }
+        if !p.fall && i + 1 <= n {
+            is_leader[i + 1] = true;
+        }
+    }
+    // Cap straight-line block length at 64 instructions (outside `s_clause`) so `coalesce_state` bounds in-flight Mode-2 list lengths to O(1).
+    {
+        let mut run_len = 0usize;
+        let mut cl_rem = 0u32;
+        for i in 0..n {
+            if is_leader[i] {
+                run_len = 0;
+            } else if run_len >= 64 && cl_rem == 0 {
+                is_leader[i] = true;
+                run_len = 0;
+            }
+            if let LeanAsmInst::Clause { len, .. } = decoded[i] {
+                cl_rem = len;
+            } else if cl_rem > 0 {
+                cl_rem -= 1;
+            }
+            run_len += 1;
+        }
+    }
+    let starts: Vec<usize> = (0..n).filter(|&i| is_leader[i]).collect();
+    let b_count = starts.len();
+    let mut inst_to_block = vec![0usize; n];
+    for (bi, &s) in starts.iter().enumerate() {
+        let e = starts.get(bi + 1).copied().unwrap_or(n);
+        for idx in s..e {
+            inst_to_block[idx] = bi;
+        }
+    }
+
+    let mut raw_blocks = Vec::with_capacity(b_count);
+    for (bi, &s) in starts.iter().enumerate() {
+        let e = starts.get(bi + 1).copied().unwrap_or(n);
+        let last = e - 1;
+        let mut succs = Vec::new();
+        if pre[last].fall && e < n {
+            succs.push(inst_to_block[e]);
+        }
+        if let Some(t) = pre[last].br_target {
+            if t < n {
+                let tb = inst_to_block[t];
+                if !succs.contains(&tb) {
+                    succs.push(tb);
+                }
+            }
+        }
+        raw_blocks.push(LeanAsmBlock { id: bi, insts: decoded[s..e].to_vec(), succs });
+    }
+
+    // Keep only CFG blocks reachable from entry block 0 (preserving entry block 0 -> 0) so dead code after `s_endpgm` does not skew witness joins.
+    let mut reach = vec![false; b_count];
+    let mut stk = vec![0usize];
+    reach[0] = true;
+    while let Some(u) = stk.pop() {
+        for &v in &raw_blocks[u].succs {
+            if v < b_count && !reach[v] {
+                reach[v] = true;
+                stk.push(v);
+            }
+        }
+    }
+    let mut remap = vec![usize::MAX; b_count];
+    let mut blocks = Vec::new();
+    for (old_id, r) in reach.iter().copied().enumerate() {
+        if r {
+            remap[old_id] = blocks.len();
+            blocks.push(raw_blocks[old_id].clone());
+        }
+    }
+    for (new_id, blk) in blocks.iter_mut().enumerate() {
+        blk.id = new_id;
+        blk.succs = blk.succs.iter().filter_map(|&s| (remap[s] != usize::MAX).then_some(remap[s])).collect();
+    }
+    let r_count = blocks.len();
+
+    // Compute coalesced forward fixpoint witness `witness[0..r_count]`.
+    let mut witness: Vec<Option<LeanAsmState>> = vec![None; r_count];
+    witness[0] = Some(LeanAsmState::default());
+    let mut queue = std::collections::VecDeque::new();
+    let mut in_q = vec![false; r_count];
+    queue.push_back(0usize);
+    in_q[0] = true;
+    let mut iters = 0usize;
+    while let Some(bi) = queue.pop_front() {
+        in_q[bi] = false;
+        iters += 1;
+        if iters > 200_000 {
+            break;
+        }
+        let Some(mut st) = witness[bi].clone() else { continue };
+        for inst in &blocks[bi].insts {
+            st = sim_step_lean(&st, inst);
+        }
+        coalesce_state(&mut st);
+        for &sb in &blocks[bi].succs {
+            let changed = match &mut witness[sb] {
+                None => {
+                    witness[sb] = Some(st.clone());
+                    true
+                }
+                Some(existing) => join_state_into(existing, &st),
+            };
+            if changed && !in_q[sb] {
+                in_q[sb] = true;
+                queue.push_back(sb);
+            }
+        }
+    }
+
+    let final_witness: Vec<LeanAsmState> = witness.into_iter().map(|w| w.unwrap_or_default()).collect();
+    LeanAsmExport { name: name.to_string(), cluster_wgs, named_barriers, blocks, witness: final_witness }
 }

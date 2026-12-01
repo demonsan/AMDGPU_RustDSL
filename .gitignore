@@ -34,6 +34,9 @@ _tools/
 __pycache__/
 *.pyc
 
+# Lean 4 build output
+/formal/.lake/
+
 # node configuration of tools/mi450/mi450-exec.ps1 (hosts, users, paths, images): local only
 tools/mi450/nodes.local.json
 

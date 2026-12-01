@@ -340,7 +340,7 @@ LDS 是块内 8 个 wave 共享的地址空间，硬件**不做任何边界或�
 | `s_barrier_wait N` | ❌ | **❌** | ✅ | ✅ |
 | `s_barrier_leave` / `s_barrier_init m0` | ❌ | **❌** | ✅ | ✅ |
 | `s_barrier_signal_isfirst N` / `s_get_barrier_state` | ❌ | **❌** | ✅ | ✅ |
-| TDM 指令族 | ❌ | **❌** | ❌ | ✅（MI400） |
+| TDM 指令族 | ❌ | **❌** | ❌ | ✅（CDNA5 / gfx1250） |
 
 也就是说：
 1. **split barrier（named barrier：init/signal/wait/leave/isfirst/get_state）是 gfx12xx / gfx1250 的族**。

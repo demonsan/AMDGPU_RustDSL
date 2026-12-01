@@ -1,4 +1,4 @@
-<!-- GENERATED on node 53 / GPU 1 (2026-11-12) by tools/compose_search.py check-decode16 / check-prefill (5 interleaved repetitions, median): the recorded decode16 and bf16 prefill split rules against the measured best -->
+<!-- GENERATED on MI355X / gfx950 (2026-11-12) by tools/compose_search.py check-decode16 / check-prefill (5 interleaved repetitions, median): the recorded decode16 and bf16 prefill split rules against the measured best -->
 
 # composition search: paged decode (decode16) (measured top-k vs the recorded dispatch rule)
 

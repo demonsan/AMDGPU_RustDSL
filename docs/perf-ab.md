@@ -63,7 +63,7 @@ segments, a host for the memory-bound cases: the first only), the per-merge gate
 Add a case: append a `Case(...)` to a family function of `perf_ab_cases.py`: `build(side) -> Run(emit, cmd, env)` (tokens `{co:KERNEL}`, `{codir}`, `{host:NAME}`), the `metric` (`tflops`,
 `gbs`, `ms`, `us` or a regex with one group), the `line` filter, the correctness marker `ok`, optionally `vendor` / `vendor_same` + `vendor_line`, `parts`. Check it with `--only ID --show`.
 
-## 4. Calibration and detection evidence (node 58, GPU 1)
+## 4. Calibration and detection evidence (MI355X / gfx950, single GPU)
 
 - **Same compiler on both sides (A / A):** `--old <commit> --new <commit + tools only> --quick --reps 5`, 73 cases: every case within its allowed drop (the largest spread: ratio 0.985 for `gemm/bf16/32x4096x14336`, 1.010 for
   `bf16/full/1x32x8x2048x2048`; per-case allowed drops 2.0 - 8.9 %, the families' geometric means 0.994 - 1.001). The one FAIL of that run was a harness defect (the MXFP8 case took the KV-split kernel

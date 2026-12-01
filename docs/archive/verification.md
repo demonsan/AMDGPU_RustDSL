@@ -1,7 +1,7 @@
 # Independent verification: register accounting, backend equivalence, DMA (round 47, branch `kernel-occ`)
 
 Author: `kernel-occ`, the independent party. Everything below was produced in this session on MI355X / gfx950
-(GPU 5, `aac16` node 53) from the compiler source and the emitted assembly/hardware; the register bug was located
+(MI355X / gfx950) from the compiler source and the emitted assembly/hardware; the register bug was located
 from `regalloc.rs` and the assembly before reading any teammate report. Measurement base: `origin/Main` = `ae003a9`
 (merges `kernel-opt` incl. the regalloc fix `794c978`, the new DMA staging `68d03aa`, the dead-load DCE fix
 `7934e4e`; round-46 docs `d6f2d9d`). The section-4 re-verification below (and the cargo-test/audit re-run) was done
@@ -195,7 +195,7 @@ Measured negatives on `_vs128` (current Main, base 351-353 TFLOP/s): `sbound`+`w
 
 ## Current verification status (final)
 
-Snapshot: **Main `8fec359` (`v2.2-round75-final`)**, MI355X / gfx950, node 53, GPU 5. All numbers here
+Snapshot: **Main `8fec359` (`v2.2-round75-final`)**, MI355X / gfx950. All numbers here
 match `docs/current-status.md`; this section supersedes earlier per-round test/probe counts below.
 
 ### cargo test

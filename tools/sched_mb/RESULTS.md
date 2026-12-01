@@ -2,7 +2,7 @@
 
 Sources: `gen.py` (generates asm kernels `mb*.s`, `tests.json`, `groups.json`), `host.cpp` (hipModuleLaunchKernel harness),
 `analyze.py` (table printer), `src.tgz` (the three files). Raw analyses: `run1_analysis.txt` (all kernels, waves 1/4/8, 3 reps),
-`run3_analysis.txt` (wave sweeps 1/2/4/6/8), `an1.txt` (early run). Run on node 53, GPU 1, ROCm 7.0.2.
+`run3_analysis.txt` (wave sweeps 1/2/4/6/8), `an1.txt` (early run). Run on MI355X (gfx950), ROCm 7.0.2.
 
 ## Method / units
 * Counter: `s_memtime` (+ `s_waitcnt lgkmcnt(0)` after each read). Calibrated against `s_memrealtime` (100 MHz) with a 3.2M-cycle s_nop loop:

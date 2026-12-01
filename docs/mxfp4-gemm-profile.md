@@ -1,6 +1,6 @@
 # MXFP4 GEMM (`gemm_a4w4_mxfp4`) vs aiter `f4gemm_bf16_per1x32Fp4_BpreShuffle_256x256`: counters and ATT, 8192^3
 
-Node 58 (MI355X, GPU 4), rocprofv3 1.0.0, `tests/gpu/vendor_gemm_host.cpp` (`vgh`), `opcov-moe` d5668189. Unprofiled same-run: ours 278.6-280.5 us, vendor 229.4-230.3 us (0.82x). Trace: ours VGPR 228 (+ AGPR, 456 unified), LDS 139264 B; vendor VGPR 256,
+MI355X (gfx950), rocprofv3 1.0.0, `tests/gpu/vendor_gemm_host.cpp` (`vgh`), `opcov-moe` d5668189. Unprofiled same-run: ours 278.6-280.5 us, vendor 229.4-230.3 us (0.82x). Trace: ours VGPR 228 (+ AGPR, 456 unified), LDS 139264 B; vendor VGPR 256,
 LDS 163840 B; both 256 threads, grid 32 x 32 CTAs, one wave per SIMD. Counters are per-dispatch medians over 121 dispatches (10 passes, one replay each: cross-pass ratios are diagnostic). ATT: one SIMD of CU 1 (ours) / CU 1 (vendor), the 5th dispatch;
 the stats cover four consecutive CTA waves on that SIMD (per-wave numbers below = class totals / 4), the gap analysis is one wave.
 
@@ -57,7 +57,7 @@ s_nop + waitcnt(vm) + barrier share (16 K of the 37.5 K).
 
 ## W6 (2026-11-12): B straight into registers, and where the bank conflicts are — closed at 0.85–0.90×
 
-**Baseline**, same session on node 53 GPU 0, against aiter's `f4gemm_bf16_per1x32Fp4_BpreShuffle_256x256`:
+**Baseline**, same MI355X session, against aiter's `f4gemm_bf16_per1x32Fp4_BpreShuffle_256x256`:
 
 | shape | ours | aiter | ratio |
 |---|--:|--:|--:|

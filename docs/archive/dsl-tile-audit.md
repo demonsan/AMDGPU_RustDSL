@@ -3,7 +3,7 @@
 Auditor: `kernel-occ`. Branch: **`port-audit`** (own worktree from `fmha-port@3c4f3b8`; tile library
 `dsl-tile@cdc8846` is merged in that branch). Tested kernel set:
 `fmha_fwd_hd128_mxfp8_dsl_vs128 / _dsl_t128 / _dsl_kvsplit / _dsl_kvsplit_combine8h`.
-GPU: MI355X / gfx950, node 53, **GPU 6**, `HIP_VISIBLE_DEVICES=6`, `BACKEND=own` for emission.
+GPU: MI355X / gfx950, `HIP_VISIBLE_DEVICES=6`, `BACKEND=own` for emission.
 
 ## 1. Full `tools/port_gate.sh` result (independent run)
 

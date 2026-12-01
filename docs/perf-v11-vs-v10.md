@@ -1,7 +1,7 @@
 # v11 vs v10: the same-run performance table (final Main)
 
 Evidence for "no performance drop after the four-layer restructure and the two-Weaver work": `tools/perf_ab.py` (the harness of [`perf-ab.md`](perf-ab.md)) builds the code objects of **v10.0-layers** (`7cd290af`) and of the **final Main of this round (`a65de21a`**; the current Main `6a19a973` has identical kernels, it only adds a `forbid(unsafe_code)` attribute)
-and runs EVERY integrated kernel family interleaved in one session on node 53, GPU 1 (no other GPU tenant): all 326 case rows of the 12 families (the memory-bound hosts, conv, decode16, MLA, MoE stages, the FMHA families, backward, GEMM, and the small-M GEMV family), **3 interleaved repetitions each**, floor 2 %, k 2.0, in two runs
+and runs EVERY integrated kernel family interleaved in one session on an isolated MI355X (gfx950) GPU: all 326 case rows of the 12 families (the memory-bound hosts, conv, decode16, MLA, MoE stages, the FMHA families, backward, GEMM, and the small-M GEMV family), **3 interleaved repetitions each**, floor 2 %, k 2.0, in two runs
 (`--families membound,conv,decode,mla,moe` and `--families fmha_bf16,fmha_hd192,fmha_fp8pt,fmha_mxfp8,fmha_bwd,gemm,gemv`, `--old 7cd290af --new a65de21a --keep-going`); every case flagged at 3 repetitions was re-run with 9. Each launch takes its own commit's dispatch rule, so the rule changes
 (the GEMM / MoE / MLA rules of the composition search) are part of what is measured. Vendor columns (aiter) are the same-run vendor kernel where a host runs one. A case FAILS when new / old < 1 - max(2 %, 2 x the pair's noise); a family when its geometric mean falls below 1 - max(1 %, ...).
 This replaces the earlier snapshot (v10 vs `d4349932`).

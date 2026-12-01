@@ -1,0 +1,12 @@
+Apache License 2.0 Attribution Notice
+=====================================
+
+Portions of `formal/Tactics/KernelRfl.lean`, `formal/Tests/Statements.lean`,
+and `formal/Tools/contract_index.py` are adapted from `mlc-ai/tx-verify`
+(https://github.com/mlc-ai/tx-verify), licensed under the Apache License,
+Version 2.0 (SPDX-License-Identifier: Apache-2.0).
+
+All AMDGPU (`gfx950` / `gfx1250`) semantics in `formal/Core/`, trust-ledger
+constructors in `formal/Assumption/`, witness soundness proofs in
+`formal/Lemmas/`, and kernel specifications/proofs in `formal/Kernels/` are
+original to `AMDGPU_RustDSL`.

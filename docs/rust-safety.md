@@ -11,7 +11,7 @@
 |---|---|---|
 | **L1 语言级（Rust UB 安全）** | 不会出现 Rust 意义上的未定义行为：无悬垂引用、无数据竞争、无越界、无 `unsafe` | 全部 crate `#![forbid(unsafe_code)]` + 零第三方依赖 + 禁用构造清单 + 安全 Rust 数据结构 |
 | **L2 抽象级（类型系统有效性）** | 用错寄存器宽度/漏等 scoreboard/写一半 dword/非法立即数等**在编译期被拒绝** | 把 ISA 规则编码进 Rust 类型：寄存器类、线性 token、借用证明、const generic 断言、typestate |
-| **L3 语义级（生成的 GPU 代码正确）** | 生成的指令序列**算得对**、在硬件上不越界/不竞态 | **不属于 Rust 安全性**：由 verifier + MIR 检查 + 硬件探针 + 精度/确定性门禁保证，见 §6 边界 |
+| **L3 语义级（生成的 GPU 代码正确）** | 生成的指令序列**算得对**、在硬件上不越界/不竞态 | **不属于 Rust 安全性**：由 verifier + MIR 检查 + **Lean 4 形式化证书核验（[`lean-verification.md`](lean-verification.md)）** + 硬件探针 + 精度/确定性门禁保证，见 §6 边界 |
 
 本文重点讲 L1/L2（Rust 的安全性），并明确 L3 的分界，避免把 "safe Rust" 误读成 "生成的 kernel 一定正确"。
 
@@ -33,15 +33,15 @@
 | crate | 属性位置 |
 |---|---|
 | `amdgpu-sym` / `amdgpu-layout` / `amdgpu-isa` | `crates/amdgpu-{sym,layout,isa}/src/lib.rs` |
-| `amdgpu-dsl` | `crates/amdgpu-dsl/src/lib.rs` |
-| `amdgpu-tile` / `amdgpu-kernels` | `crates/amdgpu-{tile,kernels}/src/lib.rs` |
+| `amdgpu-dsl` / `amdgpu-target` | `crates/amdgpu-{dsl,target}/src/lib.rs` |
+| `amdgpu-tile` / `amdgpu-stage` / `amdgpu-graph` / `amdgpu-kernels` | `crates/amdgpu-{tile,stage,graph,kernels}/src/lib.rs` |
 | `amdgpu-codegen` | `crates/amdgpu-codegen/src/lib.rs` |
 | `amdgpu-safeasm` | `crates/amdgpu-safeasm/src/lib.rs` |
 | `amdc` | `crates/amdc/src/lib.rs` 与 `crates/amdc/src/main.rs` |
 
 `forbid` 是**编译期硬约束**：任何后续出现的 `unsafe {}`、`unsafe fn`、`unsafe impl`、`unsafe trait` 都会直接编译失败，
 而不是靠 code review 拦住。`crates/amdgpu-codegen/tests/rust_safety.rs::every_crate_forbids_unsafe_code`
-会检查各 crate root 都声明了该属性（防止有人删掉）。仓库现有 9 个 crate（`amdgpu-sym`、`amdgpu-layout`、`amdgpu-isa`、`amdgpu-dsl`、`amdgpu-tile`、`amdgpu-kernels`、`amdgpu-codegen`、`amdgpu-safeasm`、`amdc`），全部在 crate root 写了 `#![forbid(unsafe_code)]`，该测试逐个检查全部 9 个。
+会检查各 crate root 都声明了该属性（防止有人删掉）。仓库全部 12 个 crate（`amdgpu-sym`、`amdgpu-layout`、`amdgpu-isa`、`amdgpu-dsl`、`amdgpu-target`、`amdgpu-tile`、`amdgpu-stage`、`amdgpu-graph`、`amdgpu-kernels`、`amdgpu-codegen`、`amdgpu-safeasm`、`amdc`）均在 crate root 写了 `#![forbid(unsafe_code)]`，该测试逐个检查全部 12 个。
 
 ### 1.2 零第三方依赖
 

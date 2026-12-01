@@ -24,7 +24,7 @@ the MLA kernel [`gfx1250-replica.md`](gfx1250-replica.md), MXFP4 GEMM plan [`mxf
 | **Matrix** | fp8 / bf8 WMMA 16x16x64 and 16x16x128, scaled MXFP4 WMMA with `v_wmma_ld_scale_paired_b32`, `ds_load_tr8_b64` (lane mapping measured: [`gfx1250-replica.md`](gfx1250-replica.md) §9), in-place accumulation (D = C = the loop variable) and per-lane accumulator scaling |
 | **Tensor data mover** | `tensor_load_to_lds` / `tensor_store_from_lds` with 2-D descriptors, LDS padding (planned from the read patterns: `amdgpu_dsl::tdm_pad`), cache policy, cluster multicast masks; completion on TENSORcnt (in order); a tensor store reads its LDS source unpadded, so a padded store descriptor is a compile error (G5 `GV-1250-TDM-STORE-PAD`; the pad planner is for loads); async per-lane copies (`global_load_async_to_lds_b128`, ASYNCcnt) |
 | **Synchronisation** | split barriers (`s_barrier_signal` / `s_barrier_wait`), named barriers, cluster launch and the cluster barrier; workgroup ids in a cluster launch come from the TTMP registers (`TTMP6` positions, `TTMP9` / `TTMP7` cluster ids) |
-| **Verification** | IR verifier, tile protocol (shared rings, wave-private regions, tensor and async producers), the hang rules G5, global / tensor bounds (provenance, declared extents, paged buffers with counted host contracts), the wait self-check; all run on every gfx1250 compile |
+| **Verification** | IR verifier, tile protocol (shared rings, wave-private regions, tensor and async producers), the hang rules G5, global / tensor bounds (provenance, declared extents, paged buffers with counted host contracts), the wait self-check; all run on every gfx1250 compile, and `amdc lean-verify --shipped` exports and machine-checks all 51 shipped kernels (`gfx950` + `gfx1250` GEMM & MLA) plus end-to-end 4-property `Correct` proofs in Lean 4 `v4.35.0` ([`lean-verification.md`](lean-verification.md)) |
 | **Pipeline templates** | `amdgpu_stage::Pipeline` with `Cadence::OneWindow` (ring depth `slots`, `stage_live` for the skip past the last tile, `finish` drain), used by the MXFP4 GEMM and the first MLA kernel |
 
 ## 2. Hang safety
@@ -159,7 +159,7 @@ Dedicated single-step short-sequence kernels (`mla_g1250_qh16_p1`, `_p2`, `_p4`)
 - **Opt-in 120B kernarg preload** (`kd` `preload_max = 30`, plus `opt_pro` bit 56 on `_ws`/`_ws2`/`_ws4`) removes scalar kernarg load round trips in the prologue.
 - **Zero-loop single-step short-page kernels**: `_p1` (`54,400 B` raw LDS / `55,296 B` at 2 KiB granule, `208` VGPRs -> 4 WGs/WGP, `0` `s_set_vgpr_msb`), `_p2` (`92,416 B` raw / `94,208 B` rounded LDS, `336` VGPRs -> 3 WGs/WGP), and `_p4` (`152,064 B` raw / `153,600 B` rounded LDS, `784` VGPRs -> 1 WG/WGP) eliminate the 308 KiB multi-slot ring, loop/rescale VALU, and redundant accumulator zeroing (`declare_vars_undef` + zero-C PV WMMAs).
 - **Dispatch (`choose_mla_qh16`)**: 1 page -> `_p1`, 2 pages -> `_p2`, 3 .. 4 pages -> `_p4`, 5 .. 6 pages -> `_ws2`, 7+ pages -> `_ws`.
-- **Paired MI450-B0 results** (18 shapes, `ctx = 64 .. 4096`, `B = 1 .. 128`, all `MLA_OK`): ours beats vendor ASM on **all 18/18 shapes** (`1.02x .. 1.53x` on 1 .. 4 pages, `1.31x .. 1.77x` on 5+ pages).
+- **Paired MI450 (gfx1250) results** (18 shapes, `ctx = 64 .. 4096`, `B = 1 .. 128`, all `MLA_OK`): ours beats vendor ASM on **all 18/18 shapes** (`1.02x .. 1.53x` on 1 .. 4 pages, `1.31x .. 1.77x` on 5+ pages).
 
 **MXFP4 GEMM** (all bit-exact against the CPU reference; ours f32 output with natural row-major A / B / scales, the vendor's bf16
 output with preshuffled B, 4 x 4 cluster, persistent grid):

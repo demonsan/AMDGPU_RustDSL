@@ -463,9 +463,19 @@ class Lifter:
         self.dst(t[0], 'I32', f'MovV {{ ty: I32, a: {s} }}')
         return True
 
-    def h_v_pk_mul_f32(self, t, m, op): return self.bin(t, 'PkMulF32({a}, {b})', 'Frag2')
+    def h_v_pk_add_f32(self, t, m, op):
+        if any(x.startswith(('op_sel', 'clamp')) for x in m):
+            return False
+        return self.bin(t, 'PkAddF32({a}, {b})', 'Frag2')
+
+    def h_v_pk_mul_f32(self, t, m, op):
+        if any(x.startswith(('op_sel', 'clamp')) for x in m):
+            return False
+        return self.bin(t, 'PkMulF32({a}, {b})', 'Frag2')
 
     def h_v_pk_fma_f32(self, t, m, op):
+        if any(x.startswith(('op_sel', 'clamp')) for x in m):
+            return False
         a, b, c = self.src(t[1]), self.src(t[2]), self.src(t[3])
         self.dst(t[0], 'Frag2', f'PkFmaF32({a}, {b}, {c})')
         return True

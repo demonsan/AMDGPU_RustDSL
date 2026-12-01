@@ -3,7 +3,7 @@
 Purpose: characterise the vendor (aiter) `fmha_fwd_hd128_mxfp8` gfx950 kernel precisely enough to
 (a) guide the `fmha_fwd_hd128_mxfp8_t` rewrite and (b) serve as the acceptance checklist for it.
 Everything here is derived in this session from the code object and hardware counters on MI355X
-(gfx950), GPU 5, node 53. Branch `kernel-occ`, base `origin/Main`.
+(gfx950), isolated single GPU. Branch `kernel-occ`, base `origin/Main`.
 
 > **Historical record.** The kernel names (`fmha_fwd_hd128_mxfp8_vs128`, `_t`, ...), `FMHA_OPT` tokens and asm md5s quoted below are those of
 > the measurement time; those kernels and switches were removed in the 2026-11 cleanup. The vendor facts themselves are unchanged. Current
@@ -33,7 +33,7 @@ runs `tools/vendor_analyze.py` on the dump; the vendor kernel is unusually frien
 built from hand-written aiter assembly with named labels (`label_block_A_loop`,
 `label_rollback_overflow_block_s_0`, ...). 9189 static instructions, 37 labels.
 
-Both tools were validated end-to-end on GPU 5 / node 53 (branch `kernel-occ` head `fddc0e9`): the
+Both tools were validated end-to-end on MI355X (gfx950) (branch `kernel-occ` head `fddc0e9`): the
 disassembly survey/phases output above and the counter table in section 6 are their output.
 
 ## 1. Budget (Verified)
@@ -154,7 +154,7 @@ every lane for each experiment. The probe is built on the new additive DSL/MIR s
 `b.smfmac_fp8_16x16x128(a_frag4, b_frag8, idx_v1, c_frag4)` (MOp `VSmfmac16x16x128Fp8`), so the
 rewrite can use it directly.
 
-Verified on MI355X / gfx950 (node 53, GPU 5), 5 repeated runs:
+Verified on MI355X / gfx950 (single GPU), 5 repeated runs:
 
 | question | answer | evidence |
 |---|---|---|
@@ -767,7 +767,7 @@ explicitly labelled lines**:
   It is not a per-CU efficiency claim: if `_t128` beats the vendor's absolute number by filling more
   CUs, the conclusion is "our tiling uses this shape's grid better", not "our kernel is faster per CU".
 
-Grid-fill reference (256 active CUs/package, MI350 `mi350-arch-topology`; 1 block/CU for both the
+Grid-fill reference (256 active CUs/package on MI355X; 1 block/CU for both the
 vendor kernel and `_t128`): benchmark B1H8S2048 = 64 blocks (25 %) at 256 rows / 128 blocks (50 %) at
 128 rows; the filling shape B4H8S2048 = 256 blocks (100 %) at 256 rows / 512 blocks (two sequential
 block waves, all 256 CUs busy) at 128 rows. Absolute package-level claims are only meaningful for
@@ -1213,7 +1213,7 @@ absolute terms because it fills 256 CUs; that win is CU fill, not per-CU).
   93.7% of wave time because they issue fewer VALU ops, leaving issue slots free for MFMA. Our
   WAIT_INST_ANY of 527 vs their 338 is the signature of VALU/MFMA issue-slot competition, not of absent
   interleaving. (The `SQ_VALU_MFMA_COEXEC_CYCLES` counter is not exposed by this rocprofv3 build on
-  node 53, so the co-issue share itself is not directly measurable here.)
+  this ROCm profiler setup, so the co-issue share itself is not directly measurable here.)
 * **Staging after kddma (answer to the staging question):** LDS instruction count is **52.3 ours vs 52.5
   vendor** per wave-iteration (equal), VMEM instructions +2 (Q/O staging), barrier count **2 per 128 keys
   = vendor's 2**, setprio **1 pair = vendor's 1 pair**. The vendor K/V staging is not the differentiator
@@ -1855,6 +1855,6 @@ for key in (".vgpr_count", ".sgpr_count", ".group_segment_fixed_size", ".kernarg
 PY
 ```
 
-Profile environment (node 53): use `<rocm-install>` (v1.1.0) and
+Profile environment (MI355X / gfx950): use `<rocm-install>` (v1.1.0) and
 `unset GPU_DEVICE_ORDINAL CUDA_VISIBLE_DEVICES ROCR_VISIBLE_DEVICES` before `HIP_VISIBLE_DEVICES=0`;
 the ROCm 10.1.0 profiler (1.4.1) aborts on this node.

@@ -184,7 +184,7 @@ pub fn choose_bf16_ab_shuffled(m: i64, n: i64, k: i64) -> Option<F4Choice> {
 }
 
 /// The dispatch for callers holding weights in the vendor's BpreShuffle layout (aiter `shuffle_weight_f4`: B in 16 x 16-byte tiles in natural row order, row-major A activations, plain `shuffle_scale_f4` SA and SB);
-/// host `OUT_BF16=1 BPRESHUF=6 SCALE_SHUF=1`; metadata `.amdc_b_preshuffle: 6`. Sustained on MI450-B0 (2.5 kW cap): `4096^3` `12.49` vs vendor B `12.71 us` (`-1.7 %`), `8192^3` `85.0` vs `89.3 us` (`-4.8 %`),
+/// host `OUT_BF16=1 BPRESHUF=6 SCALE_SHUF=1`; metadata `.amdc_b_preshuffle: 6`. Sustained on MI450 (gfx1250) (2.5 kW cap): `4096^3` `12.49` vs vendor B `12.71 us` (`-1.7 %`), `8192^3` `85.0` vs `89.3 us` (`-4.8 %`),
 /// `16384^2 x 4096` `190.1` vs `191.4` (`-0.7 %`), `16384^2 x 8192` `344.2` vs `343.6` (`+0.2 %`), `16384^3` `666.9` vs `673.9` (`-1.0 %`), plus non-persistent `< 256` tiles / `K < 2048` (`K >= 512`).
 pub fn choose_bf16_aiter_b_shuffled(m: i64, n: i64, k: i64) -> Option<F4Choice> {
     pick_aiter(m, n, k, 6, M4_BF16_BNAT_1T, PCC_BF16_BNAT_VL, PCC_BF16_BNAT_VL_ZC, PCC_BF16_BNAT_RASTC_S4, M4_BF16_BNAT, T256X128_BF16_BNAT, T128_BF16_BNAT, D_BF16_BNAT)

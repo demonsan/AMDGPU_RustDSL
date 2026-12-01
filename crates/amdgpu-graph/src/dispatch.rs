@@ -89,14 +89,14 @@ pub fn bwd_causal_kernels() -> (&'static str, &'static str) {
     ("fmha_bwd_dq_hd128_bf16_causal", "fmha_bwd_dkdv_hd128_bf16_causal")
 }
 
-/// Fill of the CUs (percent of `cus`, counted in 256 x 256 CTAs) from which the 256-row GEMM form beats the 128-row one. Measured same-run on MI355X (node 53, GPU 1, 7 interleaved repetitions,
+/// Fill of the CUs (percent of `cus`, counted in 256 x 256 CTAs) from which the 256-row GEMM form beats the 128-row one. Measured same-run on MI355X (7 interleaved repetitions,
 /// K = 4096, N = 4096 and 7168, M = 1024 .. 4096 in steps of 256; bf16, int8 and fp8 per-token x per-channel agree): the 128 x 128 form wins up to 128 CTAs of 256 (fill 50 %: bf16 2048x4096 74.3 vs 80.1 us,
 /// int8 41.8 vs 47.0, fp8 40.3 vs 46.1; 112 CTAs 1024x7168: 37.7 vs 44.7 int8), the 256 x 256 form wins from 140 CTAs (fill 55 %: 1280x7168 int8 48.6 vs 56.7, bf16 83.6 vs 96.7, fp8 47.4 vs 55.6;
 /// 144 CTAs 2304x4096: 48.9 vs 57.5) with the gap growing to 17 - 28 % at fill 88 - 98 % (2048x7168 int8 59.5 vs 74.4, fp8 58.3 vs 73.2, bf16 101.4 vs 126.5). The threshold is the midpoint of the
 /// last loss (128 CTAs) and the first win (140), 53 %. (The previous rule, 100 %, picked the 128 form for the whole 50 - 100 % band, 15 - 28 % slower.)
 const F256_PERCENT: u64 = 53;
 
-/// The 64 x 128 GEMM form's time model (us), fitted to the measured same-run times of `tools/compose_search.py check-gemm` (node 53, GPU 1, 7 interleaved repetitions, M = 64 .. 512, N = 4096 / 7168, K = 4096 /
+/// The 64 x 128 GEMM form's time model (us), fitted to the measured same-run times of `tools/compose_search.py check-gemm` (7 interleaved repetitions, M = 64 .. 512, N = 4096 / 7168, K = 4096 /
 /// 8192; docs/compose-gemm-evidence.md): `a + b K / (4096 S) + [S > 1] (r0 + r1 S M N / 8e6)` for a one-round grid (`c S <= CUs`, c = ceil(M/64) ceil(N/128)): a fixed launch + epilogue part, the K loop split S
 /// ways, and the split-K reduce (fixed + the S fp32 partials of the M x N output). Constants per operand width: (a, b, r0, r1). Mean error 5.6 % (8-bit, 72 points), 7.6 % (bf16, 27 points); the rule built on
 /// it has 0.0 - 0.1 % mean regret against the measured best split (the previous rule: 9.5 % mean, 45 % worst, on the 8-bit kinds).
@@ -121,7 +121,7 @@ fn split64(p: (f64, f64, f64, f64), m: u64, n: u64, k: u64, cus: u64) -> u32 {
             }
         }
     }
-    // S = 8 where S = 4 leaves half of the CUs idle (N = 4096: c = 32, 8 x 32 = 256 CTAs): measured on node 53 / GPU 1, 7 interleaved repetitions, `compose_search check-gemm` M = 1 .. 64 x N 4096 x K 4096 / 8192 / 14336
+    // S = 8 where S = 4 leaves half of the CUs idle (N = 4096: c = 32, 8 x 32 = 256 CTAs): measured on MI355X (gfx950), 7 interleaved repetitions, `compose_search check-gemm` M = 1 .. 64 x N 4096 x K 4096 / 8192 / 14336
     // (docs/compose-gemm-sweeps.md): M <= 16 S8 beats S4 by 5 - 20 % at K <= 8192 (bf16 M1 K4096 7.4 vs 9.2 us, int8 M1 K8192 7.4 vs 9.1, fp8 M16 K8192 7.9 vs 9.1) and ties at K = 14336 (+-1.5 %); M = 32 only ties (K 4096
     // int8 / fp8 S8 +1.3 % worse) and M = 64 loses (S8 5 - 9 % worse), so S4 stays there; the fitted model alone cannot see the fill effect.
     if best.1 == 4 && m <= 16 && c * 8 <= cus && n % 1024 == 0 && k % 2048 == 0 {
@@ -131,7 +131,7 @@ fn split64(p: (f64, f64, f64, f64), m: u64, n: u64, k: u64, cus: u64) -> u32 {
 }
 
 /// int8 A8W8 GEMM (`gemm_a8w8_i8[_128|_64[_splitk]]`, per-token x per-channel scales; the same rule picks `gemm_a8w8_rowcol_fp8[_128|_64[_splitk]]`): (CTA rows, split-K S). 256 x 256 from 53 % fill of the CUs
-/// (`F256_PERCENT`), else 128 x 128 when that grid fills the CUs, else the 64 x 128 3-slot form with the split `split64` predicts. Same run (node 53) vs the measured best of the whole candidate set: the
+/// (`F256_PERCENT`), else 128 x 128 when that grid fills the CUs, else the 64 x 128 3-slot form with the split `split64` predicts. Same MI355X run vs the measured best of the whole candidate set: the
 /// evidence shapes of docs/compose-gemm-evidence.md and the sweeps behind `F256_PERCENT` / `SPLIT64_*`. (Earlier evidence vs the best aiter i8gemm tile: 4096^3 68.9 vs 112 us, 2048x4096^2 42.3 vs 55.2,
 /// 1024x4096x8192 51.9 vs 50.8, 512x7168x4096 23.6 vs 25.5, 256x7168x4096 20.0 vs 14.0, 128x4096x8192 (S 4) 16.2 vs 17.7, 64x8192^2 (S 4) 19.1 vs 18.9.)
 pub fn i8_gemm_config(m: u64, n: u64, k: u64, cus: u64) -> (u32, u32) {
@@ -163,7 +163,7 @@ pub fn bf16_gemm_config(m: u64, n: u64, k: u64, cus: u64) -> (u32, u32) {
 }
 
 /// MLA decode: (head-parallel form `mla_decode_bf16_hp_p<P>`?, S) of a launch with batch `b`, `h` heads and at most `ctx` context tokens (`u64::MAX` = unknown). The head-parallel form (64 heads per CTA share the KV
-/// tiles) for H >= 64 (H128 B64 ctx 4096 P16 232 us vs 348 us for the per-wave form) and, measured on node 53 / GPU 1 (docs/compose-mla-moe-evidence.md), also for small batches at short context: B <= 16 and ctx <= 4096
+/// tiles) for H >= 64 (H128 B64 ctx 4096 P16 232 us vs 348 us for the per-wave form) and, measured on MI355X (docs/compose-mla-moe-evidence.md), also for small batches at short context: B <= 16 and ctx <= 4096
 /// (H16: ctx 1024 18.0 vs 35.8 us, ctx 2048 23.9 vs 36.1, ctx 4096 29.4 vs 40.4 at B1; B4 / B16 +22 - 107 %; H32 ctx 2048 B1 +50 %, B16 +25 %; H48 B1 +44 %); the per-wave form (`mla_decode_bf16_p<P>`, 16 heads per CTA,
 /// 4 key parts per CTA) otherwise (H16 ctx >= 6144 at B1, every ctx at B64). S = the smallest power of two giving >= 256 CTAs (<= 16): H16 B64 -> 4 (76 us), H128 B64 -> 2.
 pub fn mla_config(b: u64, h: u64, ctx: u64) -> (bool, u32) {
@@ -280,7 +280,7 @@ const MOE_N_TILE: u64 = 128;
 
 /// Fused MoE: block_m (the routing sort's block and the `gemm_moe{1,2}_*` tile rows) of a launch with `m` tokens, `topk`, `experts`, intermediate size `inter` (`u64::MAX` = unknown) on `cus` CUs. 64 (`_bm64` kernels)
 /// when the average rows per expert r = M topk / E is below 128; also in the measured band r <= 192 with at most `MOE_BM64_PAIRS` pairs in total when the 128-row stage-1 grid (E x blocks per expert x ceil(2 I / 128) CTAs)
-/// fits the CUs (r = 128 exactly: half of them); else 128. Measured, stage 1 + stage 2 (docs/compose-mla-moe-evidence.md; node 53 / GPU 1, D 4096 I 256, 7 interleaved repetitions): the 64-row form wins E16 r 128 / 160 / 192
+/// fits the CUs (r = 128 exactly: half of them); else 128. Measured, stage 1 + stage 2 (docs/compose-mla-moe-evidence.md; MI355X, D 4096 I 256, 7 interleaved repetitions): the 64-row form wins E16 r 128 / 160 / 192
 /// (fp8 +24 / +25 / +12 %, bf16 +27 / +25 / +20 %) and E32 r 128 / 160 (fp8 +7.6 / +12.9 %, bf16 +8.6 / +4.4 %); the 128-row form wins E32 r >= 224 and every E64 shape from r = 128 (E64 r 128: fp8 +12.7 %, bf16 +19 %),
 /// E32 r 192 is mixed (pairs 6144 > the cap). With a larger intermediate size the grid of the 128-row form already fills the CUs and the 64-row form LOSES (perf_ab, E16 D2048 I768 M320 / M384 bf16: stage 1 -35 %, hence
 /// the grid test). Earlier (stage 1, silu): M256 D7168 I2048 E64 topk8 fp8 420 -> 381 us (aiter 392), fp8bs 530 -> 417 us (aiter 418); M128 D4096 I1024 E8 topk2 fp8bs 53.8 -> 38.0 us; stage 2 + sum also faster

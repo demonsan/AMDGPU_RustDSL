@@ -8,7 +8,7 @@ docs in Chinese in `docs/op-coverage-design.md` (relative links, `python tools\c
 ## Workflow (Windows host → MI355 node)
 
 - Local repo `<workspace>\AMDGPU_RustDSL_fmha` (cwd of the session is `<workspace>`, use absolute paths).
-- Node runs: `<workspace>\kopt_m.ps1 -Cmd "<bash>" [-Gpus 8] [-Step hh:mm:ss] | select -Skip 4` — it auto-commits, pushes the branch
+- Node runs: `<remote-runner> -Cmd "<bash>"` — it auto-commits, pushes the branch
   as a bundle and runs `<bash>` in a fresh checkout on an MI355 node (a slurm job). Use `export HIP_VISIBLE_DEVICES=5`. Steps over ~10 min move
   to a background job; host CPU references make the attention / MoE hosts slow at big shapes (use `CHECK=2`, smaller shapes, `timeout`).
 - Build: `bash tools/container/cargo.sh build -q --release --bin amdc` → `/tmp/target-kfmha/release/amdc`.

@@ -403,7 +403,7 @@ Kernel `fmha_fwd_hd128_mxfp8_v3_ring2`: experimental, registered, not dispatched
 
 The back end (origin/b4ring) takes ring membership from the units' tile markers, orders after the auto-wait strip and recomputes the waits with the ring tokens. It places 16 DMAs between QK MFMAs per loop body.
 
-**port_gate** (STRESS included). Correctness: ACC16 / ACC64 / DET / STRESS all PASS; ring reuse is what STRESS would catch. Performance, same session as the shipped `_vs128` (node 53, GPU 0):
+**port_gate** (STRESS included). Correctness: ACC16 / ACC64 / DET / STRESS all PASS; ring reuse is what STRESS would catch. Performance, same session as the shipped `_vs128` (MI355X / gfx950):
 
 | shape | `_vs128` (shipped) | ring2, copies at the phase start | ring2 + B5 placement | B5 vs `_vs128` |
 |---|--:|--:|--:|--:|
@@ -416,7 +416,7 @@ The back end (origin/b4ring) takes ring membership from the units' tile markers,
 
 The §4 finding stands in a weaker form: copies landing during the M phase cost its LDS reads more than the earlier issue gains, even when they are woven into the QK MFMAs. The vendor's ring may only pay off together with its register plan (B6b: the K / V fragment rotation) and its M-phase order (§4.8).
 
-**Follow-up: ring2 + the K / V fragment register rotation + the authored M-phase order (B6b), time-boxed.** Same session, node 53 GPU 0, × vendor:
+**Follow-up: ring2 + the K / V fragment register rotation + the authored M-phase order (B6b), time-boxed.** Same MI355X session, × vendor:
 
 | shape | `_vs128` | ring2 + B5 | ring2 + B5 + authored M-phase order (§4.8) |
 |---|--:|--:|--:|
@@ -429,7 +429,7 @@ The §4 finding stands in a weaker form: copies landing during the M phase cost 
 - **The rotation itself** cannot be expressed with `reg_ring`. It means "pairwise separate at any time": the 8 K + 8 V fragments of a matrix phase (V8 each, 64 VGPRs per ring) then never reuse registers, and the allocation fails both with whole-phase rings and with sliding windows of 4.
 - **What is needed:** the vendor's rotation is a hard share per residue class (fragment i in buffer i mod 4) with the classes kept apart. backend-llvm-tail is adding `reg_rotate(name, 4, fragments)` (`RegMark::Rotate`). The ring2 + rotation + authored-order measurement waits for it.
 
-**B6b, measured with `reg_rotate`** (branch `b6-rot`). The V fragments of PV(t) and the K fragments of QK(t + 1) of each matrix phase go into a rotation of 3 register buffers. With 4 buffers the allocation does not fit: peak 263 > 256 live dwords next to our S / O / P layout. Same session, node 53 GPU 0, × vendor:
+**B6b, measured with `reg_rotate`** (branch `b6-rot`). The V fragments of PV(t) and the K fragments of QK(t + 1) of each matrix phase go into a rotation of 3 register buffers. With 4 buffers the allocation does not fit: peak 263 > 256 live dwords next to our S / O / P layout. Same MI355X session, × vendor:
 
 | variant | per-CU | B4H8S2048 | B1H8S8192 | B2H8S2048 |
 |---|--:|--:|--:|--:|

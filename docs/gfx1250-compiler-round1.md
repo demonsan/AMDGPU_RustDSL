@@ -134,16 +134,16 @@ reach parity. **The GEMM stays in mode 0; mode 2 is an MLA option.**
 
 ### VGPR read banks
 
-`amdc vgpr-banks <kernel> | --all-gfx1250` (`amdgpu_codegen::vgpr_banks`) is a static report over the final text with this model:
+`amdc vgpr-banks <kernel> | --all-gfx1250` (`amdgpu_codegen::vgpr_banks`) is an approximate static modulo-bank heuristic over the final text:
 
-- the VGPRs sit in 8 RAMs (register % 8), one read per RAM per cycle;
-- no RAM read for a source in the 4-entry LRU source cache (cleared by EXEC writes, readlane / writelane, cmpx, block starts) or for one
+- partitions VGPRs into 8 modulo buckets (`register % 8`) and penalizes multi-read clustering within one bucket;
+- discounts operands covered by a 4-register recent-read reuse window (reset at block starts, EXEC writes, lane transfers, and `v_cmpx`) or
   written by one of the last 4 VALUs (forwarding);
 - multi-dword operands count per dword, and only the excess over an even spread counts.
 
-The worst kernel has 69 of 1,919 VALU lines with one extra read cycle. The shipped GEMM has 53 of 1,871, all on the WMMA scale operands: two
-single registers in one RAM, at most 1 cycle against a multi-cycle WMMA. The shipped `_ws` has 24 of 1,862. 8-aligned WMMA fragments never
-conflict. Not a lever (sched and kernel-opt measured the same), so a bank-aware allocator is parked.
+The worst kernel has 69 of 1,919 VALU lines with one extra heuristic read cycle. The shipped GEMM has 53 of 1,871, all on the WMMA scale operands: two
+single registers in one bucket, at most 1 cycle against a multi-cycle WMMA. The shipped `_ws` has 24 of 1,862. 8-aligned WMMA fragments never
+conflict. Not a lever (empirical A/B measured no gain), so a bank-aware allocator is parked.
 
 ### VGPR-window grouping (`msbgroup`, opt-in)
 

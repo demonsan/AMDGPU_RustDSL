@@ -20,11 +20,12 @@ certificate: N trusted assumes (a assume_trusted, b tile_trust_periodic, c regio
 bounds-checked, not race-checked (docs/trust-inventory.md): {"global-write-untracked": G, "lds-untracked": L}
 ```
 
-固定这些行为的测试在 [`trust_inventory.rs`](../crates/amdgpu-kernels/tests/trust_inventory.rs)：
+固定这些行为的测试在 [`trust_inventory.rs`](../crates/amdgpu-kernels/tests/trust_inventory.rs) 与 Lean 4 形式化门禁 [`lean_verify.rs`](../crates/amdgpu-kernels/tests/lean_verify.rs)（设计说明见 [`lean-verification.md`](lean-verification.md)）：
 - 无标记的 LDS 竞争被计数而不是静默通过；
 - 所有 workgroup 写同一全局地址被计数；
 - safe-asm 块进入账本；
-- 一个错误的 `assume_trusted` 只被计数、不被当作已证明。
+- 一个错误的 `assume_trusted` 只被计数、不被当作已证明；
+- `amdc lean-verify` 把全部账本项、O1–O4 生命周期轨迹与 `gfx1250` RA 后汇编不动点见证导出为 Lean 4（`v4.35.0`）定理并做内核级核验。
 
 ## 1. 账本里的信任（计入 "trusted assumes"）
 
@@ -208,6 +209,7 @@ bounds-checked, not race-checked (docs/trust-inventory.md): {"global-write-untra
 | 12DWordStore：>8 字节 VMEM store 后 VALU 覆写数据 VGPR（gfx950：SGPR soffset 的 BUF 为 1，其余为 2） | 适用 | `wide_store_data`：2（物理寄存器，`pad_physical_war`） | 已覆盖（统一按 2，保守） |
 | checkDPPHazards：VALU 写 VGPR → DPP 读（2）；VALU 写 EXEC → DPP（5） | 适用 | DPP 读者 `valu_writer_delay`（2）；EXEC 只由 SALU 写 | 已覆盖 / 不适用 |
 | checkPermlaneHazards：VALU 写 VGPR → v_permlane 读（2）；v_cmpx 写 EXEC → permlane（4） | 适用（GFX950） | permlane 读者 `valu_writer_delay`（2）；不生成 v_cmpx | 已覆盖 / 不适用 |
+| hasPkF32InvalidOpSel（LLVM #232016 / #233970）：`AMDGPUAsmParser::validateOpSel` 在 `gfx950` 上禁止 `v_pk_{add,mul}_f32` 带 `op_sel:[0,1]` 及 `v_pk_fma_f32` 在 `src1`/`src2` 带 `op_sel` | 适用（GFX950） | IR/MIR 与 `llvm24.tbl` 只发射默认 `op_sel:[0,0(,0)] op_sel_hi:[1,1(,1)]`；`asm_check::check_gfx950_pk_f32_opsel` 与进程内汇编器 `gfx950_co::enc` 拒绝非法 `op_sel` | 已覆盖（按构造免疫 + 编码器硬拦截） |
 | checkMAIHazards：VALU 写 VGPR → MFMA 读（2；gfx950 scaled MFMA 再 +1） | 适用 | vw（2）；`scaled` +1（硬件确认） | 已覆盖 |
 | checkMAIHazards：XDL 写 → XDL 读 SrcA/B（NumPasses + 3，gfx950 再 +1：8 pass 12、16 pass 20）；SrcC 完全重叠且同 opcode（0） | 适用 | `mfma.latency`（12 / 20）；原位链互锁 | 已覆盖（非链一律满延迟，保守） |
 | checkMAIVALUHazards：XDL 写 VGPR → VALU / VMEM / DS 读（同上公式）；→ VALU 覆写 WAW（同上） | 适用 | ready map（所有读者）；在途目的寄存器 `pad_physical_war` | 已覆盖 |

@@ -1,10 +1,9 @@
 #!/usr/bin/env python3
-"""Static VGPR RAM-bank model of a gfx1250 kernel's hot loop (counts only, so it runs on vendor code objects too).
+"""Approximate static VGPR modulo-bank heuristic for a gfx1250 kernel's hot loop (counts only, so it runs on reference code objects too).
 
-Model (lead / ISA notes): the VGPR file is 8 RAMs, RAM = register % 8; a VALU instruction reading two or more DIFFERENT registers that sit in
-the same RAM and are not in the 4-entry operand source cache pays one extra cycle per extra read of that RAM. The source cache holds the
-last 4 distinct VGPRs read (LRU); v_readlane / v_readfirstlane / v_permlane* and EXEC writes invalidate it. WMMA operands (A / B / C
-tiles) are not modelled. s_set_vgpr_msb moves operands to v256+ (identity only: 256 % 8 = 0, the RAM is unchanged).
+Heuristic model: partitions VGPRs into 8 modulo buckets (`register % 8`) and counts extra reads when a VALU instruction reads two or more
+distinct registers in the same bucket outside a short 4-register recent-read reuse window (reset on lane-transfer ops and EXEC writes). WMMA
+matrix operands (A / B / C tiles) are not modelled. `s_set_vgpr_msb` shifts operands by multiples of 256 (`256 % 8 == 0`, bucket unchanged).
 
 Also counts the scheduling-overhead instructions (s_wait_alu, memory waits, v_nop, s_nop, s_set_vgpr_msb) per loop.
 
