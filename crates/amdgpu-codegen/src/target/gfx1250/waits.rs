@@ -59,6 +59,7 @@ impl RegBits {
 enum Kind {
     Load,
     Store,
+    Async,
     Ds,
     Km,
 }
@@ -87,6 +88,7 @@ fn bit(k: Kind) -> u8 {
         Kind::Store => 2,
         Kind::Ds => 4,
         Kind::Km => 8,
+        Kind::Async => 16,
     }
 }
 
@@ -165,22 +167,19 @@ pub struct Plan {
     pub end: std::collections::HashMap<usize, Vec<String>>,
 }
 
-/// Bound for class `k` among the youngest `n` operations of `q`. Positions beyond the known suffix count as class `k` only when the
-/// unknown older operations can be of no other class (`unk` = exactly `k`): then they are exactly such operations.
+/// Bound for class `k` among the youngest `n` Load/Store operations of `q` (`Kind::Async` is excluded: `SWaitVm` counts only Load/Store).
+/// Positions beyond the known suffix count as class `k` only when the unknown older Load/Store operations can be of no other class (`unk_ls` = exactly `k`).
 fn bound(q: &[Pending], unk: u8, n: usize, k: Kind) -> u32 {
-    if unk == bit(k) && n > q.len() {
-        return (q.iter().filter(|p| p.kind == k).count() + (n - q.len())) as u32;
+    let unk_ls = unk & (bit(Kind::Load) | bit(Kind::Store) | bit(Kind::Ds) | bit(Kind::Km));
+    let q_ls: Vec<&Pending> = q.iter().filter(|p| p.kind != Kind::Async).collect();
+    if unk_ls == bit(k) && n > q_ls.len() {
+        return (q_ls.iter().filter(|p| p.kind == k).count() + (n - q_ls.len())) as u32;
     }
-    let unknown = unk != 0;
-    // Beyond the known suffix (`unknown`: the operations before this block's entry) the kinds are not known: counting them as class `k`
-    // would allow MORE outstanding operations of that class than there are younger ones, i.e. too weak a wait (an older load waited
-    // with a count that included younger stores: the MLA `_wsstd_nowait` loop). The safe bound counts only the known ones: every
-    // operation of class `k` beyond them is older than the target or the target itself.
-    let known = q.len().min(n);
-    let mut c = q[q.len() - known..].iter().filter(|p| p.kind == k).count();
-    // (`AMDC_WAIT_BOUND_OLD`: the old, too weak bound - only for A/B timing, never for code that runs in production)
-    if unknown && n > q.len() && crate::env_flags::get(|f| f.wait_bound_old, || std::env::var_os("AMDC_WAIT_BOUND_OLD").is_some()) {
-        c += n - q.len();
+    let unknown = unk_ls != 0;
+    let known = q_ls.len().min(n);
+    let mut c = q_ls[q_ls.len() - known..].iter().filter(|p| p.kind == k).count();
+    if unknown && n > q_ls.len() && crate::env_flags::get(|f| f.wait_bound_old, || std::env::var_os("AMDC_WAIT_BOUND_OLD").is_some()) {
+        c += n - q_ls.len();
     }
     c as u32
 }
@@ -251,6 +250,9 @@ pub fn plan(m: &MFunction, a: &Alloc) -> Plan {
                             }
                             Space::Lds => Some((true, Kind::Ds, false)),
                         }
+                    } else if matches!(inst.op, MOp::GlobalLoadAsyncLds | MOp::GlobalStoreAsyncLds) {
+                        if xn { srcs = phys_keys(m, a, &e.reads); }
+                        Some((false, Kind::Async, xn))
                     } else {
                         None
                     };
@@ -259,7 +261,7 @@ pub fn plan(m: &MFunction, a: &Alloc) -> Plan {
                 .collect()
         })
         .collect();
-    let all = State { vm_unk: bit(Kind::Load) | bit(Kind::Store), lg_unk: bit(Kind::Ds) | bit(Kind::Km), ..Default::default() };
+    let all = State { vm_unk: bit(Kind::Load) | bit(Kind::Store) | bit(Kind::Async), lg_unk: bit(Kind::Ds) | bit(Kind::Km), ..Default::default() };
     let mut entry: Vec<Option<State>> = vec![None; nb];
     if nb > 0 {
         entry[0] = Some(State::default());
@@ -329,8 +331,9 @@ fn run_block(m: &MFunction, pre: &[Vec<PreWait>], bi: usize, mut st: State, mut 
         if matches!(pw.op, MOp::SWaitVm | MOp::SWaitLgkm | MOp::SWaitCnt) {
             let mut lines = Vec::new();
             if let Some(n) = vm {
-                if st.vm.len() > n || st.vm_unk != 0 {
-                    let k = st.vm.len();
+                let k = st.vm.iter().filter(|p| p.kind != Kind::Async).count();
+                let vm_unk_ls = st.vm_unk & (bit(Kind::Load) | bit(Kind::Store));
+                if k > n || vm_unk_ls != 0 {
                     let l = bound(&st.vm, st.vm_unk, n, Kind::Load).min(LOAD_MAX);
                     let s = bound(&st.vm, st.vm_unk, n, Kind::Store).min(STORE_MAX);
                     if plan.is_some() {
@@ -346,7 +349,7 @@ fn run_block(m: &MFunction, pre: &[Vec<PreWait>], bi: usize, mut st: State, mut 
                     complete(&mut st.vm, Kind::Load, l);
                     complete(&mut st.vm, Kind::Store, s);
                     if n <= k {
-                        st.vm_unk = 0;
+                        st.vm_unk &= !(bit(Kind::Load) | bit(Kind::Store));
                     }
                 }
             }
@@ -409,6 +412,30 @@ fn run_block(m: &MFunction, pre: &[Vec<PreWait>], bi: usize, mut st: State, mut 
                 3 if n == 0 => {
                     st.lg.retain(|p| p.kind != Kind::Km);
                     st.lg_unk &= !bit(Kind::Km);
+                }
+                4 => {
+                    if n == 0 {
+                        for p in st.vm.iter_mut().chain(st.lg.iter_mut()) {
+                            p.xlate = false;
+                        }
+                    } else if !st.lg.iter().any(|p| p.xlate) {
+                        let mut keep = n;
+                        for p in st.vm.iter_mut().rev() {
+                            if p.xlate {
+                                if keep > 0 {
+                                    keep -= 1;
+                                } else {
+                                    p.xlate = false;
+                                }
+                            }
+                        }
+                    }
+                }
+                5 => {
+                    if known(&st.vm, Kind::Async) >= n {
+                        st.vm_unk &= !bit(Kind::Async);
+                    }
+                    complete(&mut st.vm, Kind::Async, n)
                 }
                 _ => {}
             }

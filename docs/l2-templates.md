@@ -342,7 +342,7 @@ Orchestration: which scale format the op uses (E8M0 vs fp32), the fold of scales
 
 **Code today.**
 
-- Primitives (L3): `prims::lane_reduce` (`prims.rs:152`), `wave_reduce` (LDS private scratch, `:163`), `wave_reduce_dpp` (`:240`), `tileop::{row_allreduce16, wave_allreduce, group_allreduce}` (`tileop.rs:103 / 114 / 162`), `group_reduce_dpp` (used by `topk/mod.rs:17 / 43-45`; "the DPP all-reduce, +9…19 % measured against the former LDS exchange for this latency-bound kernel").
+- Primitives (L3): `prims::lane_reduce` (`prims.rs:152`), `wave_reduce` (LDS private scratch, `:163`), `wave_reduce_dpp` (`:240`), `tileop::{row_allreduce16, wave_allreduce, group_allreduce}` (`tileop.rs:103 / 114 / 162`; the wave-size-parametric `wave_allreduce_w` / `group_allreduce_w` take the lane count, 32 on gfx1250: row steps plus one `v_permlane16_swap`, no `v_permlane32_swap`), `group_reduce_dpp` (used by `topk/mod.rs:17 / 43-45`; "the DPP all-reduce, +9…19 % measured against the former LDS exchange for this latency-bound kernel").
 - Wave-per-row kernels: `rows/mod.rs` (`row_kernel` `:96`, `rows_per_wave` `:70`, `group_lanes` `:82`, wrapper `wr` `:56`); quantisation `rows/quant.rs` (`group16_max` `:75`, `quant_kernel` `:100`, `lane_reduce` + `wave_reduce` `:218-232`); the MXFP4 norm+quant (`rows/mxnorm.rs`, cross-wave `RS` tile); `norm/` (RMSNorm + per-token fp8, stage-library composed).
 - Block-level: `sampling/mod.rs:80` (`block_reduce`, LDS wave exchange + reduction ring, `ws` private + `blk` ring tiles), `topk/perrow.rs` (DPP wave scan + 4 wave totals).
 - Gating: `topk/mod.rs` (softmax over experts + top-k), `topk/gate.rs` (`moe_fused_gate`).
@@ -405,6 +405,8 @@ pub struct GatherStream { pub index: IndexSource /*SlotMap | PageTable | Routes*
 
 All three now declare their LDS through tiles (`lds-untracked` = 0): `lds_decl.rs` helpers (`tile_at`, `ring_at`, `private_at`, `owned_at`) and compile-time version counters (`hv` per clear, `rv` per `scan_find`).
 The scan ping-pong versions (`step` / `step + 1`) and the max-clamped neighbour address (`pi = max(prev_i, 0)`) are the same code in all three places.
+
+`DescScan::scan_find_w32` (`templates/select.rs`) is the gfx1250 wave32 form of `scan_find` (16-lane DPP row scan + `v_readlane` tail join, no `row_bcast`; 8 wave totals): the radix select of `topk_per_row_g1250_*` ([`g1250-indexer.md`](g1250-indexer.md) section 1). `scan_find` itself is unchanged (every gfx950 golden hash is the same).
 
 **Users.** `argmax_*`, `sample_*`, `sample_topkp_*`, `topk_per_row_decode / prefill`, `topk_plain`, `moe_sorting_*`, `moe_count / scan / scatter / scatter_ord`.
 

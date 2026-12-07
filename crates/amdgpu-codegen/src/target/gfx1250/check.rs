@@ -23,6 +23,7 @@ use std::collections::BTreeMap;
 enum Ctr {
     Load,
     Store,
+    Async,
     Ds,
     Km,
     X,
@@ -163,6 +164,7 @@ fn ctr_name(c: Ctr) -> &'static str {
     match c {
         Ctr::Load => "s_wait_loadcnt",
         Ctr::Store => "s_wait_storecnt",
+        Ctr::Async => "s_wait_asynccnt",
         Ctr::Ds => "s_wait_dscnt",
         Ctr::Km => "s_wait_kmcnt",
         Ctr::X => "s_wait_xcnt",
@@ -207,7 +209,7 @@ fn wait(st: &mut State, c: Ctr, n: u32) {
     if done.is_empty() {
         return;
     }
-    let also_x_vm = matches!(c, Ctr::Load | Ctr::Store | Ctr::Ds);
+    let also_x_vm = matches!(c, Ctr::Load | Ctr::Store | Ctr::Async | Ctr::Ds);
     for k in done {
         st.items.remove(&k);
         if also_x_vm {
@@ -234,7 +236,7 @@ fn issue(st: &mut State, c: Ctr, at: (usize, usize), class: u8, dst: RegBits, sr
     let max = match c {
         Ctr::VaVdst => 15,
         Ctr::VmVsrc => 7,
-        Ctr::Load | Ctr::Store | Ctr::Ds => 63,
+        Ctr::Load | Ctr::Store | Ctr::Async | Ctr::Ds => 63,
         Ctr::X if class == 0 => 63,
         _ => u32::MAX,
     };
@@ -301,6 +303,7 @@ enum PreKind {
         val_w: u32,
         my_load: Option<Ctr>,
         smem: bool,
+        is_async: bool,
         mem_space: Option<(Space, bool, u8)>,
     },
 }
@@ -321,6 +324,7 @@ fn predecode_mir(m: &MFunction, a: &Alloc, pair_second: Option<&std::collections
                             2 => Some(Ctr::Ds),
                             3 => Some(Ctr::Km),
                             4 => Some(Ctr::X),
+                            5 => Some(Ctr::Async),
                             _ => None,
                         };
                         PreKind::WaitCtr(c, (inst.imm & 0xff) as u32)
@@ -344,7 +348,7 @@ fn predecode_mir(m: &MFunction, a: &Alloc, pair_second: Option<&std::collections
                         } else {
                             false
                         };
-                        let val_w = if second { 0 } else if matches!(inst.op, MOp::VWmmaScaleF32_32x16x128F4 | MOp::VWmmaScaleF32_32x16x128F4Z) { 2 } else { 1 };
+                        let val_w = if second { 0 } else if inst.op.is_wmma_scaled() { 2 } else { 1 };
                         let my_load = if e.smem || e.writes.is_empty() {
                             None
                         } else {
@@ -370,6 +374,7 @@ fn predecode_mir(m: &MFunction, a: &Alloc, pair_second: Option<&std::collections
                             val_w,
                             my_load,
                             smem: e.smem,
+                            is_async: matches!(inst.op, MOp::GlobalLoadAsyncLds | MOp::GlobalStoreAsyncLds),
                             mem_space,
                         }
                     }
@@ -432,14 +437,14 @@ pub fn verify_mode_pairs(m: &MFunction, a: &Alloc, mode0: u8, pair_second: &std:
                     PreKind::SetMode(md) => {
                         st.mode = Some(md);
                     }
-                    PreKind::Op { ref reads, ref writes, ref vsrc, ref vdst, valu, val_class, val_w, my_load, smem, mem_space } => {
+                    PreKind::Op { ref reads, ref writes, ref vsrc, ref vdst, valu, val_class, val_w, my_load, smem, is_async, mem_space } => {
                         if reads.hits(&st.u_rd) || writes.hits(&st.u_wr) {
                             let relaxed = st.mode != Some(0);
                             for (k, v) in &st.items {
                                 let dep = match k.0 {
                                     Ctr::Load | Ctr::Ds => reads.hits(&v.dst) || (writes.hits(&v.dst) && my_load != Some(k.0)),
                                     Ctr::Km => reads.hits(&v.dst) || writes.hits(&v.dst),
-                                    Ctr::Store => false,
+                                    Ctr::Store | Ctr::Async => false,
                                     Ctr::X => writes.hits(&v.src),
                                     Ctr::VaVdst => relaxed && !valu && (reads.hits(&v.dst) || writes.hits(&v.dst) || writes.hits(&v.src)),
                                     Ctr::VmVsrc => relaxed && writes.hits(&v.src),
@@ -484,6 +489,12 @@ pub fn verify_mode_pairs(m: &MFunction, a: &Alloc, mode0: u8, pair_second: &std:
                                     issue(&mut st, Ctr::VmVsrc, at, cls, RegBits::default(), *vsrc, 1);
                                 }
                             }
+                        } else if is_async {
+                            issue(&mut st, Ctr::Async, at, 0, RegBits::default(), *reads, 1);
+                            if xn {
+                                issue(&mut st, Ctr::X, at, 0, RegBits::default(), *reads, 1);
+                            }
+                            issue(&mut st, Ctr::VmVsrc, at, 0, RegBits::default(), *vsrc, 1);
                         } else if valu && (!vdst.is_empty() || !vsrc.is_empty()) {
                             issue(&mut st, Ctr::VaVdst, at, val_class, *vdst, *vsrc, val_w);
                         }
@@ -551,6 +562,7 @@ fn with_plan(m: &MFunction, plan: &super::waits::Plan) -> (MFunction, Vec<Vec<Op
             "s_wait_dscnt" => 2,
             "s_wait_kmcnt" => 3,
             "s_wait_xcnt" => 4,
+            "s_wait_asynccnt" => 5,
             _ => return None,
         };
         Some(MInst::new(MOp::SWaitCtr).imm((c << 8) | n))
@@ -642,7 +654,7 @@ pub fn mode2_plan(m: &MFunction, a: &Alloc, plan: &super::waits::Plan) -> Result
                     PreKind::SetMode(md) => {
                         st.mode = Some(md);
                     }
-                    PreKind::Op { ref reads, ref writes, ref vsrc, ref vdst, valu, val_class, val_w, smem, mem_space, .. } => {
+                    PreKind::Op { ref reads, ref writes, ref vsrc, ref vdst, valu, val_class, val_w, smem, is_async, mem_space, .. } => {
                         let relaxed = st.mode != Some(0);
                         let mut vd = 15u32;
                         let mut vm = 7u32;
@@ -709,6 +721,12 @@ pub fn mode2_plan(m: &MFunction, a: &Alloc, plan: &super::waits::Plan) -> Result
                                     issue(&mut st, Ctr::VmVsrc, at, cls, RegBits::default(), *vsrc, 1);
                                 }
                             }
+                        } else if is_async {
+                            issue(&mut st, Ctr::Async, at, 0, RegBits::default(), *reads, 1);
+                            if xn {
+                                issue(&mut st, Ctr::X, at, 0, RegBits::default(), *reads, 1);
+                            }
+                            issue(&mut st, Ctr::VmVsrc, at, 0, RegBits::default(), *vsrc, 1);
                         } else if valu && (!vdst.is_empty() || !vsrc.is_empty()) {
                             issue(&mut st, Ctr::VaVdst, at, val_class, *vdst, *vsrc, val_w);
                         }
@@ -783,6 +801,7 @@ pub fn verify_planned(m: &MFunction, a: &Alloc, plan: &super::waits::Plan) -> Ve
             "s_wait_dscnt" => 2,
             "s_wait_kmcnt" => 3,
             "s_wait_xcnt" => 4,
+            "s_wait_asynccnt" => 5,
             _ => return None,
         };
         Some(MInst::new(MOp::SWaitCtr).imm((c << 8) | n))

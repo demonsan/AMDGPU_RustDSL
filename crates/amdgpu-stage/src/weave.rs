@@ -24,11 +24,21 @@ pub struct Weaver {
     free: bool,
     /// the recorded phase's register budget (B6a: the scheduler's pressure limit in the phase)
     budget: Budget,
+    /// emit the constants of the units ahead of the weave ([`Weaver::hoist_consts`])
+    hoist: bool,
 }
 
 impl Weaver {
     pub fn new(units: Units) -> Weaver {
-        Weaver { units, order: None, label: String::new(), explicit: false, plan_label: String::new(), interleave: Vec::new(), free: false, budget: Budget::default() }
+        Weaver { units, order: None, label: String::new(), explicit: false, plan_label: String::new(), interleave: Vec::new(), free: false, budget: Budget::default(), hoist: false }
+    }
+    /// Emits the constant definitions (`ConstI32` / `ConstF32` statements at the top of a unit) of ALL units ahead of the first unit, in unit order.
+    /// The expression layer interns constants per function: the unit that is built first defines a value every later-built unit shares, so a
+    /// weave that places a later-built unit before it would read the constant before its definition. Hoisting makes every weave order of such
+    /// units valid (constants are free: they are immediates or one `v_mov`). Off by default: the shipped weaves keep their emission order.
+    pub fn hoist_consts(mut self) -> Weaver {
+        self.hoist = true;
+        self
     }
     /// A plan-only phase name (no region is emitted): the units still get plan entries and unit marks.
     /// Records the phase as `OrderSpec::Free` (docs/w3-b5-b6.md): the emitted order stays the authored one; the back-end Weaver may reorder.
@@ -58,7 +68,7 @@ impl Weaver {
     /// Statement granularity: every unit split into its node groups (`Units::split`); an explicit order is dropped (re-order the
     /// sub-units with `order` / a strategy afterwards).
     pub fn fine(self) -> Weaver {
-        Weaver { units: self.units.split(), order: None, label: self.label, explicit: false, plan_label: self.plan_label, interleave: Vec::new(), free: self.free, budget: self.budget }
+        Weaver { units: self.units.split(), order: None, label: self.label, explicit: false, plan_label: self.plan_label, interleave: Vec::new(), free: self.free, budget: self.budget, hoist: self.hoist }
     }
     /// The units of the weave (strategies read their facts).
     pub fn units(&self) -> &Units {
@@ -171,6 +181,21 @@ impl Weaver {
             }
             ids
         };
+        let mut hoisted: Vec<amdgpu_dsl::Node> = Vec::new();
+        if self.hoist {
+            for u in self.units.v.iter_mut() {
+                let nodes = std::mem::take(&mut u.cap.nodes);
+                for n in nodes {
+                    let is_const = matches!(&n, amdgpu_dsl::Node::S(amdgpu_dsl::Stmt::Let { op: amdgpu_dsl::Op::ConstI32(_) | amdgpu_dsl::Op::ConstF32(_), .. }));
+                    if is_const {
+                        hoisted.push(n);
+                    } else {
+                        u.cap.nodes.push(n);
+                    }
+                }
+            }
+        }
+        b.splice_nodes(hoisted);
         let mut slots: Vec<Option<Unit>> = self.units.v.into_iter().map(Some).collect();
         if !label.is_empty() {
             b.weave_region_begin(&label);

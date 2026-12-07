@@ -219,6 +219,204 @@ pub fn window(line: &str, cur: &mut Msb, exact: bool) -> Result<Vec<String>, Str
     out.push(format!("{indent}{mn} {}{tail}", ops.join(", ")));
     Ok(out)
 }
+
+// ------------------------------------------------------------------------------------------------------------------------------ cross-block liveness (`msblive`)
+
+/// Prefix (after the 4-space indent) of an instruction line the emitter wrote UNWINDOWED (opt-in `msblive`): `live_resolve` windows it.
+pub const RAW: char = '\u{1}';
+/// The marker line where the default convention resets the windows before a block's terminator.
+pub const END: char = '\u{2}';
+
+struct LBlk {
+    label: u32,
+    lines: Vec<String>,
+    succ: Vec<usize>,
+}
+
+fn find_root(p: &mut [usize], mut x: usize) -> usize {
+    while p[x] != x {
+        p[x] = p[p[x]];
+        x = p[x];
+    }
+    x
+}
+
+/// One block windowed from the entry state `entry`: its lines (the END marker kept as the single line `\u{2}`) and the state before the marker.
+fn run_lblk(b: &LBlk, entry: Msb) -> Result<(Vec<String>, Msb), String> {
+    let mut cur = entry;
+    let mut out = Vec::with_capacity(b.lines.len() + 4);
+    let mut at_end = None;
+    for l in &b.lines {
+        if let Some(raw) = l.strip_prefix("    ").and_then(|x| x.strip_prefix(RAW)) {
+            for w in window(raw, &mut cur, false).map_err(|e| format!("block BB{}: {e}", b.label))? {
+                out.push(format!("    {w}"));
+            }
+        } else if l.trim() == END.to_string() {
+            at_end = Some(cur);
+            out.push(END.to_string());
+        } else {
+            out.push(l.clone());
+        }
+    }
+    Ok((out, at_end.unwrap_or(cur)))
+}
+
+fn count_msb(lines: &[String]) -> usize {
+    lines.iter().filter(|l| l.trim().starts_with("s_set_vgpr_msb")).count()
+}
+
+/// Resolves the VGPR windows of the unwindowed block text (`RAW` lines, one `END` marker per non-`s_endpgm` block) over the control-flow graph read
+/// off the text (`BB<n>:` labels, `s_branch` / `s_cbranch_*` targets, the fall-through): the entry state of every block, instead of the
+/// convention "0 at every block start, reset before the terminator". All the edges into one block - and all the edges out of one block - carry
+/// the same state (one class per connected group); a predecessor whose own exit state differs gets one `s_set_vgpr_msb` before its terminator.
+/// The state of a class is the common exit state of its predecessors, else (disagreement) that of its back-edge predecessors (the loop keeps its
+/// windows; the preheader sets them once), else 0. The result is the cheaper (loop-weighted `s_set_vgpr_msb` count) of this and the default
+/// convention, so `msblive` never adds switches. Any assignment is sound by construction (the fix-up at the end of a predecessor).
+pub fn live_resolve(text: &str) -> Result<String, String> {
+    let lines: Vec<&str> = text.lines().collect();
+    let is_label = |l: &str| l.strip_prefix("BB").and_then(|r| r.strip_suffix(':')).map_or(false, |d| !d.is_empty() && d.bytes().all(|c| c.is_ascii_digit()));
+    let starts: Vec<usize> = (0..lines.len()).filter(|&i| is_label(lines[i])).collect();
+    if starts.is_empty() {
+        return Ok(text.to_string());
+    }
+    let mut blks: Vec<LBlk> = Vec::new();
+    for (k, &s) in starts.iter().enumerate() {
+        let e = starts.get(k + 1).copied().unwrap_or(lines.len());
+        let label: u32 = lines[s][2..lines[s].len() - 1].parse().unwrap_or(u32::MAX);
+        blks.push(LBlk { label, lines: lines[s + 1..e].iter().map(|x| x.to_string()).collect(), succ: Vec::new() });
+    }
+    let by_label: std::collections::HashMap<u32, usize> = blks.iter().enumerate().map(|(i, b)| (b.label, i)).collect();
+    let nb = blks.len();
+    for i in 0..nb {
+        let mut succ: Vec<usize> = Vec::new();
+        let mut last: &str = "";
+        for l in &blks[i].lines {
+            let t = l.trim();
+            if t.is_empty() {
+                continue;
+            }
+            last = t;
+            if t.starts_with("s_branch ") || t.starts_with("s_cbranch_") {
+                if let Some(tg) = t.split_whitespace().nth(1).and_then(|x| x.strip_prefix("BB")).and_then(|x| x.parse::<u32>().ok()) {
+                    if let Some(&j) = by_label.get(&tg) {
+                        if !succ.contains(&j) {
+                            succ.push(j);
+                        }
+                    }
+                }
+            }
+        }
+        let falls = !(last.starts_with("s_branch ") || last == "s_endpgm");
+        if falls && i + 1 < nb && !succ.contains(&(i + 1)) {
+            succ.push(i + 1);
+        }
+        blks[i].succ = succ;
+    }
+    // classes: the successors of one block share one entry state
+    let mut par: Vec<usize> = (0..nb).collect();
+    for i in 0..nb {
+        let s = blks[i].succ.clone();
+        for w in s.windows(2) {
+            let (a, b) = (find_root(&mut par, w[0]), find_root(&mut par, w[1]));
+            if a != b {
+                par[a] = b;
+            }
+        }
+    }
+    let root: Vec<usize> = (0..nb).map(|i| find_root(&mut par, i)).collect();
+    let r0 = root[0];
+    // the loop depth of every block (the blocks of a back edge's range)
+    let mut depth = vec![0usize; nb];
+    for i in 0..nb {
+        for &s in &blks[i].succ {
+            if s <= i {
+                for d in depth.iter_mut().take(i + 1).skip(s) {
+                    *d += 1;
+                }
+            }
+        }
+    }
+    let build = |v: &[Option<Msb>]| -> Result<(Vec<String>, Vec<Msb>, usize), String> {
+        let mut out: Vec<String> = Vec::new();
+        let mut exit = vec![Msb::default(); nb];
+        let mut cost = 0usize;
+        for i in 0..nb {
+            let entry = if i == 0 { Msb::default() } else { v[root[i]].unwrap_or_default() };
+            let (ls, x) = run_lblk(&blks[i], entry)?;
+            exit[i] = x;
+            let z = blks[i].succ.first().map(|&s| v[root[s]].unwrap_or_default());
+            let body: Vec<String> = ls
+                .into_iter()
+                .filter_map(|l| {
+                    if l == END.to_string() {
+                        match z {
+                            Some(z) if z != x => Some(format!("    s_set_vgpr_msb {}", if z == Msb::default() { "0".to_string() } else { format!("{:#x}", z.imm()) })),
+                            _ => None,
+                        }
+                    } else {
+                        Some(l)
+                    }
+                })
+                .collect();
+            cost += count_msb(&body) * 8usize.pow(depth[i].min(6) as u32);
+            out.push(format!("BB{}:", blks[i].label));
+            out.extend(body);
+        }
+        Ok((out, exit, cost))
+    };
+    // the default convention: every state 0
+    let zero: Vec<Option<Msb>> = vec![Some(Msb::default()); nb];
+    let (base_out, _, base_cost) = build(&zero)?;
+    // the live assignment: iterate the exit states to a (bounded) fixed point
+    let mut v: Vec<Option<Msb>> = vec![None; nb];
+    v[r0] = Some(Msb::default());
+    let mut class_min: Vec<usize> = vec![usize::MAX; nb];
+    for i in 0..nb {
+        let r = root[i];
+        class_min[r] = class_min[r].min(i);
+    }
+    for _ in 0..16 {
+        let mut exit: Vec<Option<Msb>> = vec![None; nb];
+        for i in 0..nb {
+            let entry = if i == 0 { Some(Msb::default()) } else { v[root[i]] };
+            if let Some(e) = entry {
+                exit[i] = Some(run_lblk(&blks[i], e)?.1);
+            }
+        }
+        let mut next = v.clone();
+        for r in 0..nb {
+            if root[r] != r || r == r0 {
+                continue;
+            }
+            let preds: Vec<usize> = (0..nb).filter(|&p| blks[p].succ.first().map_or(false, |&s| root[s] == r)).collect();
+            let known: Vec<(usize, Msb)> = preds.iter().filter_map(|&p| exit[p].map(|x| (p, x))).collect();
+            if known.is_empty() {
+                continue;
+            }
+            let first = known[0].1;
+            next[r] = Some(if known.iter().all(|k| k.1 == first) {
+                first
+            } else {
+                let back: Vec<Msb> = known.iter().filter(|(p, _)| *p >= class_min[r]).map(|k| k.1).collect();
+                match back.first() {
+                    Some(b) if back.iter().all(|x| x == b) => *b,
+                    _ => Msb::default(),
+                }
+            });
+        }
+        if next == v {
+            break;
+        }
+        v = next;
+    }
+    let v: Vec<Option<Msb>> = v.into_iter().map(|x| Some(x.unwrap_or_default())).collect();
+    let (live_out, _, live_cost) = build(&v)?;
+    let body = if live_cost < base_cost { live_out } else { base_out };
+    let mut res: Vec<String> = lines[..starts[0]].iter().map(|x| x.to_string()).collect();
+    res.extend(body);
+    Ok(res.join("\n") + "\n")
+}
+
 #[cfg(test)]
 mod raw_word_tests {
     /// A raw-encoded instruction naming VGPRs (its disassembly comment) cannot be re-windowed by the compiler's MSB pass: refused (the

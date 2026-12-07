@@ -1033,7 +1033,7 @@ impl<'a> An<'a> {
             Opnd::Var(_) => false,
             Opnd::Val(v) => match self.defs.get(v) {
                 None | Some(Op::WorkitemId) => false,
-                Some(Op::ReadFirstLane(_) | Op::MovS { .. } | Op::KernargI32 { .. } | Op::ConstI32(_) | Op::WorkgroupIdX | Op::WorkgroupIdY | Op::WorkgroupIdZ) => true,
+                Some(Op::ReadFirstLane(_) | Op::ReadLane { .. } | Op::ReadTtmp { .. } | Op::MovS { .. } | Op::KernargI32 { .. } | Op::ConstI32(_) | Op::WorkgroupIdX | Op::WorkgroupIdY | Op::WorkgroupIdZ) => true,
                 Some(Op::MovV { a, .. }) => self.uniform(a, depth + 1),
                 Some(op @ (Op::AddI32(..) | Op::MulI32(..) | Op::ShlI32(..) | Op::LshrI32(..) | Op::AndI32(..) | Op::XorI32(..) | Op::MinI32(..) | Op::Select { .. } | Op::Bin(..) | Op::Tri(..) | Op::CmpLtI32(..) | Op::CmpGeI32(..) | Op::NotI1(..))) => {
                     op.operands().iter().all(|x| self.uniform(x, depth + 1))
@@ -2294,7 +2294,7 @@ impl<'a> An<'a> {
     /// halves of ONE pointer value (a constant, an unrelated register, or the halves of different pointers cannot be traced to a buffer); the tile's footprint is the last row's end,
     /// `(rows - 1) x row stride + row bytes`, from the constant dimension words and the (symbolic) row stride; it is proven inside the extent over every wave, workgroup and loop iteration the
     /// pointer's offset ranges over (the same prover as the global loads: `GV-GLB-PROV`, `GV-GLB-NOEXT`, `GV-GLB-OOB`). Lifted vendor kernels (exact mode) get warnings.
-    fn check_tdm(&mut self, what: &str, g0: &Opnd, g1: &Opnd, store: bool) {
+    fn check_tdm(&mut self, what: &str, g0: &Opnd, g1: &Opnd, g2: Option<&Opnd>, g3: Option<&Opnd>, store: bool) {
         if self.rep.quiet > 0 {
             return;
         }
@@ -2373,6 +2373,7 @@ impl<'a> An<'a> {
             let d1 = self.tdm_dim_ub(&words1[2], &words1[3], t1);
             (d0.map_or(t0, |d| t0.min(d.max(1))), d1.map_or(t1, |d| t1.min(d.max(1))))
         };
+        let gather_mode = self.tdm_const_part(&words0[0]).map(|x| x >> 30).unwrap_or(0);
         let row_bytes = t0 * esz;
         let stride = self.int_of(&words1[5]).scale(Q::int(esz));
         let base = self.av_of(&p);
@@ -2380,6 +2381,35 @@ impl<'a> An<'a> {
             AV::Either(a) => a,
             one => vec![one],
         };
+        if gather_mode != 0 {
+            let (Some(g2), Some(g3)) = (g2, g3) else {
+                fail!("gather descriptor (group 0 bits [31:30] = {gather_mode}) requires index groups g2 and g3")
+            };
+            let idx_words = |g: &Opnd| -> Option<[Opnd; 4]> {
+                match g {
+                    Opnd::Val(v) => match self.defs.get(v) {
+                        Some(Op::RsrcCat { words }) => Some(*words),
+                        _ => None,
+                    },
+                    _ => None,
+                }
+            };
+            let (Some(w2), Some(w3i)) = (idx_words(g2), idx_words(g3)) else {
+                fail!("gather index groups g2 / g3 are not 4-dword RsrcCat tuples: row indices cannot be bounded")
+            };
+            for arm in arms {
+                let AV::Ptr { arg, off } = arm else {
+                    self.check_global(what, &arm, 0, row_bytes, store);
+                    continue;
+                };
+                for idx in w2.iter().chain(w3i.iter()) {
+                    let ri = self.int_of(idx);
+                    let row_off = off.add(&stride.mul(&ri, &self.cx));
+                    self.check_global(what, &AV::Ptr { arg, off: row_off }, 0, row_bytes, store);
+                }
+            }
+            return;
+        }
         for arm in arms {
             let AV::Ptr { arg, off } = arm else {
                 self.check_global(what, &arm, 0, row_bytes, store);
@@ -2923,6 +2953,9 @@ impl<'a> An<'a> {
                 let hi_const = |i: &Itv| i.hi.iter().filter_map(|p| p.floor_const()).min();
                 match o {
                     B::MinU32 if x.nonneg(cx) && y.nonneg(cx) => AV::Int(x.min(&y, cx)),
+                    // an unsigned min with an operand bounded by `h` < 2^31 (a non-negative constant clamp): `0 <= min <= h` whatever the other operand is (as unsigned values, `min <= h`)
+                    B::MinU32 if y.nonneg(cx) && hi_const(&y).map_or(false, |h| (0..1 << 31).contains(&h)) => AV::Int(Itv::range(Poly::int(0), Poly::int(hi_const(&y).unwrap()))),
+                    B::MinU32 if x.nonneg(cx) && hi_const(&x).map_or(false, |h| (0..1 << 31).contains(&h)) => AV::Int(Itv::range(Poly::int(0), Poly::int(hi_const(&x).unwrap()))),
                     B::MaxI32 | B::MaxU32 if !matches!(o, B::MaxU32) || (x.nonneg(cx) && y.nonneg(cx)) => {
                         let mut lo = x.lo.clone();
                         lo.extend(y.lo.iter().cloned());
@@ -2979,7 +3012,7 @@ impl<'a> An<'a> {
                     _ => AV::Int(Itv::top()),
                 }
             }
-            Op::ReadFirstLane(a) => AV::Int(self.int_of(a)),
+            Op::ReadFirstLane(a) | Op::ReadLane { x: a, .. } => AV::Int(self.int_of(a)),
             // (s) descriptor / pointer words: a pointer re-assembled from its own two words is that pointer; a descriptor assembled as
             // [lo(p), hi(p) & 0xffff (| 0), num_records, 0x00020000] is BufferRsrc(p, num_records); anything else has unknown provenance
             Op::PtrCat { lo, hi } => match (self.word_of(lo), self.word_of(hi)) {
@@ -2988,8 +3021,15 @@ impl<'a> An<'a> {
                 (Some((pl, false)), None) if self.masked_hi_of(hi).map_or(false, |ph| self.same_ptr(&pl, &ph)) => self.av_of(&pl),
                 _ => AV::Ptr { arg: None, off: Itv::top() },
             },
-            // a tensor-descriptor group 0 ([count = 1, lds address, global address lo, hi]): not a buffer descriptor; its global base is checked at the tensor operation (check_tdm)
-            Op::RsrcCat { words } if matches!(self.word_root(&words[0]), Opnd::I32(1)) || self.f.kd.iter().any(|(k, v)| k == "g5:tdm_host_descriptor" && *v != 0) => AV::Other,
+            // a tensor-descriptor group 0 ([count = 1 | gather_mode, lds address, global address lo, hi]) or a 4-index gather group (g2 / g3):
+            // not a buffer descriptor; its global base / row indices are checked at the tensor operation (check_tdm)
+            Op::RsrcCat { words }
+                if matches!(self.word_root(&words[0]), Opnd::I32(1) | Opnd::I32(-0x3fff_ffff) | Opnd::I32(-0x7fff_ffff))
+                    || self.f.kd.iter().any(|(k, v)| k == "g5:tdm_host_descriptor" && *v != 0)
+                    || matches!(self.f.stmts().get(self.idx), Some(Stmt::Let { dst, .. }) if self.users.get(dst).map_or(true, |us| us.is_empty()) && self.f.stmts().iter().any(|st| matches!(st, Stmt::TensorLoadToLds { g2: Some(Opnd::Val(x)), .. } | Stmt::TensorStoreFromLds { g2: Some(Opnd::Val(x)), .. } | Stmt::TensorLoadToLds { g3: Some(Opnd::Val(x)), .. } | Stmt::TensorStoreFromLds { g3: Some(Opnd::Val(x)), .. } if x == dst))) =>
+            {
+                AV::Other
+            }
             Op::RsrcCat { words } => match self.rsrc_words(words) {
                 Ok((p, nr)) => match self.av_of(&p) {
                     AV::Ptr { arg, off } => AV::Rsrc { arg, num: Some(self.int_of(&nr)), base: off },
@@ -3201,8 +3241,77 @@ impl<'a> An<'a> {
         }
     }
 
+    /// `ext` as an exact polynomial when every `CeilDiv(inner, k)` is replaced by `(inner + r_i) / k` with `r_i in [0, k - 1]` deduplicated by `(inner, k)`.
+    fn ext_ceil_poly(e: &Ext, cx: &mut Ctx, ceils: &mut Vec<(Poly, i128, Poly)>) -> Option<Poly> {
+        Some(match e {
+            Ext::Const(c) => Poly::int(*c as i128),
+            Ext::Ka(o) => cx.sym_poly(Sym::Ka(*o)),
+            Ext::Grid(a) => cx.sym_poly(Sym::Grid(*a)),
+            Ext::Sym(n) => cx.sym_poly(Sym::Named(n.clone())),
+            Ext::Add(a, b) => Self::ext_ceil_poly(a, cx, ceils)?.add(&Self::ext_ceil_poly(b, cx, ceils)?),
+            Ext::Sub(a, b) => Self::ext_ceil_poly(a, cx, ceils)?.sub(&Self::ext_ceil_poly(b, cx, ceils)?),
+            Ext::Mul(a, b) => Self::ext_ceil_poly(a, cx, ceils)?.mul(&Self::ext_ceil_poly(b, cx, ceils)?)?,
+            Ext::CeilDiv(inner, kk) if *kk > 0 => {
+                let p = Self::ext_ceil_poly(inner, cx, ceils)?;
+                let d = *kk as i128;
+                if let Some((_, _, q)) = ceils.iter().find(|(pi, di, _)| *di == d && *pi == p) {
+                    return Some(q.clone());
+                }
+                let r = Sym::Internal(ceils.len() as u32);
+                cx.lb.insert(r.clone(), 0);
+                cx.ub.insert(r.clone(), *kk - 1);
+                let q = p.add(&Poly::sym(r)).scale(Q::new(1, d));
+                ceils.push((p, d, q.clone()));
+                q
+            }
+            Ext::CeilDiv(..) | Ext::FloorDiv(..) => return None,
+        })
+    }
+
+    /// `o` as an exact polynomial sharing the same `CeilDiv` remainder symbols `ceils` for `(xa + (2^k - 1)) >> k` (`xa >= 0`).
+    fn opnd_ceil_poly(&self, o: &Opnd, cx: &Ctx, ceils: &[(Poly, i128, Poly)], depth: u32) -> Option<Poly> {
+        if depth == 0 {
+            return None;
+        }
+        match o {
+            Opnd::I32(c) => Some(Poly::int(*c as i128)),
+            Opnd::Val(v) => match self.defs.get(v)? {
+                Op::ConstI32(c) => Some(Poly::int(*c as i128)),
+                Op::KernargI32 { offset } => Some(cx.sym_poly(Sym::Ka(*offset))),
+                Op::MovS { a, .. } | Op::MovV { a, .. } | Op::ReadFirstLane(a) | Op::ReadLane { x: a, .. } => self.opnd_ceil_poly(a, cx, ceils, depth - 1),
+                Op::AddI32(a, b) => Some(self.opnd_ceil_poly(a, cx, ceils, depth - 1)?.add(&self.opnd_ceil_poly(b, cx, ceils, depth - 1)?)),
+                Op::MulI32(a, b) => self.opnd_ceil_poly(a, cx, ceils, depth - 1)?.mul(&self.opnd_ceil_poly(b, cx, ceils, depth - 1)?),
+                Op::ShlI32(a, b) => {
+                    let k = self.int_of(b).point_const().filter(|q| q.d == 1 && (0..31).contains(&q.n))?.n;
+                    Some(self.opnd_ceil_poly(a, cx, ceils, depth - 1)?.scale(Q::int(1i128 << k)))
+                }
+                Op::LshrI32(a, b) => {
+                    let k = self.int_of(b).point_const().filter(|q| q.d == 1 && (0..31).contains(&q.n))?.n;
+                    if !self.int_of(a).nonneg(&self.cx) {
+                        return None;
+                    }
+                    let d = 1i128 << k;
+                    let Opnd::Val(va) = a else { return None };
+                    let Op::AddI32(xa, xb) = self.defs.get(va)? else { return None };
+                    for (xi, ci) in [(xa, xb), (xb, xa)] {
+                        if self.int_of(ci).point_const() == Some(Q::int(d - 1)) && self.int_of(xi).nonneg(&self.cx) {
+                            if let Some(pa) = self.opnd_ceil_poly(xi, cx, ceils, depth - 1) {
+                                if let Some((_, _, q)) = ceils.iter().find(|(pi, di, _)| *di == d && *pi == pa) {
+                                    return Some(q.clone());
+                                }
+                            }
+                        }
+                    }
+                    None
+                }
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+
     /// A descriptor must not overstate the allocation it was built from.
-    fn check_descriptor(&mut self, dst: &AV) {
+    fn check_descriptor(&mut self, op: &Op, dst: &AV) {
         if let AV::Rsrc { arg: Some(a), num: Some(n), base } = dst {
             let Some(ext) = self.arg_extent(*a).cloned() else {
                 let m = format!("stmt {}: buffer descriptor over `{}` has no declared extent to check num_records against", self.idx, self.arg_name(*a));
@@ -3212,7 +3321,20 @@ impl<'a> An<'a> {
             let limit = ext_itv(&self.cx, &ext.alloc);
             // a moved base (`ptr_mad`, > 4 GiB tensors): base >= 0 and base + num_records <= the allocation
             let end = base.add(n);
-            let ok = base.nonneg(&self.cx) && end.hi.iter().any(|h| limit.lo.iter().any(|l| self.cx.le(h, l)));
+            let mut ok = base.nonneg(&self.cx) && end.hi.iter().any(|h| limit.lo.iter().any(|l| self.cx.le(h, l)));
+            if !ok && base.nonneg(&self.cx) {
+                if let Op::BufferRsrcDyn { num_records, .. } = op {
+                    let mut cx2 = self.cx.clone();
+                    let mut ceils = Vec::new();
+                    if let Some(lim_p) = Self::ext_ceil_poly(&ext.alloc, &mut cx2, &mut ceils) {
+                        if !ceils.is_empty() {
+                            if let Some(num_p) = self.opnd_ceil_poly(num_records, &cx2, &ceils, 16) {
+                                ok = base.hi.iter().any(|bh| cx2.le(&bh.add(&num_p), &lim_p));
+                            }
+                        }
+                    }
+                }
+            }
             if ok {
                 self.rep.ok("descriptor");
             } else {
@@ -3261,7 +3383,7 @@ impl<'a> An<'a> {
                     // data loaded from memory (a page table, sequence lengths - directly or staged through LDS): a host data contract, listed as trusted;
                     // the rule targets claims about the kernel's own arithmetic
                     op if { let d = format!("{op:?}"); d.starts_with("LoadScalar") || d.starts_with("LoadGlobal") || d.starts_with("BufferLoad") || d.starts_with("LoadLds") } => None,
-                    Op::MovS { a, .. } | Op::MovV { a, .. } | Op::ReadFirstLane(a) | Op::AddK { a, .. } => self.computed_cone_v(a, depth + 1, visiting),
+                    Op::MovS { a, .. } | Op::MovV { a, .. } | Op::ReadFirstLane(a) | Op::ReadLane { x: a, .. } | Op::AddK { a, .. } => self.computed_cone_v(a, depth + 1, visiting),
                     Op::AddI32(a, b) => self.computed_cone_v(a, depth + 1, visiting).or_else(|| self.computed_cone_v(b, depth + 1, visiting)),
                     Op::MulI32(a, b) | Op::ShlI32(a, b) if k(b) => self.computed_cone_v(a, depth + 1, visiting),
                     Op::MulI32(a, b) if k(a) => self.computed_cone_v(b, depth + 1, visiting),
@@ -3659,7 +3781,7 @@ impl<'a> An<'a> {
                     Some(Op::AddI32(a, b) | Op::MulI32(a, b) | Op::ShlI32(a, b) | Op::LshrI32(a, b) | Op::AndI32(a, b) | Op::XorI32(a, b) | Op::MinI32(a, b)) => {
                         self.uniform_opnd(a, depth - 1, visiting) && self.uniform_opnd(b, depth - 1, visiting)
                     }
-                    Some(Op::ReadFirstLane(_) | Op::MovS { .. }) => true,
+                    Some(Op::ReadFirstLane(_) | Op::ReadLane { .. } | Op::ReadTtmp { .. } | Op::MovS { .. }) => true,
                     Some(Op::AddK { a, .. }) => self.uniform_opnd(a, depth - 1, visiting),
                     Some(Op::MovV { a, .. }) => self.uniform_opnd(a, depth - 1, visiting),
                     _ => false,
@@ -3909,7 +4031,7 @@ impl<'a> An<'a> {
                 self.check_op(op);
                 let mut v = self.eval(op);
                 if matches!(op, Op::BufferRsrc { .. } | Op::BufferRsrcDyn { .. }) {
-                    self.check_descriptor(&v);
+                    self.check_descriptor(op, &v);
                 }
                 // an output of a (non-union) workgroup map is a coordinate of a bijection onto the grid: it lies in [0, Grid(axis) - 1] (part of
                 // the map's fact, counted with its reason)
@@ -3951,8 +4073,8 @@ impl<'a> An<'a> {
                 self.tag_stmt = self.idx;
             }
             Stmt::TileEnd | Stmt::Barrier | Stmt::EndLoop | Stmt::Else | Stmt::EndIf => self.tag = None,
-            Stmt::TensorLoadToLds { g0, g1, .. } => self.check_tdm("tensor_load_to_lds", g0, g1, false),
-            Stmt::TensorStoreFromLds { g0, g1, .. } => self.check_tdm("tensor_store_from_lds", g0, g1, true),
+            Stmt::TensorLoadToLds { g0, g1, g2, g3, .. } => self.check_tdm("tensor_load_to_lds", g0, g1, g2.as_ref(), g3.as_ref(), false),
+            Stmt::TensorStoreFromLds { g0, g1, g2, g3, .. } => self.check_tdm("tensor_store_from_lds", g0, g1, g2.as_ref(), g3.as_ref(), true),
             Stmt::StoreU16 { base, byte_off, .. } => {
                 self.record_global_store(base, *byte_off as i128, 2);
                 let b = self.av_of(base);

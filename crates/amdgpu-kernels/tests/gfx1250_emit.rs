@@ -153,3 +153,129 @@ fn all_shipped_gfx1250_kernels_are_in_systematic_sweep() {
         assert!(sweep.contains(&k), "shipped MLA kernel `{k}` is missing from gfx1250_kernel_names()");
     }
 }
+
+fn asm_of(name: &str) -> String {
+    let f = amdgpu_kernels::kernel_by_name(name).unwrap_or_else(|| panic!("{name}: not in the registry"));
+    amdgpu_codegen::compile_target(&f, "gfx1250").unwrap_or_else(|e| panic!("{name}: {e}")).asm
+}
+
+fn has_line(asm: &str, prefix: &str) -> bool {
+    asm.lines().any(|l| l.trim_start().starts_with(prefix))
+}
+
+/// The block-scale converts, the new WMMA atoms and the new memory forms are spelled as the assembler expects.
+#[test]
+fn the_new_gfx1250_instructions_are_spelled_for_the_assembler() {
+    let a = asm_of("probe_g1250_cvt_pk8");
+    for mn in ["v_cvt_scalef32_pk8_fp4_f32 v", "v_cvt_scalef32_pk8_fp4_bf16 v", "v_cvt_scalef32_pk8_fp8_f32 v[", "v_cvt_scalef32_pk8_fp8_bf16 v["] {
+        assert!(has_line(&a, mn), "{mn}\n{a}");
+    }
+    assert!(has_line(&asm_of("probe_g1250_wmma_bf16"), "v_wmma_f32_16x16x32_bf16 v["));
+    let f8f8 = asm_of("probe_g1250_wmma_scale_f8f8");
+    assert!(has_line(&f8f8, "v_wmma_scale_f32_16x16x128_f8f6f4 v[") && !f8f8.contains("matrix_a_fmt") && !f8f8.contains("matrix_b_fmt"), "{f8f8}");
+    // FP8 x FP4, zero accumulator: `0` is the C operand; only B is FP4
+    let f8f4 = asm_of("probe_g1250_wmma_scale_f8f4");
+    assert!(f8f4.lines().any(|l| l.contains("v_wmma_scale_f32_16x16x128_f8f6f4") && l.contains(", 0, v") && l.contains("matrix_b_fmt:MATRIX_FMT_FP4") && !l.contains("matrix_a_fmt")), "{f8f4}");
+    let f4f4 = asm_of("probe_g1250_wmma_scale_f4f4");
+    assert!(f4f4.lines().any(|l| l.contains("v_wmma_scale_f32_16x16x128_f8f6f4") && l.contains("matrix_a_fmt:MATRIX_FMT_FP4") && l.contains("matrix_b_fmt:MATRIX_FMT_FP4")), "{f4f4}");
+    // the scale operands of every scaled form sit below v256 (no MSB window reaches them)
+    for k in ["probe_g1250_wmma_scale_f8f8", "probe_g1250_wmma_scale_f8f4", "probe_g1250_wmma_scale_f4f4"] {
+        for l in asm_of(k).lines().filter(|l| l.trim_start().starts_with("v_wmma_scale")) {
+            let ops: Vec<&str> = l.split(" matrix_").next().unwrap().split(", ").collect();
+            for s in &ops[ops.len() - 2..] {
+                let n: u32 = s.trim().trim_start_matches('v').parse().unwrap_or_else(|_| panic!("{k}: scale operand `{s}`"));
+                assert!(n < 256, "{k}: {l}");
+            }
+        }
+    }
+    let t = asm_of("probe_g1250_gtr16");
+    assert!(has_line(&t, "global_load_tr16_b128 v[") && has_line(&t, "ds_load_tr16_b128 v["), "{t}");
+    let t = asm_of("probe_g1250_gtr4");
+    assert!(has_line(&t, "global_load_tr4_b64 v[") && has_line(&t, "ds_load_tr4_b64 v["), "{t}");
+    let s = asm_of("probe_g1250_store_async");
+    assert!(has_line(&s, "global_store_async_from_lds_b128 v[") && s.contains("s_wait_asynccnt 0x0"), "{s}");
+    let p = asm_of("probe_g1250_bpermute");
+    assert!(has_line(&p, "ds_bpermute_b32 v") && has_line(&p, "ds_permute_b32 v"), "{p}");
+    let at = asm_of("probe_g1250_atomics_f32");
+    assert!(has_line(&at, "global_atomic_add_f32 v[") && has_line(&at, "global_atomic_pk_add_bf16 v["), "{at}");
+}
+
+/// `CachePolicy::NT` (and the scope bits) compile on gfx1250: a non-temporal hint is `th:TH_LOAD_NT` / `th:TH_STORE_NT`, `sc1` the device scope.
+#[test]
+fn cache_hints_have_gfx1250_spellings() {
+    let a = asm_of("probe_g1250_nt");
+    assert!(has_line(&a, "global_load_b32 v1, v[6:7], off th:TH_LOAD_NT"), "{a}");
+    assert!(a.lines().any(|l| l.contains("global_load_b32") && l.ends_with("th:TH_LOAD_NT scope:SCOPE_DEV")), "{a}");
+    assert!(a.lines().any(|l| l.contains("global_store_b32") && l.ends_with("th:TH_STORE_NT")), "{a}");
+    assert!(!a.contains(" nt") && !a.contains(" sc1"), "{a}");
+    // the other gfx950 policy spellings: sc0 -> SCOPE_SE, sc0 + sc1 -> SCOPE_SYS, buffer forms
+    use amdgpu_codegen::target::gfx1250::emit::respell;
+    assert_eq!(respell("global_load_dword v1, v[2:3], off sc0").unwrap(), ["global_load_b32 v1, v[2:3], off scope:SCOPE_SE"]);
+    assert_eq!(respell("global_load_dword v1, v[2:3], off sc0 sc1").unwrap(), ["global_load_b32 v1, v[2:3], off scope:SCOPE_SYS"]);
+    assert_eq!(respell("global_store_dword v[2:3], v1, off nt sc1").unwrap(), ["global_store_b32 v[2:3], v1, off th:TH_STORE_NT scope:SCOPE_DEV"]);
+    assert_eq!(respell("buffer_load_dword v1, v2, s[4:7], 0 offen nt").unwrap(), ["buffer_load_b32 v1, v2, s[4:7], null offen th:TH_LOAD_NT"]);
+    assert!(respell("global_load_dword v1, v[2:3], off lds").is_err());
+}
+
+/// The opt-in clause token groups back-to-back loads of one kind (2..=16) and nothing else; kernels without it are unchanged.
+#[test]
+fn clauses_are_opt_in_and_group_runs_of_one_kind() {
+    let a = asm_of("probe_g1250_clause");
+    assert!(a.contains("s_clause 0x7\n    global_load_b32") && a.contains("s_clause 0x3\n    ds_load_b32"), "{a}");
+    assert_eq!(a.matches("s_clause").count(), 2, "{a}");
+    for k in ["probe_g1250_add", "probe_g1250_wmma_fp8", "probe_g1250_tdm"] {
+        assert!(!asm_of(k).contains("s_clause"), "{k}");
+    }
+    // the `clause` lowering token does the same as the kernel-descriptor entry
+    let mut f = amdgpu_kernels::kernel_by_name("probe_g1250_clause").unwrap();
+    f.kd.retain(|(k, _)| k != "clause");
+    f.lower_opts.push("clause".into());
+    assert_eq!(amdgpu_codegen::compile_target(&f, "gfx1250").unwrap().asm, a);
+    // the same kernel without the token has no clause
+    let mut f = amdgpu_kernels::kernel_by_name("probe_g1250_clause").unwrap();
+    f.kd.retain(|(k, _)| k != "clause");
+    assert!(!amdgpu_codegen::compile_target(&f, "gfx1250").unwrap().asm.contains("s_clause"));
+    // the pass itself: runs of 2..=16, longer runs cut (never a lone load behind), other kinds / waits / stores end a run, loads of different kinds do not mix
+    use amdgpu_codegen::target::gfx1250::emit::clause_form;
+    let ld = |n: usize, mn: &str| (0..n).map(|k| format!("    {mn} v{k}, v[40:41], off offset:{}\n", 4 * k)).collect::<String>();
+    assert_eq!(clause_form(&ld(1, "global_load_b32")), ld(1, "global_load_b32"));
+    assert_eq!(clause_form(&ld(2, "global_load_b32")), format!("    s_clause 0x1\n{}", ld(2, "global_load_b32")));
+    assert_eq!(clause_form(&ld(16, "global_load_b32")), format!("    s_clause 0xf\n{}", ld(16, "global_load_b32")));
+    let seventeen = clause_form(&ld(17, "global_load_b32"));
+    assert!(seventeen.starts_with("    s_clause 0xe\n") && seventeen.contains("    s_clause 0x1\n") && seventeen.matches("s_clause").count() == 2, "{seventeen}");
+    let thirty_three = clause_form(&ld(33, "global_load_b32"));
+    // (16 + 15 + 2: no clause of a single load, no run left over)
+    let heads: Vec<&str> = thirty_three.lines().filter(|l| l.contains("s_clause")).map(|l| l.trim()).collect();
+    assert_eq!(heads, ["s_clause 0xf", "s_clause 0xe", "s_clause 0x1"], "{thirty_three}");
+    assert_eq!(thirty_three.lines().filter(|l| l.contains("global_load_b32")).count(), 33);
+    let mixed = format!("{}{}    s_wait_loadcnt 0x0\n{}    global_store_b32 v[2:3], v1, off\n{}", ld(2, "global_load_b32"), ld(2, "ds_load_b32"), ld(3, "global_load_b32"), ld(2, "global_load_async_to_lds_b128"));
+    let c = clause_form(&mixed);
+    assert_eq!(c.matches("s_clause").count(), 3, "{c}");
+    assert!(!c.contains("s_clause 0x1\n    global_load_async") && !c.contains("s_clause 0x1\n    global_store"), "{c}");
+}
+
+/// Wave32 reductions: no `v_permlane32_swap` (a wave32 has two rows), one `v_permlane_xor_b32` (mask 16, group 32) per 32-lane group reduction and no `ds_bpermute` / lane-id select.
+#[test]
+fn wave32_reductions_use_row_steps_and_one_permlane_xor() {
+    let a = asm_of("probe_g1250_wave32_reduce");
+    assert!(!a.contains("permlane32") && !a.contains("ds_bpermute"), "{a}");
+    assert_eq!(a.lines().filter(|l| l.trim_start().starts_with("v_permlane_xor_b32") && l.contains(", 16, 32")).count(), 2, "{a}");
+    assert!(a.contains("quad_perm:[1,0,3,2]") && a.contains("row_ror:8") && a.contains("row_half_mirror"), "{a}");
+}
+
+/// The back-end Weaver weaves stages without a matrix op: the fillers go in behind the skeleton's loads (and not before: the unwoven build keeps
+/// the loads back to back).
+#[test]
+fn bweave_composes_stages_without_matrix_ops() {
+    let load_gaps = |weave: bool| -> usize {
+        let f = amdgpu_kernels::probes::g1250::probe_g1250_bweave_nonmatrix_with("probe_g1250_bweave_nonmatrix", weave);
+        let asm = amdgpu_codegen::compile_target(&f, "gfx1250").unwrap().asm;
+        let body: Vec<&str> = asm.lines().map(|l| l.trim()).filter(|l| l.starts_with("v_") || l.starts_with("global_load")).collect();
+        let loads: Vec<usize> = body.iter().enumerate().filter(|(_, l)| l.starts_with("global_load_b128")).map(|(k, _)| k).collect();
+        assert_eq!(loads.len(), 4, "{asm}");
+        // VALU math instructions (v_mul_f32 / v_add_f32) between the first and the last load
+        body[loads[0]..loads[3]].iter().filter(|l| l.starts_with("v_mul_f32") || l.starts_with("v_add_f32")).count()
+    };
+    assert_eq!(load_gaps(false), 0, "unwoven: the loads are adjacent");
+    assert!(load_gaps(true) >= 6, "woven: the filler math sits between the loads");
+}

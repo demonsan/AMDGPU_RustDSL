@@ -18,6 +18,10 @@ use amdgpu_tile::{ev, Shared, SlotIdx};
 const T: i32 = 1024;
 
 pub fn by_name(name: &str) -> Option<Function> {
+    // the gfx1250 wave32 greedy sampler (docs/g1250-indexer.md): `argmax_bf16_g1250_v<V>`
+    if name.contains("_g1250_") {
+        return crate::topk::g1250::argmax_by_name(name);
+    }
     let (rest, sample, filtered) = if let Some(r) = name.strip_prefix("sample_topkp_bf16_v") {
         (r, true, true)
     } else if let Some(r) = name.strip_prefix("sample_bf16_v") {

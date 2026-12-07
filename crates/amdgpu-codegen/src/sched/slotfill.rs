@@ -81,7 +81,8 @@ pub fn peak_live(m: &MFunction, insts: &[MInst], order: &[usize], live_out: &std
 }
 
 fn is_matrix(op: MOp) -> bool {
-    crate::agpr::is_mfma(op) || op == MOp::VSmfmac16x16x128Fp8
+    // (gfx1250: the WMMAs - every op of the matrix pipe, whichever kind - are the matrix ops)
+    crate::agpr::is_mfma(op) || op == MOp::VSmfmac16x16x128Fp8 || (crate::target::cur().name == "gfx1250" && crate::op_attrs::attrs(op).cost.pipe == super::model::Pipe::Mfma)
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]

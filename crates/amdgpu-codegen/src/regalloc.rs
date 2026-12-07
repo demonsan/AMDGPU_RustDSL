@@ -170,7 +170,7 @@ fn low_window_values(m: &MFunction) -> std::collections::HashSet<VReg> {
     };
     for b in &m.blocks {
         for i in &b.insts {
-            if matches!(i.op, MOp::VWmmaScaleF32_32x16x128F4 | MOp::VWmmaScaleF32_32x16x128F4Z) {
+            if i.op.is_wmma_scaled() {
                 let regs: Vec<VReg> = i.srcs.iter().filter_map(|x| if let Src::Reg(r) = x { Some(*r) } else { None }).collect();
                 for r in regs.iter().rev().take(2) {
                     s.insert(root(*r));
@@ -420,7 +420,7 @@ fn allocate_policy_once(m: &MFunction, policy: Policy) -> Result<Alloc, String> 
     // it: a load written into them sooner would need an `s_wait_alu va_vdst` drain of the matrix pipe
     let hold_n: usize = std::env::var("AMDC_WMMA_HOLD").ok().and_then(|v| v.parse().ok()).unwrap_or(m.reg_hints.wmma_hold as usize);
     if hold_n > 0 && matches!(policy, Policy::TwoPhase) {
-        let is_mm = |op: MOp| matches!(op, MOp::VWmmaScaleF32_32x16x128F4 | MOp::VWmmaScaleF32_32x16x128F4Z);
+        let is_mm = |op: MOp| op.is_wmma();
         let mm_blocks: Vec<Vec<usize>> = m
             .blocks
             .iter()
@@ -468,7 +468,7 @@ fn allocate_policy_once(m: &MFunction, policy: Policy) -> Result<Alloc, String> 
                     }
                 }
                 for (si, s) in b.insts[ii].srcs.iter().enumerate() {
-                    if si == 2 && b.insts[ii].op == MOp::VWmmaScaleF32_32x16x128F4 {
+                    if si == 2 && b.insts[ii].op.is_wmma_acc() {
                         continue; // accumulator (src2 == dst) is already live across the loop
                     }
                     if let Src::Reg(r) = s {
@@ -496,7 +496,7 @@ fn allocate_policy_once(m: &MFunction, policy: Policy) -> Result<Alloc, String> 
     if let Some(k) = std::env::var("AMDC_WMMA_SRC_HOLD").ok().and_then(|v| v.parse::<usize>().ok()).filter(|_| matches!(policy, Policy::TwoPhase)) {
         for (bi, b) in m.blocks.iter().enumerate() {
             for (ii, i) in b.insts.iter().enumerate() {
-                if !matches!(i.op, MOp::VWmmaScaleF32_32x16x128F4 | MOp::VWmmaScaleF32_32x16x128F4Z) {
+                if !i.op.is_wmma() {
                     continue;
                 }
                 let at = idx_of[bi][ii];

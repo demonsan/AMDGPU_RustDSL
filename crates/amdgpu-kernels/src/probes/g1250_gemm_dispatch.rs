@@ -154,7 +154,12 @@ fn pick_aiter(
     let tiles = tx * ty;
     let grid4 = tx % 4 == 0 && ty % 4 == 0;
     if grid4 && k % 1024 == 0 && k >= 2048 {
-        if tiles == 256 && k >= 3072 {
+        // 257 .. 512 tiles (two waves of workgroups): the non-persistent 1-tile `vloop` beats every other kernel of the table on the BpreShuffle layout when the persistent kernel does not apply (`256 % tx != 0`:
+        // `4096x7168` = 28 x 16 tiles, 224 persistent workgroups would idle 32 CUs) and from `K >= 5120` also where it does (MI450 `e08`, hipGraph cold, us 1-tile `vloop` / persistent / old `M4_BF16_BNAT` / aiter ASM, bit-exact:
+        // `4096x7168x7168` 38.9 / 40.4 / 50.4 / 40.0 (1.03x), `4096x8192x7168` 39.0 / 44.4 / 52.0 / 44.2 (1.13x), `2048x14336x7168` 39.1 / 41.5 / 50.8 / 40.4 (1.03x), `3072x7168x7168` 36.6 / - / 46.3 / 32.4 (0.89x),
+        // `4096x7168x3072` 20.0 / - / 29.0 / 22.0 (1.10x), `4096x7168x4096` 25.5 / - / 34.5 / 25.6 (1.00x); at `K = 4096` the persistent kernel is 4 % faster where it applies)
+        let one_tile_2w = mode == 6 && tiles > 256 && tiles <= 512 && k >= 3072 && (k >= 5120 || !(256 % tx == 0 && (256 / tx) % 4 == 0 && ty % (256 / tx) == 0));
+        if (tiles == 256 && k >= 3072) || one_tile_2w {
             // 1 tile per WGP (`4096^3`, `2048x8192`, `8192x2048`): non-persistent 1-tile `vloop` eliminates the carried dummy next-tile TDM loads (`12.49` vs vendor B `12.71 us` at `4096^3`)
             return Some(F4Choice { kernel: k_1t, block: (256, 256, 128), cluster: Some((4, 4)), persistent: false, out_bf16: true, b_preshuffle: mode, scale_shuffle: true });
         }
@@ -322,6 +327,13 @@ mod tests {
         assert_eq!(choose_bf16_ab_shuffled(2048, 2048, 8192).unwrap().kernel, T128_BF16_AB);
         assert_eq!(choose_bf16_aiter_b_shuffled(2048, 2048, 8192).unwrap().kernel, T128_BF16_BNAT);
         assert_eq!(choose_bf16_ab_shuffled(16384, 16384, 1536).unwrap().kernel, M4_BF16_AB);
+        // 257 .. 512 tiles on BpreShuffle: the 1-tile `vloop` (silicon: pick_aiter) where the persistent grid does not apply, or `K >= 5120`; the persistent kernel at `K = 4096` where it applies
+        for (m, n, k) in [(4096, 7168, 7168), (4096, 8192, 7168), (2048, 14336, 7168), (3072, 7168, 7168), (4096, 7168, 3072), (4096, 7168, 4096)] {
+            let c = choose_bf16_aiter_b_shuffled(m, n, k).unwrap();
+            assert_eq!((c.kernel, c.persistent, c.cluster, c.b_preshuffle), (M4_BF16_BNAT_1T, false, Some((4, 4)), 6), "{m}x{n}x{k}");
+        }
+        assert_eq!(choose_bf16_aiter_b_shuffled(4096, 8192, 4096).unwrap().kernel, PCC_BF16_BNAT_RASTC_S4);
+        assert_eq!(choose_bf16_ab_shuffled(4096, 7168, 7168).unwrap().kernel, M4_BF16_AB);   // (the ABpreShuffle table is unchanged: no silicon run of the 1-tile form there)
         assert_eq!(choose_bf16_aiter_b_shuffled(16384, 16384, 1536).unwrap().kernel, M4_BF16_BNAT);
         let c512 = choose_bf16_aiter_b_shuffled(16384, 16384, 512).unwrap();
         assert_eq!((c512.kernel, c512.persistent), (M4_BF16_BNAT, false));

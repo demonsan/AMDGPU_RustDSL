@@ -1121,3 +1121,418 @@ pub fn probe_g1250_ldstop(variant: u32) -> Function {
     }
     b.finish()
 }
+
+// ---- gfx1250 block-scale converts, new WMMA atoms, transposing loads, permutes, cache hints, f32 atomics, clauses, wave32 reductions ----
+
+/// `base + tid * bytes` (a per-lane pointer into a kernarg buffer).
+fn lane_ptr(b: &mut FnBuilder, kernarg: u32, tid: ValueId, bytes: i32) -> ValueId {
+    let p = b.let_(Op::KernargPtr { offset: kernarg });
+    let off = b.let_(Op::MulI32(Opnd::Val(tid), Opnd::I32(bytes)));
+    b.let_(Op::PtrAdd { base: Opnd::Val(p), byte_off: Opnd::Val(off) })
+}
+
+/// The block-scale converts of eight values (`v_cvt_scalef32_pk8_{fp4_f32, fp4_bf16, fp8_f32, fp8_bf16}`): lane l converts its eight f32
+/// `src[8 l ..]` (and the same values packed to bf16) with the f32 factor `scale` (a kernarg); `out0[l]` = the FP4 dword of the f32 form,
+/// `out1[l]` that of the bf16 form, `out2[2 l ..]` / `out3[2 l ..]` the FP8 pair of dwords. Kernargs: src @0, out0..out3 @8..@32, scale @40.
+pub fn probe_g1250_cvt_pk8() -> Function {
+    let mut b = FnBuilder::new("probe_g1250_cvt_pk8", 32);
+    b.arg("src", DType::Ptr, 0, 8);
+    for (k, n) in ["out0", "out1", "out2", "out3"].iter().enumerate() {
+        b.arg(n, DType::Ptr, 8 + 8 * k as u32, 8);
+    }
+    b.arg("scale", DType::F32, 40, 4);
+    b.arg_tensor("src", Ext::c(32 * 32));
+    b.arg_tensor("out0", Ext::c(32 * 4));
+    b.arg_tensor("out1", Ext::c(32 * 4));
+    b.arg_tensor("out2", Ext::c(32 * 8));
+    b.arg_tensor("out3", Ext::c(32 * 8));
+    let tid = b.let_(Op::WorkitemId);
+    let ps = lane_ptr(&mut b, 0, tid, 32);
+    let scale = b.let_(Op::KernargF32 { offset: 40 });
+    let lo = b.load_global(ps, 0, MemTy::B128);
+    let hi = b.load_global(ps, 16, MemTy::B128);
+    let mut xs = Vec::new();
+    for f in [lo, hi] {
+        for i in 0..4u8 {
+            let d = b.frag_slice(Opnd::Val(f), i, 1);
+            xs.push(b.bitcast_f32(d));
+        }
+    }
+    let packs: Vec<ValueId> = xs.chunks(2).map(|p| b.cvt_pk_bf16_f32(p[0], p[1])).collect();
+    let r0 = b.cvt_scale_pk8_fp4_f32(&xs, scale);
+    let r1 = b.cvt_scale_pk8_fp4_bf16(&packs, scale);
+    let r2 = b.cvt_scale_pk8_fp8_f32(&xs, scale);
+    let r3 = b.cvt_scale_pk8_fp8_bf16(&packs, scale);
+    let q0 = lane_ptr(&mut b, 8, tid, 4);
+    let q1 = lane_ptr(&mut b, 16, tid, 4);
+    let q2 = lane_ptr(&mut b, 24, tid, 8);
+    let q3 = lane_ptr(&mut b, 32, tid, 8);
+    b.store_global(q0, 0, r0, MemTy::B32, false);
+    b.store_global(q1, 0, r1, MemTy::B32, false);
+    b.store_global(q2, 0, r2, MemTy::B64, false);
+    b.store_global(q3, 0, r3, MemTy::B64, false);
+    b.finish()
+}
+
+/// `v_wmma_f32_16x16x32_bf16` with an accumulator (operands per lane as `probe_g1250_wmma_fp8`).
+pub fn probe_g1250_wmma_bf16() -> Function {
+    probe_g1250_wmma_with("probe_g1250_wmma_bf16", amdgpu_dsl::WmmaKind::Bf16_16x16x32, true)
+}
+
+/// `v_wmma_scale_f32_16x16x128_f8f6f4`, FP8 x FP8, with an accumulator.
+pub fn probe_g1250_wmma_scale_f8f8() -> Function {
+    probe_g1250_wmma_with("probe_g1250_wmma_scale_f8f8", amdgpu_dsl::WmmaKind::ScaleF8F8_16x16x128, true)
+}
+
+/// `v_wmma_scale_f32_16x16x128_f8f6f4`, FP8 A x FP4 B (`matrix_b_fmt:MATRIX_FMT_FP4`), zero accumulator.
+pub fn probe_g1250_wmma_scale_f8f4() -> Function {
+    probe_g1250_wmma_with("probe_g1250_wmma_scale_f8f4", amdgpu_dsl::WmmaKind::ScaleF8F4_16x16x128, false)
+}
+
+/// `v_wmma_scale_f32_16x16x128_f8f6f4`, FP4 x FP4 (`matrix_a_fmt` / `matrix_b_fmt` FP4), with an accumulator.
+pub fn probe_g1250_wmma_scale_f4f4() -> Function {
+    probe_g1250_wmma_with("probe_g1250_wmma_scale_f4f4", amdgpu_dsl::WmmaKind::ScaleF4F4_16x16x128, true)
+}
+
+/// The lane permutes through the LDS crossbar on a wave32: `out0[l] = in[(l + 1) % 32]` (`ds_bpermute_b32`: lane l reads lane l + 1) and
+/// `out1[(l + 1) % 32] = in[l]` (`ds_permute_b32`: lane l writes lane l + 1). Kernargs: in @0, out0 @8, out1 @16.
+pub fn probe_g1250_bpermute() -> Function {
+    let mut b = FnBuilder::new("probe_g1250_bpermute", 32);
+    b.arg("src", DType::Ptr, 0, 8);
+    b.arg("out0", DType::Ptr, 8, 8);
+    b.arg("out1", DType::Ptr, 16, 8);
+    b.arg_tensor("src", Ext::c(32 * 4));
+    b.arg_tensor("out0", Ext::c(32 * 4));
+    b.arg_tensor("out1", Ext::c(32 * 4));
+    let tid = b.let_(Op::WorkitemId);
+    let ps = lane_ptr(&mut b, 0, tid, 4);
+    let x = b.load_global(ps, 0, MemTy::B32);
+    let next = b.add_i32(tid, Opnd::I32(1));
+    let next = b.let_(Op::AndI32(Opnd::Val(next), Opnd::I32(31)));
+    let addr = b.let_(Op::ShlI32(Opnd::Val(next), Opnd::I32(2)));
+    let r0 = b.bpermute(addr, x);
+    let r1 = b.permute(addr, x);
+    let q0 = lane_ptr(&mut b, 8, tid, 4);
+    let q1 = lane_ptr(&mut b, 16, tid, 4);
+    b.store_global(q0, 0, r0, MemTy::B32, false);
+    b.store_global(q1, 0, r1, MemTy::B32, false);
+    b.finish()
+}
+
+/// `global_load_tr16_b128` against `ds_load_tr16_b128` on the same 16 x 32-byte tile: lane l addresses row l % 16, half l / 16 (16 bytes at
+/// 32 (l % 16) + 16 (l / 16)) of `src` through the transposing global load and through LDS (the tile copied there first); out[4 l ..] = the
+/// global result, out[128 + 4 l ..] = the LDS one. Kernargs: src @0, out @8.
+pub fn probe_g1250_gtr16() -> Function {
+    let mut b = FnBuilder::new("probe_g1250_gtr16", 32);
+    b.arg("src", DType::Ptr, 0, 8);
+    b.arg("out", DType::Ptr, 8, 8);
+    b.arg_tensor("src", Ext::c(512));
+    b.arg_tensor("out", Ext::c(256 * 4));
+    b.lds(512);
+    let ps = b.let_(Op::KernargPtr { offset: 0 });
+    let po = b.let_(Op::KernargPtr { offset: 8 });
+    let tid = b.let_(Op::WorkitemId);
+    // the tile into LDS: lane l copies bytes 16 l .. 16 l + 15
+    let o16 = b.let_(Op::ShlI32(Opnd::Val(tid), Opnd::I32(4)));
+    let q16 = b.let_(Op::PtrAdd { base: Opnd::Val(ps), byte_off: Opnd::Val(o16) });
+    let v = b.load_global(q16, 0, MemTy::B128);
+    b.store_lds(o16, v, MemTy::B128, false);
+    b.wait_lds(0);
+    b.barrier();
+    let row = b.let_(Op::AndI32(Opnd::Val(tid), Opnd::I32(15)));
+    let half = b.let_(Op::LshrI32(Opnd::Val(tid), Opnd::I32(4)));
+    let ra = b.let_(Op::ShlI32(Opnd::Val(row), Opnd::I32(5)));
+    let ha = b.let_(Op::ShlI32(Opnd::Val(half), Opnd::I32(4)));
+    let addr = b.add_i32(ra, ha);
+    let qg = b.let_(Op::PtrAdd { base: Opnd::Val(ps), byte_off: Opnd::Val(addr) });
+    let g = b.load_global(qg, 0, MemTy::Tr16B128);
+    let l = b.load_lds_tr16_b128(addr);
+    for (k, x) in [(0u32, g), (512u32, l)] {
+        let q = b.let_(Op::PtrAdd { base: Opnd::Val(po), byte_off: Opnd::Val(o16) });
+        b.store_global(q, k, x, MemTy::B128, false);
+    }
+    b.finish()
+}
+
+/// `global_load_tr4_b64` against `ds_load_tr4_b64` on the same 16 x 16-byte tile (as `probe_g1250_gtr8`): every lane l addresses row l % 16,
+/// half l / 16 (8 bytes at 16 (l % 16) + 8 (l / 16)) of `src`; out[2 l ..] = the global result, out[64 + 2 l ..] = the LDS one. Kernargs: src @0, out @8.
+pub fn probe_g1250_gtr4() -> Function {
+    let mut b = FnBuilder::new("probe_g1250_gtr4", 32);
+    b.arg("src", DType::Ptr, 0, 8);
+    b.arg("out", DType::Ptr, 8, 8);
+    b.arg_tensor("src", Ext::c(256));
+    b.arg_tensor("out", Ext::c(128 * 4));
+    b.lds(256);
+    let ps = b.let_(Op::KernargPtr { offset: 0 });
+    let po = b.let_(Op::KernargPtr { offset: 8 });
+    let tid = b.let_(Op::WorkitemId);
+    let o8 = b.let_(Op::ShlI32(Opnd::Val(tid), Opnd::I32(3)));
+    let q8 = b.let_(Op::PtrAdd { base: Opnd::Val(ps), byte_off: Opnd::Val(o8) });
+    let v = b.load_global(q8, 0, MemTy::B64);
+    b.store_lds(o8, v, MemTy::B64, false);
+    b.wait_lds(0);
+    b.barrier();
+    let row = b.let_(Op::AndI32(Opnd::Val(tid), Opnd::I32(15)));
+    let half = b.let_(Op::LshrI32(Opnd::Val(tid), Opnd::I32(4)));
+    let ra = b.let_(Op::ShlI32(Opnd::Val(row), Opnd::I32(4)));
+    let ha = b.let_(Op::ShlI32(Opnd::Val(half), Opnd::I32(3)));
+    let addr = b.add_i32(ra, ha);
+    let qg = b.let_(Op::PtrAdd { base: Opnd::Val(ps), byte_off: Opnd::Val(addr) });
+    let g = b.load_global(qg, 0, MemTy::Tr4B64);
+    let l = b.load_lds_tr4_b64(addr);
+    for (k, x) in [(0u32, g), (256u32, l)] {
+        let q = b.let_(Op::PtrAdd { base: Opnd::Val(po), byte_off: Opnd::Val(o8) });
+        b.store_global(q, k, x, MemTy::B64, false);
+    }
+    b.finish()
+}
+
+/// The asynchronous LDS -> global copy (`global_store_async_from_lds_b128`): each lane writes a 16-byte value to LDS, copies it from LDS to
+/// `out[4 l ..]` asynchronously and waits for the async counter. 32 work-items. Kernargs: src @0, out @8.
+pub fn probe_g1250_store_async() -> Function {
+    let mut b = FnBuilder::new("probe_g1250_store_async", 32);
+    b.arg("src", DType::Ptr, 0, 8);
+    b.arg("out", DType::Ptr, 8, 8);
+    b.arg_tensor("src", Ext::c(32 * 16));
+    b.arg_tensor("out", Ext::c(32 * 16));
+    b.lds(512);
+    let tid = b.let_(Op::WorkitemId);
+    let o16 = b.let_(Op::ShlI32(Opnd::Val(tid), Opnd::I32(4)));
+    let ps = lane_ptr(&mut b, 0, tid, 16);
+    let v = b.load_global(ps, 0, MemTy::B128);
+    b.store_lds(o16, v, MemTy::B128, false);
+    b.wait_lds(0);
+    b.barrier();
+    let po = lane_ptr(&mut b, 8, tid, 16);
+    b.store_async_lds_b128(o16, po, 0);
+    b.wait_counter(amdgpu_dsl::WaitCtr::Async, 0);
+    b.finish()
+}
+
+/// Cache hints: `out[i] = a[i] + b[i]` with a non-temporal load of `a`, a non-temporal device-scope load of `b` and a non-temporal store.
+/// 256 work-items. Kernargs: a @0, b @8, out @16.
+pub fn probe_g1250_nt() -> Function {
+    use amdgpu_dsl::CachePolicy;
+    let mut b = FnBuilder::new("probe_g1250_nt", 256);
+    b.arg("a", DType::Ptr, 0, 8);
+    b.arg("b", DType::Ptr, 8, 8);
+    b.arg("out", DType::Ptr, 16, 8);
+    for n in ["a", "b", "out"] {
+        b.arg_tensor(n, Ext::c(256 * 4));
+    }
+    let tid = b.let_(Op::WorkitemId);
+    let qa = lane_ptr(&mut b, 0, tid, 4);
+    let qb = lane_ptr(&mut b, 8, tid, 4);
+    let qo = lane_ptr(&mut b, 16, tid, 4);
+    let x = b.load_global_c(qa, 0, MemTy::B32, CachePolicy::NT);
+    let y = b.load_global_c(qb, 0, MemTy::B32, CachePolicy { sc0: false, sc1: true, nt: true });
+    let xf = b.bitcast_f32(x);
+    let yf = b.bitcast_f32(y);
+    let s = b.add_f32(xf, yf);
+    b.store_global_c(qo, 0, s, MemTy::B32, false, CachePolicy::NT);
+    b.finish()
+}
+
+/// The f32 global atomics without return: every lane adds 1.0 to `out[0]` (`global_atomic_add_f32`) and the bf16 pair (1.0, 1.0) to
+/// `out[1]` (`global_atomic_pk_add_bf16`); 32 work-items, `out` zeroed by the host: 32.0 and the pair (32.0, 32.0). Kernargs: out @0.
+pub fn probe_g1250_atomics_f32() -> Function {
+    use amdgpu_dsl::AtomicOp;
+    let mut b = FnBuilder::new("probe_g1250_atomics_f32", 32);
+    b.arg("out", DType::Ptr, 0, 8);
+    b.arg_tensor("out", Ext::c(8));
+    let po = b.let_(Op::KernargPtr { offset: 0 });
+    let one = b.c_f32(1.0);
+    let pair = b.c_i32(0x3f80_3f80);
+    let _ = b.atomic_global(AtomicOp::AddF32, po, 0, one, false);
+    let _ = b.atomic_global(AtomicOp::PkAddBf16, po, 4, pair, false);
+    b.finish()
+}
+
+/// Opt-in `s_clause` formation (kd `clause`): eight independent global loads and four LDS loads of a lane, back to back, summed into
+/// `out[l]`. 32 work-items. Kernargs: src @0, out @8.
+pub fn probe_g1250_clause() -> Function {
+    let mut b = FnBuilder::new("probe_g1250_clause", 32);
+    b.arg("src", DType::Ptr, 0, 8);
+    b.arg("out", DType::Ptr, 8, 8);
+    b.arg_tensor("src", Ext::c(32 * 32));
+    b.arg_tensor("out", Ext::c(32 * 4));
+    b.lds(32 * 16);
+    let tid = b.let_(Op::WorkitemId);
+    let ps = lane_ptr(&mut b, 0, tid, 32);
+    let a16 = b.let_(Op::ShlI32(Opnd::Val(tid), Opnd::I32(4)));
+    for k in 0..4i32 {
+        let v = b.add_i32(tid, Opnd::I32(k));
+        let a = b.add_i32(a16, Opnd::I32(4 * k));
+        b.store_lds(a, v, MemTy::B32, false);
+    }
+    b.wait_lds(0);
+    b.barrier();
+    let loads: Vec<ValueId> = (0..8u32).map(|k| b.load_global(ps, 4 * k, MemTy::B32)).collect();
+    let lds: Vec<ValueId> = (0..4i32)
+        .map(|k| {
+            let a = b.add_i32(a16, Opnd::I32(4 * k));
+            b.load_lds(a, MemTy::B32)
+        })
+        .collect();
+    let mut acc = b.c_i32(0);
+    for v in loads.into_iter().chain(lds) {
+        acc = b.add_i32(acc, v);
+    }
+    let po = lane_ptr(&mut b, 8, tid, 4);
+    b.store_global(po, 0, acc, MemTy::B32, false);
+    let mut f = b.finish();
+    f.kd.push(("clause".into(), 1));
+    f
+}
+
+/// Wave32 cross-lane reductions (`Lane::new_w(32)`, `group_allreduce_w`): `out[k * 32 + l]` = the sum of `in` over the aligned group of `2^(k+1)`
+/// lanes containing lane l (k = 0..4: groups of 2, 4, 8, 16 and 32 lanes), `out[160 + l]` = the maximum over the whole wave
+/// (`wave_allreduce_w`). 32 work-items. Kernargs: in @0, out @8.
+pub fn probe_g1250_wave32_reduce() -> Function {
+    use amdgpu_dsl::DppAluOp;
+    use amdgpu_tile::lane::Lane;
+    use amdgpu_tile::tileop::{group_allreduce_w, wave_allreduce_w};
+    let mut b = FnBuilder::new("probe_g1250_wave32_reduce", 32);
+    b.arg("src", DType::Ptr, 0, 8);
+    b.arg("out", DType::Ptr, 8, 8);
+    b.arg_tensor("src", Ext::c(32 * 4));
+    b.arg_tensor("out", Ext::c(6 * 32 * 4));
+    let lane = Lane::new_w(&mut b, 32);
+    let ps = lane_ptr(&mut b, 0, lane.tid, 4);
+    let x = b.load_global(ps, 0, MemTy::B32);
+    let xf = b.bitcast_f32(x);
+    let po = lane_ptr(&mut b, 8, lane.tid, 4);
+    for (k, l) in [2u32, 4, 8, 16, 32].iter().enumerate() {
+        let r = group_allreduce_w(&mut b, 32, *l, DppAluOp::AddF32, xf);
+        b.store_global(po, 128 * k as u32, r, MemTy::B32, false);
+    }
+    let m = wave_allreduce_w(&mut b, 32, DppAluOp::MaxF32, xf);
+    b.store_global(po, 640, m, MemTy::B32, false);
+    b.finish()
+}
+
+/// One composed MX 1x32 quantization (`amdgpu_tile::mx`): lane l holds eight consecutive f32 of its row (four lanes per 32-element block),
+/// the block amax is all-reduced over the four lanes, its E8M0 scale derived in `mode` for `dtype`, and the eight values converted with
+/// the block-scale convert. `q[l]` = the FP4 dword (FP4) or `q[2 l ..]` the FP8 pair, `e[l]` = the block's E8M0 byte (as a dword).
+/// 32 work-items. Kernargs: src @0, q @8, e @16.
+pub fn probe_g1250_mx_quant(name: &str, dtype: amdgpu_tile::mx::MxDtype, mode: amdgpu_tile::mx::MxRoundMode) -> Function {
+    use amdgpu_tile::mx::{block32_e8m0, MxDtype};
+    let mut b = FnBuilder::new(name, 32);
+    let qbytes = if dtype == MxDtype::Fp4E2m1 { 4 } else { 8 };
+    b.arg("src", DType::Ptr, 0, 8);
+    b.arg("q", DType::Ptr, 8, 8);
+    b.arg("e", DType::Ptr, 16, 8);
+    b.arg_tensor("src", Ext::c(32 * 32));
+    b.arg_tensor("q", Ext::c(32 * qbytes as i64));
+    b.arg_tensor("e", Ext::c(32 * 4));
+    let tid = b.let_(Op::WorkitemId);
+    let ps = lane_ptr(&mut b, 0, tid, 32);
+    let lo = b.load_global(ps, 0, MemTy::B128);
+    let hi = b.load_global(ps, 16, MemTy::B128);
+    let mut xs = Vec::new();
+    for f in [lo, hi] {
+        for i in 0..4u8 {
+            let d = b.frag_slice(Opnd::Val(f), i, 1);
+            xs.push(b.bitcast_f32(d));
+        }
+    }
+    let (fwd, e8m0) = block32_e8m0(&mut b, &xs, dtype, mode);
+    // `v_cvt_scalef32_*` divides its source by the forward scale `2^(max(e, 1) - 127)` internally (matching `rows/mxquant.rs:64`).
+    let q = if dtype == MxDtype::Fp4E2m1 { b.cvt_scale_pk8_fp4_f32(&xs, fwd) } else { b.cvt_scale_pk8_fp8_f32(&xs, fwd) };
+    let pq = lane_ptr(&mut b, 8, tid, qbytes);
+    b.store_global(pq, 0, q, if dtype == MxDtype::Fp4E2m1 { MemTy::B32 } else { MemTy::B64 }, false);
+    let pe = lane_ptr(&mut b, 16, tid, 4);
+    b.store_global(pe, 0, e8m0, MemTy::B32, false);
+    b.finish()
+}
+
+/// Two non-matrix stages woven by the back-end Weaver (`bweave`): a load stage (four independent 16-byte global loads per lane, summed) as the
+/// skeleton and an independent VALU stage (a chain of multiply-adds on the lane id) as its filler, in one Free phase with an interleave hint.
+/// There is no matrix op to anchor on: the fillers go behind the loads. `weave`: false leaves the stages in program order (the A / B reference).
+/// `out[l]` = the load stage's sum (low dwords), `out[32 + l]` = the VALU stage's result. 32 work-items. Kernargs: src @0, out @8, k @16.
+pub fn probe_g1250_bweave_nonmatrix_with(name: &str, weave: bool) -> Function {
+    use amdgpu_dsl::units::Units;
+    use amdgpu_stage::weave::Weaver;
+    let mut b = FnBuilder::new(name, 32);
+    b.arg("src", DType::Ptr, 0, 8);
+    b.arg("out", DType::Ptr, 8, 8);
+    b.arg("k", DType::F32, 16, 4);
+    b.arg_tensor("src", Ext::c(32 * 64));
+    b.arg_tensor("out", Ext::c(64 * 4));
+    let tid = b.let_(Op::WorkitemId);
+    let ps = lane_ptr(&mut b, 0, tid, 64);
+    let kk = b.let_(Op::KernargF32 { offset: 16 });
+    let tf = b.un(amdgpu_dsl::UnOp::CvtF32I32, tid);
+    let mut u = Units::new();
+    let (ld, sum) = u.capture(&mut b, "s.load", |b| {
+        let mut acc = b.c_i32(0);
+        for k in 0..4u32 {
+            let v = b.load_global(ps, 16 * k, MemTy::B128);
+            let d = b.frag_slice(Opnd::Val(v), 0, 1);
+            acc = b.add_i32(acc, d);
+        }
+        acc
+    });
+    let (math, res) = u.capture(&mut b, "v.math", |b| {
+        let mut x = tf;
+        for _ in 0..8 {
+            let m = b.mul_f32(x, kk);
+            x = b.add_f32(m, tf);
+        }
+        x
+    });
+    let w = Weaver::new(u).plan_label("g1250.nonmatrix");
+    let w = if weave { w.seq().free().interleave(ld, vec![math]) } else { w.seq() };
+    w.emit(&mut b);
+    let po = lane_ptr(&mut b, 8, tid, 4);
+    b.store_global(po, 0, sum, MemTy::B32, false);
+    b.store_global(po, 128, res, MemTy::B32, false);
+    b.finish()
+}
+
+/// `probe_g1250_bweave_nonmatrix_with` with the weave on.
+pub fn probe_g1250_bweave_nonmatrix() -> Function {
+    probe_g1250_bweave_nonmatrix_with("probe_g1250_bweave_nonmatrix", true)
+}
+
+/// `probe_g1250_wmma_scale_f8f8` and `probe_g1250_wmma_scale_f4f4` chained (the second reads the first's D as its C) in the relaxed scheduling
+/// mode 2: the program owns the `s_wait_alu` dependences, the compiler plans them (a scaled WMMA is a VOP3PX2 pair and counts twice in
+/// `va_vdst`; GV-1250-MODE2-WAIT checks the result). Same operand buffers as `probe_g1250_wmma_with`, a = 16 dwords per lane, b = 16, c / d = 8.
+pub fn probe_g1250_wmma_scale_mode2() -> Function {
+    let mut b = FnBuilder::new("probe_g1250_wmma_scale_mode2", 32);
+    let names = ["a", "b", "c", "d", "sa", "sb"];
+    for (k, n) in names.iter().enumerate() {
+        b.arg(n, DType::Ptr, 8 * k as u32, 8);
+    }
+    for (n, dw) in [("a", 16), ("b", 16), ("c", 8), ("d", 8), ("sa", 1), ("sb", 1)] {
+        b.arg_tensor(n, Ext::c(32 * 4 * dw));
+    }
+    let lane = b.let_(Op::WorkitemId);
+    let ptr = |b: &mut FnBuilder, k: u32, dw: u32| lane_ptr(b, 8 * k, lane, 4 * dw as i32);
+    let frag = |b: &mut FnBuilder, k: u32, dw: u32| {
+        let q = ptr(b, k, dw);
+        let parts: Vec<Opnd> = (0..dw / 4).map(|i| Opnd::Val(b.load_global(q, 16 * i, MemTy::B128))).collect();
+        b.let_(Op::FragCat { parts, dwords: dw as u8 })
+    };
+    let fa = frag(&mut b, 0, 16);
+    let fb = frag(&mut b, 1, 16);
+    let fc = frag(&mut b, 2, 8);
+    let qa = ptr(&mut b, 4, 1);
+    let qb = ptr(&mut b, 5, 1);
+    let sa = b.load_global(qa, 0, MemTy::B32);
+    let sb = b.load_global(qb, 0, MemTy::B32);
+    let sc = amdgpu_dsl::WmmaScale { sa: Opnd::Val(sa), sb: Opnd::Val(sb), b_row1: false };
+    let d1 = b.wmma_scaled(amdgpu_dsl::WmmaKind::ScaleF8F8_16x16x128, fa, fb, Some(Opnd::Val(fc)), sc);
+    // (the second WMMA reads the first's result as its accumulator and the same scales)
+    let a4 = b.frag_slice(Opnd::Val(fa), 0, 8);
+    let b4 = b.frag_slice(Opnd::Val(fb), 0, 8);
+    let d2 = b.wmma_scaled(amdgpu_dsl::WmmaKind::ScaleF4F4_16x16x128, a4, b4, Some(Opnd::Val(d1)), sc);
+    let qd = ptr(&mut b, 3, 8);
+    for i in 0..2u32 {
+        let s = b.let_(Op::FragSlice { frag: Opnd::Val(d2), start: (4 * i) as u8, n: 4 });
+        b.store_global(qd, 16 * i, s, MemTy::B128, false);
+    }
+    let mut f = b.finish();
+    f.lower_opts.push("mode2".into());
+    f
+}

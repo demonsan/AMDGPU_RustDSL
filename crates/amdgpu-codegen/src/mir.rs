@@ -142,6 +142,8 @@ pub enum MOp {
     VAddNcU64,
     /// `global_load_async_to_lds_b128`: srcs = [lds address (V1), 64-bit address (V2)], imm = offset
     GlobalLoadAsyncLds,
+    /// `global_store_async_from_lds_b128`: srcs = [lds address (V1), 64-bit address (V2)], imm = offset
+    GlobalStoreAsyncLds,
     /// `s_buffer_load_b32 d, rsrc, soff offset:imm`: srcs = [rsrc (S4), soff (S1)]
     SBufferLoadB32,
     /// `s_mov_b64 d, a` (an SGPR pair copy; `SaluOp::MovB64`)
@@ -461,6 +463,8 @@ pub enum MOp {
     LdsReadB64TrB8,
     /// gfx1250 `ds_load_tr16_b128`
     LdsReadTr16B128,
+    /// gfx1250 `ds_load_tr4_b64`: dst V2 <- the transposed 4-bit elements at [addr + imm]
+    LdsReadTr4B64,
     SBarrier,
     /// `s_setprio` imm.
     SSetPrio,
@@ -502,6 +506,9 @@ pub enum MOp {
     GlobalLoadB64,
     /// gfx1250 `global_load_tr8_b64` (the transposing global load)
     GlobalLoadTrB8,
+    /// gfx1250 `global_load_tr4_b64` (dst V2) / `global_load_tr16_b128` (dst V4): the transposing global loads
+    GlobalLoadTr4B64,
+    GlobalLoadTr16B128,
     GlobalLoadB96,
     GlobalLoadD16U8,
     GlobalLoadD16U8Hi,
@@ -686,6 +693,39 @@ pub enum MOp {
     /// scales from lanes 16..31 (`matrix_b_scale:MATRIX_SCALE_ROW1`)
     VWmmaScaleF32_32x16x128F4,
     VWmmaScaleF32_32x16x128F4Z,
+    /// gfx1250 `v_wmma_f32_16x16x32_bf16` (A, B, C / D 8 dwords; the `Z` form: C is the inline constant 0)
+    VWmmaF32_16x16x32Bf16,
+    VWmmaF32_16x16x32Bf16Z,
+    /// gfx1250 `v_wmma_scale_f32_16x16x128_f8f6f4` (VOP3PX2; srcs as the other scaled WMMAs; D 8 dwords): FP8 x FP8, FP8 x FP4, FP4 x FP4
+    VWmmaScaleF32_16x16x128F8F8,
+    VWmmaScaleF32_16x16x128F8F8Z,
+    VWmmaScaleF32_16x16x128F8F4,
+    VWmmaScaleF32_16x16x128F8F4Z,
+    /// FP4 A x FP8 B (the operand-swapped FP8 x FP4: `matrix_a_fmt:MATRIX_FMT_FP4`; A 8 dwords, B 16 dwords)
+    VWmmaScaleF32_16x16x128F4F8,
+    VWmmaScaleF32_16x16x128F4F8Z,
+    VWmmaScaleF32_16x16x128F4F4,
+    VWmmaScaleF32_16x16x128F4F4Z,
+    /// gfx1250 `v_wmma_scale16_f32_16x16x128_f8f6f4` (VOP3PX2; scale A / B are `V2` pairs below v256; `imm`: bit 0 `b_row1`, bit 1 `verbatim`,
+    /// bit 2 `a_row1`, bits 4:3 `a_fmt`, bits 6:5 `b_fmt`)
+    VWmmaScale16F32_16x16x128F8F8,
+    VWmmaScale16F32_16x16x128F8F8Z,
+    VWmmaScale16F32_16x16x128F8F4,
+    VWmmaScale16F32_16x16x128F8F4Z,
+    VWmmaScale16F32_16x16x128F4F8,
+    VWmmaScale16F32_16x16x128F4F8Z,
+    VWmmaScale16F32_16x16x128F4F4,
+    VWmmaScale16F32_16x16x128F4F4Z,
+    /// gfx1250 `v_cvt_scalef32_pk8_*`: srcs = [eight values (V8 of f32 / V4 of packed bf16), scale (V1)]; dst V1 (FP4) / V2 (FP8)
+    VCvtScalePk8Fp4F32,
+    VCvtScalePk8Fp4Bf16,
+    VCvtScalePk8Fp8F32,
+    VCvtScalePk8Fp8Bf16,
+    /// gfx1250 `v_cvt_scale_pk8_bf16_{fp4,fp8}`: srcs = [packed values (V1 for FP4, V2 for FP8), E8M0 scale (V1)]; `imm` = `scale_sel` (0..7); dst V4
+    VCvtScalePk8Bf16Fp4,
+    VCvtScalePk8Bf16Fp8,
+    /// gfx1250 `v_pk_mul_bf16`: srcs = [a (V1), b (V1)]; `imm` = `sel` (bits 1:0 `op_sel`, bits 3:2 `op_sel_hi`); dst V1
+    VPkMulBf16,
     /// exact mode: one verbatim instruction (`RegHints::raw_texts[imm]`); srcs = the registers it reads, dst = the one it writes (if any)
     RawInst,
     /// gfx1250 `if (cond) s_barrier_signal id` without ending the block (`ifskip`): `s_cbranch_scc0/1` (or `_vccz/nz`) over the signal to a
@@ -704,6 +744,36 @@ impl MOp {
     /// Does this instruction define `vcc`? (`op_attrs`: `defines_vcc`)
     pub fn defines_vcc(self) -> bool {
         crate::op_attrs::attrs(self).defines_vcc
+    }
+
+    /// A gfx1250 WMMA (every `VWmma*`, with or without the scale operands, C form or zero-C form).
+    pub fn is_wmma(self) -> bool {
+        use MOp::*;
+        matches!(
+            self,
+            VWmmaF32_16x16x64Fp8 | VWmmaF32_16x16x64Fp8Z | VWmmaF32_16x16x128Fp8 | VWmmaF32_16x16x128Fp8Z | VWmmaScaleF32_32x16x128F4 | VWmmaScaleF32_32x16x128F4Z
+                | VWmmaF32_16x16x32Bf16 | VWmmaF32_16x16x32Bf16Z | VWmmaScaleF32_16x16x128F8F8 | VWmmaScaleF32_16x16x128F8F8Z | VWmmaScaleF32_16x16x128F8F4
+                | VWmmaScaleF32_16x16x128F8F4Z | VWmmaScaleF32_16x16x128F4F8 | VWmmaScaleF32_16x16x128F4F8Z | VWmmaScaleF32_16x16x128F4F4 | VWmmaScaleF32_16x16x128F4F4Z
+                | VWmmaScale16F32_16x16x128F8F8 | VWmmaScale16F32_16x16x128F8F8Z | VWmmaScale16F32_16x16x128F8F4 | VWmmaScale16F32_16x16x128F8F4Z
+                | VWmmaScale16F32_16x16x128F4F8 | VWmmaScale16F32_16x16x128F4F8Z | VWmmaScale16F32_16x16x128F4F4 | VWmmaScale16F32_16x16x128F4F4Z
+        )
+    }
+
+    /// A block-scaled gfx1250 WMMA (VOP3PX2: its last two register sources are the block scales, which must sit below v256).
+    pub fn is_wmma_scaled(self) -> bool {
+        use MOp::*;
+        matches!(
+            self,
+            VWmmaScaleF32_32x16x128F4 | VWmmaScaleF32_32x16x128F4Z | VWmmaScaleF32_16x16x128F8F8 | VWmmaScaleF32_16x16x128F8F8Z | VWmmaScaleF32_16x16x128F8F4
+                | VWmmaScaleF32_16x16x128F8F4Z | VWmmaScaleF32_16x16x128F4F8 | VWmmaScaleF32_16x16x128F4F8Z | VWmmaScaleF32_16x16x128F4F4 | VWmmaScaleF32_16x16x128F4F4Z
+                | VWmmaScale16F32_16x16x128F8F8 | VWmmaScale16F32_16x16x128F8F8Z | VWmmaScale16F32_16x16x128F8F4 | VWmmaScale16F32_16x16x128F8F4Z
+                | VWmmaScale16F32_16x16x128F4F8 | VWmmaScale16F32_16x16x128F4F8Z | VWmmaScale16F32_16x16x128F4F4 | VWmmaScale16F32_16x16x128F4F4Z
+        )
+    }
+
+    /// A gfx1250 WMMA with a register accumulator C (src 2), not the zero-C form.
+    pub fn is_wmma_acc(self) -> bool {
+        self.is_wmma() && !matches!(self, MOp::VWmmaF32_16x16x64Fp8Z | MOp::VWmmaF32_16x16x128Fp8Z | MOp::VWmmaScaleF32_32x16x128F4Z | MOp::VWmmaF32_16x16x32Bf16Z | MOp::VWmmaScaleF32_16x16x128F8F8Z | MOp::VWmmaScaleF32_16x16x128F8F4Z | MOp::VWmmaScaleF32_16x16x128F4F8Z | MOp::VWmmaScaleF32_16x16x128F4F4Z | MOp::VWmmaScale16F32_16x16x128F8F8Z | MOp::VWmmaScale16F32_16x16x128F8F4Z | MOp::VWmmaScale16F32_16x16x128F4F8Z | MOp::VWmmaScale16F32_16x16x128F4F4Z)
     }
 }
 

@@ -15,6 +15,7 @@ use amdgpu_isa::{MmaAtom, DS_READ_B128X2};
 use amdgpu_layout::{layout_to_offsets, make_layout, tup, ComposedLayout, ImmRange, IssuePlan, Ix, Swizzle};
 use amdgpu_tile::{make_tiled_copy_a, make_tiled_copy_b, make_tiled_mma, Ctx, TiledMma};
 
+pub mod g1250;
 pub mod graph;
 pub mod reduce;
 mod skeleton_v4;

@@ -9,6 +9,7 @@ pub mod cse;
 pub mod dse;
 pub mod vopd;
 pub mod msbgroup;
+pub mod addrhoist;
 
 /// The relaxed scheduling mode 2 for the compiler's own code: the kernel's `mode2` token or `AMDC_MODE2` (`AMDC_NO_MODE2` off).
 pub fn mode2_enabled(m: &crate::mir::MFunction) -> bool {
@@ -177,6 +178,13 @@ fn compile_inner(f: &Function, backend: &str, opts: &crate::CompileOptions) -> R
             eprintln!("{}: msbgroup: {nb} block(s) reordered, {saved} window switch(es) saved", f.name);
         }
     }
+    // Mode-2 address-VALU hoist (opt-in `mode2` + `addrhoist`): the address arithmetic ahead of the WMMAs it follows (`addrhoist.rs`)
+    if backend == "own" && addrhoist::enabled(&m, &f.lower_opts) {
+        let n = crate::timing::time("gfx1250-addrhoist", || addrhoist::hoist(&mut m, &alloc));
+        if n > 0 && std::env::var("AMDC_SCHED_VERBOSE").is_ok() {
+            eprintln!("{}: addrhoist: {n} instruction(s) hoisted", f.name);
+        }
+    }
     // the static LDS bank-conflict report (lds_banks.rs): a warning per access above WARN_WAYS ways (`AMDC_NO_BANK_WARN` silences it)
     if opts.verify && !f.exact && std::env::var("AMDC_NO_BANK_WARN").is_err() {
         let r = crate::timing::time("gfx1250-lds-banks", || crate::lds_banks::report(f, 32));
@@ -205,8 +213,12 @@ fn compile_inner(f: &Function, backend: &str, opts: &crate::CompileOptions) -> R
     } else {
         vopd::clear();
     }
+    // (the `clause` lowering token is the kernel descriptor entry `clause` = 1: both switch the emitter's `s_clause` formation on)
+    // (so is `msblive`: cross-block `s_set_vgpr_msb` liveness, `msb::live_resolve`)
+    let kd_tok: Vec<(String, i64)> = f.kd.iter().cloned().chain(["clause", "msblive"].iter().filter(|t| f.lower_opts.iter().any(|o| o == **t) && !f.kd.iter().any(|(k, _)| k == **t)).map(|t| (t.to_string(), 1))).collect();
+    let kd: &[(String, i64)] = &kd_tok;
     let asm = match backend {
-        "own" => crate::timing::time("gfx1250-emit", || emit::emit_kd(&m, &alloc, &f.kd))?,
+        "own" => crate::timing::time("gfx1250-emit", || emit::emit_kd(&m, &alloc, kd))?,
         "llvm-tail" => {
             let own_only: Vec<String> = m
                 .blocks

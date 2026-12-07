@@ -93,3 +93,50 @@ fn an_overlapping_reversed_order_is_not_proven() {
     // stride 128 < 64 lanes x 4 bytes
     assert!(!proven(&reversed_kernel(128)));
 }
+
+#[test]
+fn descriptor_ceil_div_remainder_cannot_collide_with_contract_symbol() {
+    for sym in ["__desc_ceil_rem_0", "\0desc_ceil_rem_0", "_internal_0"] {
+        for ranged in [true, false] {
+            let mut b = FnBuilder::new("gv_desc_ceil_collision", 32);
+            b.arg("out", DType::Ptr, 0, 8);
+            b.arg("x", DType::I32, 8, 4);
+            if ranged {
+                b.ka_range(8, 1, 1024);
+                b.sym_range(sym, 64, 65);
+            } else {
+                b.ka_is(8, Ext::sym(sym));
+            }
+            b.grid_is(0, Ext::c(1));
+            b.arg_tensor("out", Ext::ka(8).ceil_div(32) * Ext::c(32) + Ext::c(31) - Ext::sym(sym));
+            let p = b.let_(Op::KernargPtr { offset: 0 });
+            let x = b.let_(Op::KernargI32 { offset: 8 });
+            let x31 = b.let_(Op::AddI32(Opnd::Val(x), Opnd::I32(31)));
+            let q = b.let_(Op::LshrI32(Opnd::Val(x31), Opnd::I32(5)));
+            let nr = b.let_(Op::ShlI32(Opnd::Val(q), Opnd::I32(5)));
+            let nr_u = b.read_first_lane(nr);
+            let _rsrc = b.buffer_desc_dyn(p, nr_u);
+            let rep = verify_ir(&b.finish());
+            assert!(rep.errors().iter().any(|f| f.code == "GV-BUF-OVER"), "must reject overstated descriptor for {sym:?} ranged={ranged}: {}", rep.render());
+        }
+    }
+    // Also check slack-variable collision (`~_internal_0`) in `nonneg_flipped`: `num_records = 64 * ceil(x / 32)` vs `alloc = 32 * ceil(x / 32) + x + 31 - S`
+    for sym in ["~_internal_0", "~~_internal_0"] {
+        let mut b = FnBuilder::new("gv_desc_slack_collision", 32);
+        b.arg("out", DType::Ptr, 0, 8);
+        b.arg("x", DType::I32, 8, 4);
+        b.ka_range(8, 1, 1024);
+        b.sym_range(sym, 1, 2);
+        b.grid_is(0, Ext::c(1));
+        b.arg_tensor("out", Ext::ka(8).ceil_div(32) * Ext::c(32) + Ext::ka(8) + Ext::c(31) - Ext::sym(sym));
+        let p = b.let_(Op::KernargPtr { offset: 0 });
+        let x = b.let_(Op::KernargI32 { offset: 8 });
+        let x31 = b.let_(Op::AddI32(Opnd::Val(x), Opnd::I32(31)));
+        let q = b.let_(Op::LshrI32(Opnd::Val(x31), Opnd::I32(5)));
+        let nr = b.let_(Op::ShlI32(Opnd::Val(q), Opnd::I32(6)));
+        let nr_u = b.read_first_lane(nr);
+        let _rsrc = b.buffer_desc_dyn(p, nr_u);
+        let rep = verify_ir(&b.finish());
+        assert!(rep.errors().iter().any(|f| f.code == "GV-BUF-OVER"), "must reject overstated descriptor for slack {sym:?}: {}", rep.render());
+    }
+}

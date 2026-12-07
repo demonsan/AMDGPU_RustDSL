@@ -233,6 +233,7 @@ pub fn op_class(op: &Op) -> (ResClass, Effects) {
         Op::Un(..) | Op::Bin(..) | Op::Tri(..) | Op::Cmp { .. } => ResClass::Valu,
         Op::Mfma { kind, .. } => ResClass::Mfma { passes: kind.passes() },
         Op::Wmma { kind, .. } => ResClass::Mfma { passes: kind.passes() },
+        Op::CvtScalePk8 { .. } | Op::DequantPk8Bf16 { .. } | Op::PkMulBf16 { .. } => ResClass::Valu,
         Op::PkFmaF32(..) | Op::PtrMadU32 { .. } | Op::AnyLane(_) | Op::FragSlice { .. } | Op::FragCat { .. } | Op::Cvt { .. } | Op::Dpp { .. } | Op::DppAlu { .. } | Op::Permlane16Swap { .. } | Op::Permlane { .. } | Op::PermlaneIdxGen { .. } | Op::ReadLane { .. } | Op::WriteLane { .. } | Op::Ballot { .. } => ResClass::Valu,
         // lane permutes through the LDS crossbar: lgkm-counted, no LDS memory
         Op::Bpermute { .. } | Op::Permute { .. } | Op::Swizzle { .. } => ResClass::LdsRead,
@@ -263,7 +264,7 @@ pub fn op_class(op: &Op) -> (ResClass, Effects) {
             e.global_write = true;
             ResClass::VmemLoad
         }
-        Op::LoadLdsB32 { .. } | Op::LoadLdsB128 { .. } | Op::LoadLdsB64 { .. } | Op::LoadLdsTrB8 { .. } | Op::LoadLdsTr16B128 { .. } | Op::LoadLdsTr4B8 { .. } | Op::LoadLdsB128x2 { .. } => {
+        Op::LoadLdsB32 { .. } | Op::LoadLdsB128 { .. } | Op::LoadLdsB64 { .. } | Op::LoadLdsTrB8 { .. } | Op::LoadLdsTr16B128 { .. } | Op::LoadLdsTr4B8 { .. } | Op::LoadLdsTr4B64 { .. } | Op::LoadLdsB128x2 { .. } => {
             e.lds_read = true;
             ResClass::LdsRead
         }
@@ -356,6 +357,12 @@ fn stmt_class(st: &Stmt) -> (ResClass, Effects, Vec<VarId>, bool) {
             e.dma = true;
             e.global_read = true;
             e.lds_write = true;
+            (ResClass::Dma, vec![], false)
+        }
+        // an asynchronous LDS -> global copy (ASYNCcnt)
+        Stmt::StoreAsyncLds { .. } => {
+            e.dma = true;
+            e.global_write = true;
             (ResClass::Dma, vec![], false)
         }
         Stmt::LayoutKey { .. } | Stmt::GotoIf { .. } | Stmt::Goto { .. } | Stmt::AuthorWords { .. } => (ResClass::Sync, vec![], false),

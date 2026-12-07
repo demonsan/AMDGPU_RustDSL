@@ -20,6 +20,7 @@ enum Item {
 
 struct Parsed {
     name: String,
+    entry_align: usize,
     items: Vec<Item>,
     amdhsa: HashMap<String, u64>,
     meta: Vec<String>,
@@ -36,10 +37,11 @@ fn parse_u32_any(s: &str) -> Result<u32, String> {
 
 fn parse_asm(asm: &str) -> Result<Parsed, String> {
     let mut name = String::new();
+    let mut entry_align = 256usize;
     let mut items = Vec::new();
     let mut amdhsa = HashMap::new();
     let mut meta = Vec::new();
-    let (mut in_code, mut in_kd, mut in_meta) = (false, false, false);
+    let (mut in_text, mut in_code, mut in_kd, mut in_meta) = (false, false, false, false);
     for raw in asm.lines() {
         let l = raw.split("//").next().unwrap_or("").trim();
         if in_meta {
@@ -55,6 +57,16 @@ fn parse_asm(asm: &str) -> Result<Parsed, String> {
         }
         if l == ".amdgpu_metadata" {
             in_meta = true;
+            in_text = false;
+            continue;
+        }
+        if l == ".text" || l.starts_with(".text ") {
+            in_text = true;
+            continue;
+        }
+        if l == ".rodata" || l.starts_with(".rodata ") || l.starts_with(".section") {
+            in_text = false;
+            in_code = false;
             continue;
         }
         if let Some(n) = l.strip_prefix(".globl ") {
@@ -64,6 +76,7 @@ fn parse_asm(asm: &str) -> Result<Parsed, String> {
         if l.starts_with(".amdhsa_kernel") {
             in_kd = true;
             in_code = false;
+            in_text = false;
             continue;
         }
         if l == ".end_amdhsa_kernel" {
@@ -85,7 +98,23 @@ fn parse_asm(asm: &str) -> Result<Parsed, String> {
         }
         if l.starts_with(".size") {
             in_code = false;
+            in_text = false;
             continue;
+        }
+        if in_text && !in_code {
+            if let Some(rest) = l.strip_prefix(".p2align") {
+                let mut parts = rest.trim().split(',');
+                let n: usize = parts
+                    .next()
+                    .and_then(|x| x.trim().parse().ok())
+                    .filter(|&n| n <= 14)
+                    .ok_or_else(|| format!("unsupported .p2align in .text: `{l}`"))?;
+                if parts.any(|p| !p.trim().is_empty()) {
+                    return Err(format!("unsupported .p2align fill/max operands in .text: `{l}`"));
+                }
+                entry_align = entry_align.max(1usize << n);
+                continue;
+            }
         }
         if in_code {
             if let Some(rest) = l.strip_prefix(".p2align") {
@@ -93,7 +122,7 @@ fn parse_asm(asm: &str) -> Result<Parsed, String> {
                 let n: usize = parts
                     .next()
                     .and_then(|x| x.trim().parse().ok())
-                    .filter(|&n| n <= 12)
+                    .filter(|&n| n <= 14)
                     .ok_or_else(|| format!("unsupported .p2align in .text: `{l}`"))?;
                 if parts.any(|p| !p.trim().is_empty()) {
                     return Err(format!("unsupported .p2align fill/max operands in .text: `{l}`"));
@@ -126,7 +155,7 @@ fn parse_asm(asm: &str) -> Result<Parsed, String> {
     if name.is_empty() {
         return Err("no .globl kernel symbol".into());
     }
-    Ok(Parsed { name, items, amdhsa, meta })
+    Ok(Parsed { name, entry_align, items, amdhsa, meta })
 }
 
 // ------------------------------------------------------------------------------------------------------------------------------ msgpack metadata
@@ -503,14 +532,15 @@ pub fn assemble(asm: &str) -> Result<Vec<u8>, String> {
     let gnuhash_len = 16 + 8 + 4 + 8;
     let off_hash = align(off_gnuhash + gnuhash_len, 4);
     let hash_len = 8 + 3 * 4 + 3 * 4;
-    let text_align = p.items.iter().fold(256usize, |acc, it| match it {
+    let text_align = p.items.iter().fold(p.entry_align.max(256usize), |acc, it| match it {
         Item::Align(a) => acc.max(*a),
         _ => acc,
     });
+    let text_seg_align = 0x1000usize.max(text_align);
     let off_dynstr = align(off_hash + hash_len, 1);
     let off_text = align(off_dynstr + dynstr.len(), text_align);
     let seg1_end = off_dynstr + dynstr.len();
-    let va_text = align(seg1_end, 0x1000) + off_text % 0x1000;
+    let va_text = align(seg1_end, text_seg_align) + off_text % text_seg_align;
     let off_dynamic = off_text + text.len();
     let va_dynamic = align(va_text + text.len(), 0x1000) + off_dynamic % 0x1000;
     let dynamic_len = 7 * 16;
@@ -644,7 +674,7 @@ pub fn assemble(asm: &str) -> Result<Vec<u8>, String> {
     seg(6, 4, 0x40, 0x40, 0x1c0, 0x1c0, 8, &mut ph);
     let seg1 = (off_dynstr + dynstr.len()) as u64;
     seg(1, 4, 0, 0, seg1, seg1, 0x1000, &mut ph);
-    seg(1, 5, off_text as u64, va_text as u64, text.len() as u64, text.len() as u64, 0x1000, &mut ph);
+    seg(1, 5, off_text as u64, va_text as u64, text.len() as u64, text.len() as u64, text_seg_align as u64, &mut ph);
     seg(1, 6, off_dynamic as u64, va_dynamic as u64, dynamic_len as u64, rw_msz, 0x1000, &mut ph);
     seg(2, 6, off_dynamic as u64, va_dynamic as u64, dynamic_len as u64, dynamic_len as u64, 8, &mut ph);
     seg(0x6474e552, 4, off_dynamic as u64, va_dynamic as u64, dynamic_len as u64, rw_msz, 1, &mut ph);
@@ -830,8 +860,21 @@ amdhsa.target: amdgcn-amd-amdhsa--gfx1250
         let err = assemble(&huge).unwrap_err();
         assert!(err.contains("overflows i16"), "unexpected error: {err}");
 
-        // 3) Invalid `.p2align` in `.text` must return Err rather than silently skipping alignment
+        // 3) Invalid `.p2align` in `.text` (> 14) must return Err rather than silently skipping alignment
         let bad_align = ".text\n.globl k\nk:\n    .p2align 16\n    s_endpgm\n.size k, .-k\n.amdhsa_kernel k\n.end_amdhsa_kernel\n";
         assert!(assemble(bad_align).is_err());
+
+        // 4) `.p2align 14` (16 KiB `.text` alignment) places `.text` at file offset 0x4000 and VA 0x4000 with sh_addralign=0x4000, p_align=0x4000
+        let ok14 = ".text\n.globl k14\n.p2align 14\n.type k14,@function\nk14:\n    s_endpgm\n.size k14, .-k14\n.rodata\n.p2align 6\n.amdhsa_kernel k14\n.end_amdhsa_kernel\n";
+        let co14 = assemble(ok14).expect("assemble .p2align 14");
+        let shoff = u64::from_le_bytes(co14[40..48].try_into().unwrap()) as usize;
+        let text_sh = &co14[shoff + 6 * 64 .. shoff + 7 * 64];
+        assert_eq!(u64::from_le_bytes(text_sh[16..24].try_into().unwrap()), 0x4000);
+        assert_eq!(u64::from_le_bytes(text_sh[24..32].try_into().unwrap()), 0x4000);
+        assert_eq!(u64::from_le_bytes(text_sh[48..56].try_into().unwrap()), 0x4000);
+        let text_ph = &co14[64 + 2 * 56 .. 64 + 3 * 56];
+        assert_eq!(u64::from_le_bytes(text_ph[8..16].try_into().unwrap()), 0x4000);
+        assert_eq!(u64::from_le_bytes(text_ph[16..24].try_into().unwrap()), 0x4000);
+        assert_eq!(u64::from_le_bytes(text_ph[48..56].try_into().unwrap()), 0x4000);
     }
 }

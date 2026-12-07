@@ -197,7 +197,7 @@ impl FromIr for Op {
             "FragCat" => { v.expect_struct("FragCat")?; Ok(Op::FragCat { parts: FromIr::from_ir(v.field("parts")?)?, dwords: FromIr::from_ir(v.field("dwords")?)? }) }
             "AtomicLds" => { v.expect_struct("AtomicLds")?; Ok(Op::AtomicLds { op: FromIr::from_ir(v.field("op")?)?, addr: FromIr::from_ir(v.field("addr")?)?, value: FromIr::from_ir(v.field("value")?)? }) }
             "AtomicGlobal" => { v.expect_struct("AtomicGlobal")?; Ok(Op::AtomicGlobal { op: FromIr::from_ir(v.field("op")?)?, base: FromIr::from_ir(v.field("base")?)?, byte_off: FromIr::from_ir(v.field("byte_off")?)?, value: FromIr::from_ir(v.field("value")?)? }) }
-            "BufferAtomicRet" => { v.expect_struct("BufferAtomicRet")?; Ok(Op::BufferAtomicRet { op: FromIr::from_ir(v.field("op")?)?, rsrc: FromIr::from_ir(v.field("rsrc")?)?, voff: FromIr::from_ir(v.field("voff")?)?, soff: FromIr::from_ir(v.field("soff")?)?, imm: FromIr::from_ir(v.field("imm")?)?, value: FromIr::from_ir(v.field("value")?)? }) }
+            "BufferAtomicRet" => { v.expect_struct("BufferAtomicRet")?; Ok(Op::BufferAtomicRet { op: FromIr::from_ir(v.field("op")?)?, rsrc: FromIr::from_ir(v.field("rsrc")?)?, voff: FromIr::from_ir(v.field("voff")?)?, soff: FromIr::from_ir(v.field("soff")?)?, imm: FromIr::from_ir(v.field("imm")?)?, value: FromIr::from_ir(v.field("value")?)?, cache: FromIr::from_ir(v.field("cache")?)? }) }
             "ReadLane" => { v.expect_struct("ReadLane")?; Ok(Op::ReadLane { x: FromIr::from_ir(v.field("x")?)?, lane: FromIr::from_ir(v.field("lane")?)? }) }
             "WriteLane" => { v.expect_struct("WriteLane")?; Ok(Op::WriteLane { x: FromIr::from_ir(v.field("x")?)?, lane: FromIr::from_ir(v.field("lane")?)?, old: FromIr::from_ir(v.field("old")?)? }) }
             "Ballot" => { v.expect_struct("Ballot")?; Ok(Op::Ballot { cond: FromIr::from_ir(v.field("cond")?)?, hi: FromIr::from_ir(v.field("hi")?)? }) }
@@ -212,7 +212,11 @@ impl FromIr for Op {
             "PermlaneIdxGen" => { v.expect_struct("PermlaneIdxGen")?; Ok(Op::PermlaneIdxGen { x: FromIr::from_ir(v.field("x")?)?, a: FromIr::from_ir(v.field("a")?)? }) }
             "Cvt" => { v.expect_struct("Cvt")?; Ok(Op::Cvt { op: FromIr::from_ir(v.field("op")?)?, srcs: FromIr::from_ir(v.field("srcs")?)?, sel: FromIr::from_ir(v.field("sel")?)? }) }
             "Mfma" => { v.expect_struct("Mfma")?; Ok(Op::Mfma { kind: FromIr::from_ir(v.field("kind")?)?, a: FromIr::from_ir(v.field("a")?)?, b: FromIr::from_ir(v.field("b")?)?, c: FromIr::from_ir(v.field("c")?)?, scale: FromIr::from_ir(v.field("scale")?)? }) }
-            "Wmma" => { v.expect_struct("Wmma")?; Ok(Op::Wmma { kind: FromIr::from_ir(v.field("kind")?)?, a: FromIr::from_ir(v.field("a")?)?, b: FromIr::from_ir(v.field("b")?)?, c: FromIr::from_ir(v.field("c")?)?, scale: FromIr::from_ir(v.field("scale")?)?, raw: FromIr::from_ir(v.field("raw")?)? }) }
+            "Wmma" => { v.expect_struct("Wmma")?; Ok(Op::Wmma { kind: FromIr::from_ir(v.field("kind")?)?, a: FromIr::from_ir(v.field("a")?)?, b: FromIr::from_ir(v.field("b")?)?, c: FromIr::from_ir(v.field("c")?)?, scale: FromIr::from_ir(v.field("scale")?)?, smod: FromIr::from_ir(v.field("smod")?)?, raw: FromIr::from_ir(v.field("raw")?)? }) }
+            "CvtScalePk8" => { v.expect_struct("CvtScalePk8")?; Ok(Op::CvtScalePk8 { kind: FromIr::from_ir(v.field("kind")?)?, srcs: FromIr::from_ir(v.field("srcs")?)?, scale: FromIr::from_ir(v.field("scale")?)? }) }
+            "DequantPk8Bf16" => { v.expect_struct("DequantPk8Bf16")?; Ok(Op::DequantPk8Bf16 { fp8: FromIr::from_ir(v.field("fp8")?)?, src: FromIr::from_ir(v.field("src")?)?, scale: FromIr::from_ir(v.field("scale")?)?, sel: FromIr::from_ir(v.field("sel")?)? }) }
+            "PkMulBf16" => { v.expect_struct("PkMulBf16")?; Ok(Op::PkMulBf16 { a: FromIr::from_ir(v.field("a")?)?, b: FromIr::from_ir(v.field("b")?)?, sel: FromIr::from_ir(v.field("sel")?)? }) }
+            "LoadLdsTr4B64" => { v.expect_struct("LoadLdsTr4B64")?; Ok(Op::LoadLdsTr4B64 { addr: FromIr::from_ir(v.field("addr")?)? }) }
             "Raw" => { v.expect_struct("Raw")?; Ok(Op::Raw { text: FromIr::from_ir(v.field("text")?)?, reads: FromIr::from_ir(v.field("reads")?)?, ty: FromIr::from_ir(v.field("ty")?)?, scalar: FromIr::from_ir(v.field("scalar")?)?, dwords: FromIr::from_ir(v.field("dwords")?)? }) }
             "KernargSegment" => { v.expect_unit("KernargSegment")?; Ok(Op::KernargSegment) }
             "AddK" => { v.expect_struct("AddK")?; Ok(Op::AddK { a: FromIr::from_ir(v.field("a")?)?, k: FromIr::from_ir(v.field("k")?)? }) }
@@ -349,7 +353,7 @@ impl IrIds for Op {
             Op::FragCat { parts, dwords } => { IrIds::ids(&mut (*parts), fv, fr); IrIds::ids(&mut (*dwords), fv, fr); }
             Op::AtomicLds { op, addr, value } => { IrIds::ids(&mut (*op), fv, fr); IrIds::ids(&mut (*addr), fv, fr); IrIds::ids(&mut (*value), fv, fr); }
             Op::AtomicGlobal { op, base, byte_off, value } => { IrIds::ids(&mut (*op), fv, fr); IrIds::ids(&mut (*base), fv, fr); IrIds::ids(&mut (*byte_off), fv, fr); IrIds::ids(&mut (*value), fv, fr); }
-            Op::BufferAtomicRet { op, rsrc, voff, soff, imm, value } => { IrIds::ids(&mut (*op), fv, fr); IrIds::ids(&mut (*rsrc), fv, fr); IrIds::ids(&mut (*voff), fv, fr); IrIds::ids(&mut (*soff), fv, fr); IrIds::ids(&mut (*imm), fv, fr); IrIds::ids(&mut (*value), fv, fr); }
+            Op::BufferAtomicRet { op, rsrc, voff, soff, imm, value, cache } => { IrIds::ids(&mut (*op), fv, fr); IrIds::ids(&mut (*rsrc), fv, fr); IrIds::ids(&mut (*voff), fv, fr); IrIds::ids(&mut (*soff), fv, fr); IrIds::ids(&mut (*imm), fv, fr); IrIds::ids(&mut (*value), fv, fr); IrIds::ids(&mut (*cache), fv, fr); }
             Op::ReadLane { x, lane } => { IrIds::ids(&mut (*x), fv, fr); IrIds::ids(&mut (*lane), fv, fr); }
             Op::WriteLane { x, lane, old } => { IrIds::ids(&mut (*x), fv, fr); IrIds::ids(&mut (*lane), fv, fr); IrIds::ids(&mut (*old), fv, fr); }
             Op::Ballot { cond, hi } => { IrIds::ids(&mut (*cond), fv, fr); IrIds::ids(&mut (*hi), fv, fr); }
@@ -364,7 +368,11 @@ impl IrIds for Op {
             Op::PermlaneIdxGen { x, a } => { IrIds::ids(&mut (*x), fv, fr); IrIds::ids(&mut (*a), fv, fr); }
             Op::Cvt { op, srcs, sel } => { IrIds::ids(&mut (*op), fv, fr); IrIds::ids(&mut (*srcs), fv, fr); IrIds::ids(&mut (*sel), fv, fr); }
             Op::Mfma { kind, a, b, c, scale } => { IrIds::ids(&mut (*kind), fv, fr); IrIds::ids(&mut (*a), fv, fr); IrIds::ids(&mut (*b), fv, fr); IrIds::ids(&mut (*c), fv, fr); IrIds::ids(&mut (*scale), fv, fr); }
-            Op::Wmma { kind, a, b, c, scale, raw } => { IrIds::ids(&mut (*kind), fv, fr); IrIds::ids(&mut (*a), fv, fr); IrIds::ids(&mut (*b), fv, fr); IrIds::ids(&mut (*c), fv, fr); IrIds::ids(&mut (*scale), fv, fr); IrIds::ids(&mut (*raw), fv, fr); }
+            Op::Wmma { kind, a, b, c, scale, smod, raw } => { IrIds::ids(&mut (*kind), fv, fr); IrIds::ids(&mut (*a), fv, fr); IrIds::ids(&mut (*b), fv, fr); IrIds::ids(&mut (*c), fv, fr); IrIds::ids(&mut (*scale), fv, fr); IrIds::ids(&mut (*smod), fv, fr); IrIds::ids(&mut (*raw), fv, fr); }
+            Op::CvtScalePk8 { kind, srcs, scale } => { IrIds::ids(&mut (*kind), fv, fr); IrIds::ids(&mut (*srcs), fv, fr); IrIds::ids(&mut (*scale), fv, fr); }
+            Op::DequantPk8Bf16 { fp8, src, scale, sel } => { IrIds::ids(&mut (*fp8), fv, fr); IrIds::ids(&mut (*src), fv, fr); IrIds::ids(&mut (*scale), fv, fr); IrIds::ids(&mut (*sel), fv, fr); }
+            Op::PkMulBf16 { a, b, sel } => { IrIds::ids(&mut (*a), fv, fr); IrIds::ids(&mut (*b), fv, fr); IrIds::ids(&mut (*sel), fv, fr); }
+            Op::LoadLdsTr4B64 { addr } => { IrIds::ids(&mut (*addr), fv, fr); }
             Op::Raw { text, reads, ty, scalar, dwords } => { IrIds::ids(&mut (*text), fv, fr); IrIds::ids(&mut (*reads), fv, fr); IrIds::ids(&mut (*ty), fv, fr); IrIds::ids(&mut (*scalar), fv, fr); IrIds::ids(&mut (*dwords), fv, fr); }
             Op::KernargSegment => {}
             Op::AddK { a, k } => { IrIds::ids(&mut (*a), fv, fr); IrIds::ids(&mut (*k), fv, fr); }
@@ -386,6 +394,15 @@ impl FromIr for WmmaKind {
             "Fp8_16x16x64" => { v.expect_unit("Fp8_16x16x64")?; Ok(WmmaKind::Fp8_16x16x64) }
             "Fp8_16x16x128" => { v.expect_unit("Fp8_16x16x128")?; Ok(WmmaKind::Fp8_16x16x128) }
             "ScaleF4_32x16x128" => { v.expect_unit("ScaleF4_32x16x128")?; Ok(WmmaKind::ScaleF4_32x16x128) }
+            "Bf16_16x16x32" => { v.expect_unit("Bf16_16x16x32")?; Ok(WmmaKind::Bf16_16x16x32) }
+            "ScaleF8F8_16x16x128" => { v.expect_unit("ScaleF8F8_16x16x128")?; Ok(WmmaKind::ScaleF8F8_16x16x128) }
+            "ScaleF8F4_16x16x128" => { v.expect_unit("ScaleF8F4_16x16x128")?; Ok(WmmaKind::ScaleF8F4_16x16x128) }
+            "ScaleF4F8_16x16x128" => { v.expect_unit("ScaleF4F8_16x16x128")?; Ok(WmmaKind::ScaleF4F8_16x16x128) }
+            "ScaleF4F4_16x16x128" => { v.expect_unit("ScaleF4F4_16x16x128")?; Ok(WmmaKind::ScaleF4F4_16x16x128) }
+            "Scale16F8F8_16x16x128" => { v.expect_unit("Scale16F8F8_16x16x128")?; Ok(WmmaKind::Scale16F8F8_16x16x128) }
+            "Scale16F8F4_16x16x128" => { v.expect_unit("Scale16F8F4_16x16x128")?; Ok(WmmaKind::Scale16F8F4_16x16x128) }
+            "Scale16F4F8_16x16x128" => { v.expect_unit("Scale16F4F8_16x16x128")?; Ok(WmmaKind::Scale16F4F8_16x16x128) }
+            "Scale16F4F4_16x16x128" => { v.expect_unit("Scale16F4F4_16x16x128")?; Ok(WmmaKind::Scale16F4F4_16x16x128) }
             other => Err(v.err(format!("unknown WmmaKind variant `{other}`"))),
         }
     }
@@ -396,6 +413,15 @@ impl IrIds for WmmaKind {
             WmmaKind::Fp8_16x16x64 => {}
             WmmaKind::Fp8_16x16x128 => {}
             WmmaKind::ScaleF4_32x16x128 => {}
+            WmmaKind::Bf16_16x16x32 => {}
+            WmmaKind::ScaleF8F8_16x16x128 => {}
+            WmmaKind::ScaleF8F4_16x16x128 => {}
+            WmmaKind::ScaleF4F8_16x16x128 => {}
+            WmmaKind::ScaleF4F4_16x16x128 => {}
+            WmmaKind::Scale16F8F8_16x16x128 => {}
+            WmmaKind::Scale16F8F4_16x16x128 => {}
+            WmmaKind::Scale16F4F8_16x16x128 => {}
+            WmmaKind::Scale16F4F4_16x16x128 => {}
         }
     }
 }
@@ -415,6 +441,28 @@ impl IrIds for WmmaScale {
         IrIds::ids(&mut self.sa, fv, fr);
         IrIds::ids(&mut self.sb, fv, fr);
         IrIds::ids(&mut self.b_row1, fv, fr);
+    }
+}
+
+impl FromIr for CvtPk8Kind {
+    fn from_ir(v: &IrVal) -> Result<Self, IrErr> {
+        match v.name()? {
+            "Fp4F32" => { v.expect_unit("Fp4F32")?; Ok(CvtPk8Kind::Fp4F32) }
+            "Fp4Bf16" => { v.expect_unit("Fp4Bf16")?; Ok(CvtPk8Kind::Fp4Bf16) }
+            "Fp8F32" => { v.expect_unit("Fp8F32")?; Ok(CvtPk8Kind::Fp8F32) }
+            "Fp8Bf16" => { v.expect_unit("Fp8Bf16")?; Ok(CvtPk8Kind::Fp8Bf16) }
+            other => Err(v.err(format!("unknown CvtPk8Kind variant `{other}`"))),
+        }
+    }
+}
+impl IrIds for CvtPk8Kind {
+    fn ids(&mut self, fv: &mut dyn FnMut(&mut ValueId), fr: &mut dyn FnMut(&mut VarId)) {
+        match self {
+            CvtPk8Kind::Fp4F32 => {}
+            CvtPk8Kind::Fp4Bf16 => {}
+            CvtPk8Kind::Fp8F32 => {}
+            CvtPk8Kind::Fp8Bf16 => {}
+        }
     }
 }
 
@@ -915,6 +963,7 @@ impl FromIr for Stmt {
             "LayoutKey" => { v.expect_struct("LayoutKey")?; Ok(Stmt::LayoutKey { key: FromIr::from_ir(v.field("key")?)? }) }
             "Sys" => { v.expect_struct("Sys")?; Ok(Stmt::Sys { op: FromIr::from_ir(v.field("op")?)?, imm: FromIr::from_ir(v.field("imm")?)?, imm2: FromIr::from_ir(v.field("imm2")?)?, reads: FromIr::from_ir(v.field("reads")?)? }) }
             "LoadAsyncLds" => { v.expect_struct("LoadAsyncLds")?; Ok(Stmt::LoadAsyncLds { lds: FromIr::from_ir(v.field("lds")?)?, vaddr: FromIr::from_ir(v.field("vaddr")?)?, imm: FromIr::from_ir(v.field("imm")?)? }) }
+            "StoreAsyncLds" => { v.expect_struct("StoreAsyncLds")?; Ok(Stmt::StoreAsyncLds { lds: FromIr::from_ir(v.field("lds")?)?, vaddr: FromIr::from_ir(v.field("vaddr")?)?, imm: FromIr::from_ir(v.field("imm")?)? }) }
             "ExecFromMask" => { v.expect_struct("ExecFromMask")?; Ok(Stmt::ExecFromMask { mask: FromIr::from_ir(v.field("mask")?)? }) }
             "ExecSelect" => { v.expect_struct("ExecSelect")?; Ok(Stmt::ExecSelect { cond: FromIr::from_ir(v.field("cond")?)?, a: FromIr::from_ir(v.field("a")?)?, b: FromIr::from_ir(v.field("b")?)? }) }
             "AuthorWords" => { v.expect_struct("AuthorWords")?; Ok(Stmt::AuthorWords { words: FromIr::from_ir(v.field("words")?)? }) }
@@ -1018,6 +1067,7 @@ impl IrIds for Stmt {
             Stmt::LayoutKey { key } => { IrIds::ids(&mut (*key), fv, fr); }
             Stmt::Sys { op, imm, imm2, reads } => { IrIds::ids(&mut (*op), fv, fr); IrIds::ids(&mut (*imm), fv, fr); IrIds::ids(&mut (*imm2), fv, fr); IrIds::ids(&mut (*reads), fv, fr); }
             Stmt::LoadAsyncLds { lds, vaddr, imm } => { IrIds::ids(&mut (*lds), fv, fr); IrIds::ids(&mut (*vaddr), fv, fr); IrIds::ids(&mut (*imm), fv, fr); }
+            Stmt::StoreAsyncLds { lds, vaddr, imm } => { IrIds::ids(&mut (*lds), fv, fr); IrIds::ids(&mut (*vaddr), fv, fr); IrIds::ids(&mut (*imm), fv, fr); }
             Stmt::ExecFromMask { mask } => { IrIds::ids(&mut (*mask), fv, fr); }
             Stmt::ExecSelect { cond, a, b } => { IrIds::ids(&mut (*cond), fv, fr); IrIds::ids(&mut (*a), fv, fr); IrIds::ids(&mut (*b), fv, fr); }
             Stmt::AuthorWords { words } => { IrIds::ids(&mut (*words), fv, fr); }
@@ -1442,6 +1492,8 @@ impl FromIr for MemTy {
             "B96" => { v.expect_unit("B96")?; Ok(MemTy::B96) }
             "B128" => { v.expect_unit("B128")?; Ok(MemTy::B128) }
             "TrB8" => { v.expect_unit("TrB8")?; Ok(MemTy::TrB8) }
+            "Tr4B64" => { v.expect_unit("Tr4B64")?; Ok(MemTy::Tr4B64) }
+            "Tr16B128" => { v.expect_unit("Tr16B128")?; Ok(MemTy::Tr16B128) }
             other => Err(v.err(format!("unknown MemTy variant `{other}`"))),
         }
     }
@@ -1458,6 +1510,8 @@ impl IrIds for MemTy {
             MemTy::B96 => {}
             MemTy::B128 => {}
             MemTy::TrB8 => {}
+            MemTy::Tr4B64 => {}
+            MemTy::Tr16B128 => {}
         }
     }
 }

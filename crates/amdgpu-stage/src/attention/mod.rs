@@ -5,3 +5,4 @@ pub mod attn3;
 pub mod block3;
 pub mod state;
 pub mod mla;
+pub mod mla_v4;

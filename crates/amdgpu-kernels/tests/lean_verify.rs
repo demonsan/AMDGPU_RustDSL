@@ -149,6 +149,42 @@ fn positive_representative_gfx950_and_gfx1250_kernels() {
         .expect("all 6 representative gfx950 & gfx1250 kernels must pass Lean 4 verification");
 }
 
+/// The gfx1250 ISA probes of the block-scale converts, the new WMMA atoms, the transposing / async copies, the lane permutes, the cache
+/// hints, the f32 atomics, the opt-in clauses, the wave32 reductions and the non-matrix stage weave pass Lean 4 as one bundle.
+#[test]
+fn positive_gfx1250_isa_probes() {
+    let Some(env) = shared_lean_env() else {
+        return;
+    };
+    let names = [
+        "probe_g1250_cvt_pk8",
+        "probe_g1250_wmma_bf16",
+        "probe_g1250_wmma_scale_f8f8",
+        "probe_g1250_wmma_scale_f8f4",
+        "probe_g1250_wmma_scale_f4f4",
+        "probe_g1250_bpermute",
+        "probe_g1250_gtr16",
+        "probe_g1250_gtr4",
+        "probe_g1250_store_async",
+        "probe_g1250_nt",
+        "probe_g1250_atomics_f32",
+        "probe_g1250_clause",
+        "probe_g1250_wave32_reduce",
+        "probe_g1250_bweave_nonmatrix",
+        "probe_g1250_wmma_scale_mode2",
+        "probe_g1250_mx_fp4",
+        "probe_g1250_mx_fp8",
+    ];
+    let mut bundles = Vec::with_capacity(names.len());
+    for name in names {
+        let f = amdgpu_kernels::kernel_by_name(name).unwrap_or_else(|| panic!("missing kernel {name}"));
+        bundles.push(export_kernel_lean(&f, "gfx1250").unwrap_or_else(|e| panic!("export_kernel_lean({name}) failed: {e}")));
+    }
+    let refs: Vec<&_> = bundles.iter().collect();
+    let combined = combine_lean_bundles(&refs);
+    check_lean_with_env(env, &combined, "positive_gfx1250_isa_probe_bundle").expect("the new gfx1250 ISA probes must pass Lean 4 verification");
+}
+
 fn build_alias_reuse_race_kernel() -> amdgpu_dsl::Function {
     // 2 waves (64 threads): `B` reuses `A` (`lds_reuse("B", "A")`), wave 0 reads `A` while wave 1
     // writes `B` WITH NO separating workgroup barrier (`GV-TILE-ALIAS-RACE` / `ReusePairSafe` violation).

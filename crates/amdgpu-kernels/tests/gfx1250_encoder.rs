@@ -57,9 +57,73 @@ fn the_emitted_lines_encode_like_llvm_mc() {
         "ds_store_b64 v9, v[2:3] offset:8", "tensor_load_to_lds s[0:3], s[4:11]", "tensor_store_from_lds s[8:11], s[16:23], s[24:27], s[28:31]",
         "tensor_load_to_lds s[0:3], s[4:11] th:TH_LOAD_BYPASS scope:SCOPE_SYS", "s_wait_tensorcnt 0x3", "s_barrier_signal -3", "s_barrier_wait -3",
         "s_wait_loadcnt_dscnt 0x0", "s_set_vgpr_msb 0x41", "v_readfirstlane_b32 s7, v3", "s_mov_b32 s1, ttmp7",
-        "s_setreg_imm32_b32 hwreg(HW_REG_WAVE_MODE, 25, 1), 1", "v_wmma_f32_16x16x32_bf16 v[0:7], v[8:15], v[16:23], v[0:7]", "v_cmp_gt_f32_e64 s10, v1, v2", "s_barrier_signal_isfirst -1", "v_cvt_pk_fp8_f32 v95, v1, v2 op_sel:[0,0,1]", "v_cvt_pk_fp8_f32 v95, v1, v2", "global_atomic_add_u32 v5, v[2:3], v4, off th:TH_ATOMIC_RETURN", "global_atomic_add_u32 v5, v[2:3], v4, off offset:16 th:TH_ATOMIC_RETURN", "global_atomic_add_u32 v[2:3], v4, off", "global_wb scope:SCOPE_DEV", "v_cvt_pk_bf16_f32 v1, v2, v3", "v_cvt_pk_bf16_f32 v1, s2, v3", "ds_add_f32 v1, v2", "ds_add_f32 v1, v2 offset:1020", "ds_add_rtn_f32 v3, v1, v2", "ds_add_u32 v1, v2", "global_inv scope:SCOPE_DEV", "s_get_pc_i64 s[36:37]", "s_prefetch_inst s[36:37], 0x0, s38, 0", "s_prefetch_inst s[36:37], 0x100, s38, 3", "s_prefetch_inst s[2:3], 0x40, null, 1", "v_wmma_scale_f32_32x16x128_f4 v[16:31], v[0:15], v[8:15], v[16:31], v12, v17 matrix_a_reuse", "v_wmma_scale_f32_32x16x128_f4 v[16:31], v[0:15], v[8:15], v[16:31], v12, v17 matrix_a_reuse matrix_b_reuse", "v_wmma_f32_16x16x64_fp8_fp8 v[0:7], v[8:15], v[16:23], v[0:7] matrix_b_reuse", "v_wmma_f32_16x16x64_fp8_fp8 v[0:7], v[8:15], v[16:23], v[0:7] matrix_a_reuse", "v_pk_add_f32 v[20:21], v[16:17], v[16:17]", "v_pk_mul_f32 v[20:21], v[16:17], v[18:19]", "v_pk_fma_f32 v[20:21], v[16:17], v[18:19], v[22:23]", "s_wait_alu 0xf9f", "s_wait_alu 0xff83", "s_setreg_imm32_b32 hwreg(HW_REG_WAVE_SCHED_MODE, 0, 2), 2", "s_mov_b32 m0, 0x20001", "s_barrier_init m0", "s_barrier_join 1", "s_barrier_leave", "s_barrier_signal 1", "s_barrier_wait 1", "buffer_load_b32 v1, v2, s[4:7], null offen offset:16", "buffer_load_b128 v[4:7], off, s[8:11], s3 offset:64", "buffer_store_b16 v1, v2, s[4:7], s3 offen", "buffer_atomic_add_u32 v1, off, s[4:7], null offset:1024 th:TH_ATOMIC_RETURN", "v_cmp_lt_i32_e64 s12, v1, 5", "v_cndmask_b32_e64 v1, v2, v3, s10", "s_mov_b32 exec_lo, s10", "s_mov_b32 s11, exec_lo",
+        "s_setreg_imm32_b32 hwreg(HW_REG_WAVE_MODE, 25, 1), 1", "v_wmma_f32_16x16x32_bf16 v[0:7], v[8:15], v[16:23], v[0:7]", "v_cmp_gt_f32_e64 s10, v1, v2", "v_cmp_ne_u32_e64 s10, v1, 0", "v_cmp_ne_u32_e64 s10, v1, v2", "v_mbcnt_lo_u32_b32 v1, s10, 0", "v_mbcnt_lo_u32_b32 v7, s10, v3", "v_bcnt_u32_b32 v1, s10, 0", "v_bcnt_u32_b32 v7, s10, v3", "s_bcnt1_i32_b32 s5, s10", "s_barrier_signal_isfirst -1", "v_cvt_pk_fp8_f32 v95, v1, v2 op_sel:[0,0,1]", "v_cvt_pk_fp8_f32 v95, v1, v2", "global_atomic_add_u32 v5, v[2:3], v4, off th:TH_ATOMIC_RETURN", "global_atomic_add_u32 v5, v[2:3], v4, off offset:16 th:TH_ATOMIC_RETURN", "global_atomic_add_u32 v[2:3], v4, off", "global_wb scope:SCOPE_DEV", "v_cvt_pk_bf16_f32 v1, v2, v3", "v_cvt_pk_bf16_f32 v1, s2, v3", "ds_add_f32 v1, v2", "ds_add_f32 v1, v2 offset:1020", "ds_add_rtn_f32 v3, v1, v2", "ds_add_u32 v1, v2", "global_inv scope:SCOPE_DEV", "s_get_pc_i64 s[36:37]", "s_prefetch_inst s[36:37], 0x0, s38, 0", "s_prefetch_inst s[36:37], 0x100, s38, 3", "s_prefetch_inst s[2:3], 0x40, null, 1", "v_wmma_scale_f32_32x16x128_f4 v[16:31], v[0:15], v[8:15], v[16:31], v12, v17 matrix_a_reuse", "v_wmma_scale_f32_32x16x128_f4 v[16:31], v[0:15], v[8:15], v[16:31], v12, v17 matrix_a_reuse matrix_b_reuse", "v_wmma_f32_16x16x64_fp8_fp8 v[0:7], v[8:15], v[16:23], v[0:7] matrix_b_reuse", "v_wmma_f32_16x16x64_fp8_fp8 v[0:7], v[8:15], v[16:23], v[0:7] matrix_a_reuse", "v_pk_add_f32 v[20:21], v[16:17], v[16:17]", "v_pk_mul_f32 v[20:21], v[16:17], v[18:19]", "v_pk_fma_f32 v[20:21], v[16:17], v[18:19], v[22:23]", "s_wait_alu 0xf9f", "s_wait_alu 0xff83", "s_setreg_imm32_b32 hwreg(HW_REG_WAVE_SCHED_MODE, 0, 2), 2", "s_mov_b32 m0, 0x20001", "s_barrier_init m0", "s_barrier_join 1", "s_barrier_leave", "s_barrier_signal 1", "s_barrier_wait 1", "buffer_load_b32 v1, v2, s[4:7], null offen offset:16", "buffer_load_b128 v[4:7], off, s[8:11], s3 offset:64", "buffer_store_b16 v1, v2, s[4:7], s3 offen", "buffer_atomic_add_u32 v1, off, s[4:7], null offset:1024 th:TH_ATOMIC_RETURN", "v_cmp_lt_i32_e64 s12, v1, 5", "v_cndmask_b32_e64 v1, v2, v3, s10", "s_mov_b32 exec_lo, s10", "s_mov_b32 s11, exec_lo",
         "v_wmma_f32_16x16x64_fp8_fp8 v[32:39], v[8:15], v[16:23], 0",
         "v_wmma_scale_f32_32x16x128_f4 v[64:79], v[16:31], v[32:39], 0, v3, v4 matrix_b_scale:MATRIX_SCALE_ROW1", "global_prefetch_b8 v0, s[6:7] scope:SCOPE_SE", "global_load_b32 v1, v2, s[4:5] scope:SCOPE_SE",
+        // the block-scale converts of eight values
+        "v_cvt_scalef32_pk8_fp4_f32 v0, v[2:9], v10", "v_cvt_scalef32_pk8_fp4_bf16 v0, v[2:5], v10", "v_cvt_scalef32_pk8_fp8_f32 v[0:1], v[2:9], v10", "v_cvt_scalef32_pk8_fp8_bf16 v[0:1], v[2:5], v10",
+        "v_cvt_scalef32_pk8_fp4_f32 v100, v[102:109], v110",
+        // the scaled f8f6f4 WMMA: every operand format, the zero C, the reuse hints, B's scale from lanes 16..31
+        "v_wmma_scale_f32_16x16x128_f8f6f4 v[0:7], v[8:23], v[24:39], v[0:7], v40, v41",
+        "v_wmma_scale_f32_16x16x128_f8f6f4 v[0:7], v[8:23], v[24:39], 0, v40, v41",
+        "v_wmma_scale_f32_16x16x128_f8f6f4 v[0:7], v[8:23], v[24:31], v[0:7], v40, v41 matrix_b_fmt:MATRIX_FMT_FP4",
+        "v_wmma_scale_f32_16x16x128_f8f6f4 v[0:7], v[8:15], v[24:31], v[0:7], v40, v41 matrix_a_fmt:MATRIX_FMT_FP4 matrix_b_fmt:MATRIX_FMT_FP4",
+        // FP4 A x FP8 B (`WmmaKind::ScaleF4F8_16x16x128`, the operand-swapped FP8 x FP4: the `a8w4` `_etdm` window): 8-dword A, 16-dword B
+        "v_wmma_scale_f32_16x16x128_f8f6f4 v[0:7], v[8:15], v[24:39], v[0:7], v40, v41 matrix_a_fmt:MATRIX_FMT_FP4",
+        "v_wmma_scale_f32_16x16x128_f8f6f4 v[0:7], v[8:15], v[24:39], 0, v40, v41 matrix_a_fmt:MATRIX_FMT_FP4",
+        "v_wmma_scale_f32_16x16x128_f8f6f4 v[96:103], v[104:111], v[112:127], v[96:103], v140, v141 matrix_a_fmt:MATRIX_FMT_FP4 matrix_a_reuse",
+        "v_wmma_scale_f32_16x16x128_f8f6f4 v[0:7], v[8:15], v[24:31], 0, v40, v41 matrix_a_fmt:MATRIX_FMT_FP4 matrix_b_fmt:MATRIX_FMT_FP4 matrix_a_reuse",
+        "v_wmma_scale_f32_16x16x128_f8f6f4 v[0:7], v[8:23], v[24:39], v[0:7], v40, v41 matrix_a_fmt:MATRIX_FMT_BF8",
+        "v_wmma_scale_f32_16x16x128_f8f6f4 v[0:7], v[8:23], v[24:39], v[0:7], v40, v41 matrix_b_fmt:MATRIX_FMT_BF8",
+        "v_wmma_scale_f32_16x16x128_f8f6f4 v[0:7], v[8:23], v[24:39], v[0:7], v40, v41 matrix_b_scale:MATRIX_SCALE_ROW1",
+        "v_wmma_scale_f32_16x16x128_f8f6f4 v[0:7], v[8:23], v[24:39], v[0:7], v40, v41 matrix_a_scale:MATRIX_SCALE_ROW1",
+        "v_wmma_scale_f32_16x16x128_f8f6f4 v[0:7], v[8:23], v[24:39], v[0:7], v40, v41 matrix_a_scale:MATRIX_SCALE_ROW1 matrix_b_scale:MATRIX_SCALE_ROW1",
+        "v_wmma_scale_f32_16x16x128_f8f6f4 v[0:7], v[8:23], v[24:39], v[0:7], v40, v41 matrix_a_reuse matrix_b_reuse",
+        // scale16 f8f6f4 WMMA, standalone scale loads, block-scale BF16 dequant converts, packed bf16 mul, wide s_buffer_load, 4-group TDM gather
+        "v_wmma_scale16_f32_16x16x128_f8f6f4 v[0:7], v[8:23], v[24:39], v[0:7], v[40:41], v[42:43]",
+        "v_wmma_scale16_f32_16x16x128_f8f6f4 v[0:7], v[8:23], v[24:39], 0, v[40:41], v[42:43]",
+        "v_wmma_scale16_f32_16x16x128_f8f6f4 v[0:7], v[8:15], v[24:39], v[0:7], v[40:41], v[42:43] matrix_a_fmt:MATRIX_FMT_FP4 matrix_a_scale_fmt:MATRIX_SCALE_FMT_E4M3",
+        "v_wmma_scale16_f32_16x16x128_f8f6f4 v[0:7], v[8:15], v[24:39], 0, v[40:41], v[42:43] matrix_a_fmt:MATRIX_FMT_FP4 matrix_a_scale_fmt:MATRIX_SCALE_FMT_E4M3",
+        "v_wmma_scale16_f32_16x16x128_f8f6f4 v[0:7], v[8:15], v[24:39], v[0:7], v[40:41], v[42:43] matrix_a_fmt:MATRIX_FMT_FP4 matrix_a_scale:MATRIX_SCALE_ROW1 matrix_a_scale_fmt:MATRIX_SCALE_FMT_E4M3",
+        "v_wmma_scale16_f32_16x16x128_f8f6f4 v[0:7], v[8:23], v[24:31], v[0:7], v[40:41], v[42:43] matrix_b_fmt:MATRIX_FMT_FP4 matrix_b_scale:MATRIX_SCALE_ROW1 matrix_b_scale_fmt:MATRIX_SCALE_FMT_E4M3",
+        "v_wmma_scale16_f32_16x16x128_f8f6f4 v[0:7], v[8:15], v[24:31], v[0:7], v[40:41], v[42:43] matrix_a_fmt:MATRIX_FMT_FP4 matrix_b_fmt:MATRIX_FMT_FP4 matrix_a_scale_fmt:MATRIX_SCALE_FMT_E4M3 matrix_b_scale_fmt:MATRIX_SCALE_FMT_E4M3",
+        "v_wmma_scale16_f32_16x16x128_f8f6f4 v[0:7], v[8:15], v[24:39], v[0:7], v[40:41], v[42:43] matrix_a_fmt:MATRIX_FMT_FP4 matrix_a_scale_fmt:MATRIX_SCALE_FMT_E4M3 matrix_a_reuse matrix_b_reuse",
+        "v_wmma_ld_scale_paired_b32 v40, v41",
+        "v_wmma_ld_scale_paired_b32 v40, v41 matrix_a_scale:MATRIX_SCALE_ROW1 matrix_b_scale:MATRIX_SCALE_ROW1 matrix_a_scale_fmt:MATRIX_SCALE_FMT_E4M3 matrix_b_scale_fmt:MATRIX_SCALE_FMT_E4M3",
+        "v_wmma_ld_scale16_paired_b64 v[40:41], v[42:43]",
+        "v_wmma_ld_scale16_paired_b64 v[40:41], v[42:43] matrix_a_scale:MATRIX_SCALE_ROW1 matrix_b_scale:MATRIX_SCALE_ROW1 matrix_a_scale_fmt:MATRIX_SCALE_FMT_E4M3 matrix_b_scale_fmt:MATRIX_SCALE_FMT_E4M3 matrix_a_reuse matrix_b_reuse",
+        "v_cvt_scale_pk8_bf16_fp4 v[0:3], v4, v5",
+        "v_cvt_scale_pk8_bf16_fp4 v[0:3], v4, v5 scale_sel:1",
+        "v_cvt_scale_pk8_bf16_fp4 v[0:3], v4, v5 scale_sel:7",
+        "v_cvt_scale_pk8_bf16_fp8 v[0:3], v[4:5], v6",
+        "v_cvt_scale_pk8_bf16_fp8 v[0:3], v[4:5], v6 scale_sel:1",
+        "v_cvt_scale_pk8_bf16_fp8 v[0:3], v[4:5], v6 scale_sel:4",
+        "v_cvt_scale_pk8_bf16_fp8 v[0:3], v[4:5], v6 scale_sel:7",
+        "v_pk_mul_bf16 v0, v1, v2",
+        "v_pk_mul_bf16 v0, v1, v2 op_sel_hi:[1,0]",
+        "v_pk_mul_bf16 v0, v1, v2 op_sel:[0,1]",
+        "v_pk_mul_bf16 v0, v1, v2 op_sel:[1,1]",
+        "s_buffer_load_b64 s[4:5], s[8:11], s12 offset:0x10",
+        "s_buffer_load_b128 s[4:7], s[8:11], s12 offset:0x10",
+        "s_buffer_load_b256 s[16:23], s[8:11], s12 offset:0x0",
+        "s_buffer_load_b512 s[48:63], s[40:43], s101 offset:0x0",
+        "s_buffer_load_b512 s[48:63], s[40:43], null offset:0x40",
+        "tensor_load_to_lds s[28:31], s[32:39], s[48:51], s[52:55]",
+        "v_wmma_f32_16x16x32_bf16 v[0:7], v[8:15], v[16:23], 0", "v_wmma_f32_16x16x32_bf16 v[0:7], v[8:15], v[16:23], v[0:7] matrix_a_reuse matrix_b_reuse",
+        // the transposing / async copies, the f32 atomics
+        "ds_load_tr4_b64 v[0:1], v2", "ds_load_tr4_b64 v[0:1], v2 offset:16", "ds_load_tr16_b128 v[0:3], v2 offset:16", "global_load_tr4_b64 v[0:1], v[2:3], off", "global_load_tr16_b128 v[0:3], v[4:5], off",
+        "global_load_tr16_b128 v[0:3], v4, s[2:3] offset:32", "global_load_tr8_b64 v[0:1], v[2:3], off", "global_store_async_from_lds_b128 v[0:1], v2, off", "global_store_async_from_lds_b128 v[0:1], v2, off offset:16",
+        "global_atomic_add_f32 v[0:1], v2, off", "global_atomic_add_f32 v5, v[2:3], v4, off th:TH_ATOMIC_RETURN", "global_atomic_pk_add_bf16 v[0:1], v2, off offset:4", "global_atomic_pk_add_bf16 v5, v[2:3], v4, off th:TH_ATOMIC_RETURN",
+        // the cache hints: temporal hint and scope on loads / stores (global and buffer)
+        "global_load_b32 v1, v[2:3], off th:TH_LOAD_NT", "global_load_b32 v1, v[2:3], off th:TH_LOAD_NT scope:SCOPE_DEV", "global_load_b32 v1, v[2:3], off scope:SCOPE_SYS", "global_store_b32 v[2:3], v1, off th:TH_STORE_NT",
+        "global_store_b128 v[2:3], v[4:7], off offset:16 th:TH_STORE_NT scope:SCOPE_SYS", "buffer_load_b32 v1, v2, s[4:7], null offen th:TH_LOAD_NT", "buffer_load_b32 v1, v2, s[4:7], null offen scope:SCOPE_DEV",
+        "buffer_load_b32 v1, v2, s[4:7], null offen th:TH_LOAD_NT scope:SCOPE_SYS", "buffer_store_b32 v1, v2, s[4:7], null offen th:TH_STORE_NT scope:SCOPE_SE",
+        // the device-scope returning atomic of the cross-CTA arrival counters (`buffer_atomic_add_ret_dev`; `mega_mhc_gfx1250.cu`: `DEV = 2 << 3`)
+        "buffer_atomic_add_u32 v1, v2, s[4:7], null offen th:TH_ATOMIC_RETURN scope:SCOPE_DEV", "buffer_atomic_add_u32 v1, v2, s[4:7], null offen offset:16 th:TH_ATOMIC_RETURN scope:SCOPE_DEV",
+        "buffer_atomic_add_u32 v1, v2, s[4:7], null offen th:TH_ATOMIC_RETURN",
+        // clauses and the scalar exec save
+        "s_clause 0x0", "s_clause 0x3", "s_clause 0x3f", "s_and_saveexec_b32 s4, s5", "s_and_saveexec_b32 s4, exec_lo", "s_and_saveexec_b32 s4, 0x1234",
+        "ds_bpermute_b32 v1, v2, v3", "ds_permute_b32 v1, v2, v3 offset:8",
     ] {
         lines.push(l.to_string());
     }
@@ -98,6 +162,46 @@ fn the_emitted_lines_encode_like_llvm_mc() {
         }
     }
     assert!(bad.is_empty(), "{} of {} lines differ:\n{}", bad.len(), lines.len(), bad.join("\n"));
+}
+
+/// The documented byte-level forms of the new memory instructions (llvm-mc's bytes, written out): the async store names the 64-bit address first
+/// and the LDS source second (store = true: the data VGPR goes to bits 23.. of the second word), non-temporal hints set TH = 1 (bit 20).
+#[test]
+fn the_new_memory_forms_have_their_documented_bytes() {
+    let enc = |l: &str| amdgpu_codegen::amdgpu_target::gfx1250_co::encode_line(l, 0, &|_| Some(0)).unwrap_or_else(|e| panic!("{l}: {e}"));
+    assert_eq!(enc("global_store_async_from_lds_b128 v[0:1], v2, off"), [0x7c, 0x80, 0x19, 0xee, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00]);
+    assert_eq!(enc("global_load_b32 v1, v[2:3], off th:TH_LOAD_NT"), [0x7c, 0x00, 0x05, 0xee, 0x01, 0x00, 0x10, 0x00, 0x02, 0x00, 0x00, 0x00]);
+    assert_eq!(enc("global_store_b32 v[2:3], v1, off th:TH_STORE_NT"), [0x7c, 0x80, 0x06, 0xee, 0x00, 0x00, 0x90, 0x00, 0x02, 0x00, 0x00, 0x00]);
+    // the scaled f8f6f4 WMMA: scale prefix (op 0x35), then the matrix word (op 0x33; no px2 bit, no op_sel_hi default); FP4 A sets d2 bit 13, FP4 B bit 14
+    assert_eq!(
+        enc("v_wmma_scale_f32_16x16x128_f8f6f4 v[0:7], v[8:15], v[24:31], v[0:7], v40, v41 matrix_a_fmt:MATRIX_FMT_FP4 matrix_b_fmt:MATRIX_FMT_FP4"),
+        [0x00, 0x00, 0x35, 0xcc, 0x28, 0x53, 0x02, 0x02, 0x00, 0x60, 0x33, 0xcc, 0x08, 0x31, 0x02, 0x04]
+    );
+    // FP4 A x FP8 B (`WmmaKind::ScaleF4F8_16x16x128`, the operand-swapped `a8w4` `_etdm` atom): only `matrix_a_fmt` FP4 (d2 bit 13), 8-dword A, 16-dword B (llvm-mc's bytes)
+    assert_eq!(
+        enc("v_wmma_scale_f32_16x16x128_f8f6f4 v[0:7], v[8:15], v[24:39], v[0:7], v40, v41 matrix_a_fmt:MATRIX_FMT_FP4"),
+        [0x00, 0x00, 0x35, 0xcc, 0x28, 0x53, 0x02, 0x02, 0x00, 0x20, 0x33, 0xcc, 0x08, 0x31, 0x02, 0x04]
+    );
+    assert_eq!(
+        enc("v_wmma_scale_f32_16x16x128_f8f6f4 v[0:7], v[8:15], v[24:39], 0, v40, v41 matrix_a_fmt:MATRIX_FMT_FP4"),
+        [0x00, 0x00, 0x35, 0xcc, 0x28, 0x53, 0x02, 0x02, 0x00, 0x20, 0x33, 0xcc, 0x08, 0x31, 0x02, 0x02]
+    );
+    assert_eq!(
+        enc("v_wmma_scale_f32_16x16x128_f8f6f4 v[0:7], v[8:23], v[24:39], 0, v40, v41"),
+        [0x00, 0x00, 0x35, 0xcc, 0x28, 0x53, 0x02, 0x02, 0x00, 0x00, 0x33, 0xcc, 0x08, 0x31, 0x02, 0x02]
+    );
+    // scale16 f8f6f4 WMMA (prefix op 0x3A, E4M3 scale format bit 30, ROW1 bit 11), cvt_scale_pk8_bf16_{fp4,fp8}, TDM 4-group gather
+    assert_eq!(
+        enc("v_wmma_scale16_f32_16x16x128_f8f6f4 v[0:7], v[8:15], v[24:39], 0, v[40:41], v[42:43] matrix_a_fmt:MATRIX_FMT_FP4 matrix_a_scale_fmt:MATRIX_SCALE_FMT_E4M3"),
+        [0x00, 0x00, 0x3a, 0xcc, 0x28, 0x55, 0x02, 0x42, 0x00, 0x20, 0x33, 0xcc, 0x08, 0x31, 0x02, 0x02]
+    );
+    assert_eq!(
+        enc("v_wmma_scale16_f32_16x16x128_f8f6f4 v[0:7], v[8:15], v[24:39], v[0:7], v[40:41], v[42:43] matrix_a_fmt:MATRIX_FMT_FP4 matrix_a_scale:MATRIX_SCALE_ROW1 matrix_a_scale_fmt:MATRIX_SCALE_FMT_E4M3"),
+        [0x00, 0x08, 0x3a, 0xcc, 0x28, 0x55, 0x02, 0x42, 0x00, 0x20, 0x33, 0xcc, 0x08, 0x31, 0x02, 0x04]
+    );
+    assert_eq!(enc("v_cvt_scale_pk8_bf16_fp4 v[0:3], v4, v5"), [0x00, 0x00, 0xa0, 0xd6, 0x04, 0x0b, 0x02, 0x02]);
+    assert_eq!(enc("v_cvt_scale_pk8_bf16_fp8 v[0:3], v[4:5], v6 scale_sel:4"), [0x00, 0x20, 0xa9, 0xd6, 0x04, 0x0d, 0x02, 0x02]);
+    assert_eq!(enc("tensor_load_to_lds s[28:31], s[32:39], s[48:51], s[52:55]"), [0x01, 0x00, 0x71, 0xd0, 0x00, 0x00, 0x00, 0x7c, 0x1c, 0x20, 0x30, 0x34]);
 }
 
 /// Whole functions: the encoder's bytes of each probe equal the `.text` section clang assembles from the same text (branches and labels

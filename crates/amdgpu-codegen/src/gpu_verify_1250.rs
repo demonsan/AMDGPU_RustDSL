@@ -2819,6 +2819,7 @@ mod mode2 {
                     "s_wait_loadcnt" => Some(0u8),
                     "s_wait_storecnt" => Some(1),
                     "s_wait_dscnt" => Some(2),
+                    "s_wait_asynccnt" => Some(3),
                     _ => None,
                 } {
                     match parse_int(&ins.ops) {
@@ -2843,7 +2844,8 @@ mod mode2 {
                         let ops: Vec<&str> = rest.split(',').map(|x| x.trim().split_whitespace().next().unwrap_or("")).filter(|x| !x.is_empty()).collect();
                         let sl = crate::target::gfx1250::msb::slots(m, ops.len());
                         let valu_m = m.starts_with("v_");
-                        let load = !valu_m && (m.contains("load") || m.contains("_read") || (m.contains("atomic") && m.contains("rtn")));
+                        let is_async = m.contains("_async_") || m.starts_with("async_");
+                        let load = !valu_m && !is_async && (m.contains("load") || m.contains("_read") || (m.contains("atomic") && m.contains("rtn")));
                         let is_cmp = m.starts_with("v_cmp");
                         let first_is_dst = (valu_m && !is_cmp && m != "v_readfirstlane_b32" && !m.starts_with("v_readlane")) || load;
                         let dst_also_rd = m.starts_with("v_fmac") || m.starts_with("v_wmma") || m.starts_with("v_swmmac");
@@ -2870,8 +2872,21 @@ mod mode2 {
                     } else {
                         0
                     };
-                    let val_w = if valu && mn.starts_with("v_wmma_scale") && mn.ends_with("_f4") { 2 } else { 1 };
-                    let mem_ctr = if !valu { if mn.starts_with("ds_") { 2 } else if mn.contains("store") { 1 } else { 0 } } else { 0 };
+                    // (a block-scaled WMMA is a VOP3PX2 pair: it advances va_vdst twice; the converts `v_cvt_scalef32_pk8_*` and every other VALU once)
+                    let val_w = if valu && mn.starts_with("v_wmma_scale") { 2 } else { 1 };
+                    let mem_ctr = if !valu {
+                        if mn.contains("_async_") || mn.starts_with("async_") {
+                            3
+                        } else if mn.starts_with("ds_") {
+                            2
+                        } else if mn.contains("store") {
+                            1
+                        } else {
+                            0
+                        }
+                    } else {
+                        0
+                    };
                     let mem_class = if !valu { if mn.starts_with("ds_") { 1 } else if mn.starts_with("buffer_") { 2 } else { 0 } } else { 0 };
                     M2Action::Op { valu, val_class, val_w, mem_ctr, mem_class, roles }
                 } else {

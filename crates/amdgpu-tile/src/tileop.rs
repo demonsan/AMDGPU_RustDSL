@@ -198,6 +198,86 @@ pub fn group_allreduce(b: &mut FnBuilder, op: DppAluOp, x: ValueId, l: i64) -> V
     v
 }
 
+/// The combining instruction of a DPP ALU op (`wave_allreduce_w` / `group_allreduce_w`; the same set as `wave_allreduce`).
+pub fn combine_op(b: &mut FnBuilder, op: DppAluOp, p: ValueId, q: ValueId) -> ValueId {
+    let (a, c) = (Opnd::Val(p), Opnd::Val(q));
+    match op {
+        DppAluOp::AddF32 => b.let_(Op::AddF32(a, c)),
+        DppAluOp::MulF32 => b.let_(Op::MulF32(a, c)),
+        DppAluOp::MaxF32 => b.let_(Op::MaxF32(a, c)),
+        DppAluOp::MinF32 => b.let_(Op::Bin(amdgpu_dsl::BinOp::MinF32, a, c)),
+        DppAluOp::AddU32 => b.let_(Op::AddI32(a, c)),
+        DppAluOp::MaxI32 => b.let_(Op::Bin(amdgpu_dsl::BinOp::MaxI32, a, c)),
+        DppAluOp::MinI32 => b.let_(Op::MinI32(a, c)),
+        DppAluOp::MaxU32 => b.let_(Op::Bin(amdgpu_dsl::BinOp::MaxU32, a, c)),
+        DppAluOp::MinU32 => b.let_(Op::Bin(amdgpu_dsl::BinOp::MinU32, a, c)),
+        DppAluOp::AndB32 => b.let_(Op::AndI32(a, c)),
+        DppAluOp::OrB32 => b.let_(Op::Bin(amdgpu_dsl::BinOp::OrB32, a, c)),
+        DppAluOp::XorB32 => b.let_(Op::XorI32(a, c)),
+        DppAluOp::SubF32 => panic!("all-reduce: subtraction is not associative"),
+    }
+}
+
+/// All-reduce of `x` over the whole wave of `wave_lanes` lanes (32 or 64). 64 is `wave_allreduce`; 32 is `group_allreduce_w(.., 32, ..)`:
+/// the row all-reduce plus one `v_permlane16_swap` (no `v_permlane32_swap`: a wave32 has two rows).
+pub fn wave_allreduce_w(b: &mut FnBuilder, wave_lanes: u32, op: DppAluOp, x: ValueId) -> ValueId {
+    match wave_lanes {
+        64 => wave_allreduce(b, op, x),
+        32 => group_allreduce_w(b, 32, 32, op, x),
+        n => panic!("wave_allreduce_w: wave size {n} (32 or 64)"),
+    }
+}
+
+/// All-reduce over each aligned group of `l` lanes of a `wave_lanes`-lane wave; every lane of a group gets the group's result. 64 lanes: `group_allreduce`.
+/// Wave32: `l` = 1 (the value itself), 2, 4, 8, 16 (DPP `quad_perm` / `row_half_mirror` / `row_ror` steps, no lane invalid) or 32 (the row
+/// all-reduce, then the two 16-lane rows combined with one `v_permlane16_swap`, a `lane < 16` select and the combining instruction).
+pub fn group_allreduce_w(b: &mut FnBuilder, wave_lanes: u32, l: u32, op: DppAluOp, x: ValueId) -> ValueId {
+    match wave_lanes {
+        64 => return group_allreduce(b, op, x, l as i64),
+        32 => {}
+        n => panic!("group_allreduce_w: wave size {n} (32 or 64)"),
+    }
+    assert!([1, 2, 4, 8, 16, 32].contains(&l), "group_allreduce_w: group size {l} in a wave32");
+    if l == 1 {
+        return x;
+    }
+    let mut v = x;
+    let mut ctrls = vec![DppCtrl::QuadPerm([1, 0, 3, 2])];
+    if l >= 4 {
+        ctrls.push(DppCtrl::QuadPerm([2, 3, 0, 1]));
+    }
+    if l == 8 {
+        ctrls.push(DppCtrl::RowHalfMirror);
+    } else if l >= 16 {
+        ctrls.push(DppCtrl::RowRor(4));
+        ctrls.push(DppCtrl::RowRor(8));
+    }
+    for c in ctrls {
+        v = b.dpp_alu(op, Dpp::new(c), v, v, v);
+    }
+    if l == 32 {
+        // the two 16-lane rows hold the same row result in every lane: lane `i` combines with lane `i ^ 16` (ONE `v_permlane_xor_b32`: no lane-id compare, no select)
+        let float = matches!(op, DppAluOp::AddF32 | DppAluOp::SubF32 | DppAluOp::MulF32 | DppAluOp::MaxF32 | DppAluOp::MinF32);
+        let p = b.permlane_xor(v, 16, 32);
+        let p = if float { b.let_(Op::BitcastF32(Opnd::Val(p))) } else { p };
+        v = combine_op(b, op, v, p);
+    }
+    v
+}
+
+/// All-reduce over the 8 QUADS of a wave32 whose four lanes each hold the SAME value (the group value after a quad-level exchange): `row_xmask` 4 and 8 combine the four quads of a 16-lane row, ONE
+/// `v_permlane_xor_b32` 16 the two rows (3 VALU instructions; no lane-id compare, no LDS). Every lane gets the result.
+pub fn quad_allreduce_w32(b: &mut FnBuilder, op: DppAluOp, x: ValueId) -> ValueId {
+    let mut v = x;
+    for m in [4u8, 8] {
+        v = b.dpp_alu(op, Dpp::new(DppCtrl::RowXmask(m)), v, v, v);
+    }
+    let float = matches!(op, DppAluOp::AddF32 | DppAluOp::SubF32 | DppAluOp::MulF32 | DppAluOp::MaxF32 | DppAluOp::MinF32);
+    let p = b.permlane_xor(v, 16, 32);
+    let p = if float { b.let_(Op::BitcastF32(Opnd::Val(p))) } else { p };
+    combine_op(b, op, v, p)
+}
+
 /// A register tile held in a loop-carried fragment VARIABLE (an MFMA accumulator): elements are read through `frag16_lane` / `frag4_lane` views
 /// (no copy) and, for `F32`, bitcast to f32.
 #[derive(Clone, Copy, Debug, PartialEq)]

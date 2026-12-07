@@ -158,7 +158,11 @@ pub enum CmpTy { F32, I32, U32 }
 pub enum MemTy { U8, I8, U16, I16, B32, B64, B96, B128,
     /// gfx1250 `global_load_tr8_b64` (global loads only): 8 bytes per lane, transposed across the wave as `ds_load_tr8_b64` transposes
     /// (the lane layout is measured by `probe_g1250_gtr8`)
-    TrB8 }
+    TrB8,
+    /// gfx1250 `global_load_tr4_b64` (global loads only): 8 bytes per lane of 4-bit elements, transposed across the wave
+    Tr4B64,
+    /// gfx1250 `global_load_tr16_b128` (global loads only): 16 bytes per lane of 16-bit elements, transposed across the wave
+    Tr16B128 }
 
 /// The data of a `d16` load: one byte (zero- or sign-extended to 16 bits) or a 16-bit half, placed in the low (`hi: false`) or high half of
 /// the result dword. The other half is ZERO: on gfx950 (SRAM-ECC enabled) the d16 loads do not preserve the unused half (hardware probe).
@@ -201,35 +205,84 @@ pub enum WmmaKind {
     Fp8_16x16x128,
     /// `v_wmma_scale_f32_32x16x128_f4` (VOP3PX2; block 32, E8M0 scales in one VGPR each): A 16 dwords, B 8 dwords, C / D 16 dwords
     ScaleF4_32x16x128,
+    /// `v_wmma_f32_16x16x32_bf16`: A / B 8 dwords (16 bf16 per lane), C / D 8 dwords
+    Bf16_16x16x32,
+    /// `v_wmma_scale_f32_16x16x128_f8f6f4` with FP8 A and FP8 B (VOP3PX2; block 32, E8M0 scales in one VGPR each, below v256): A / B 16 dwords, C / D 8
+    ScaleF8F8_16x16x128,
+    /// ... FP8 A, FP4 B (`matrix_b_fmt:MATRIX_FMT_FP4`): A 16 dwords, B 8 dwords, C / D 8
+    ScaleF8F4_16x16x128,
+    /// ... FP4 A (`matrix_a_fmt:MATRIX_FMT_FP4`), FP8 B: A 8 dwords, B 16 dwords, C / D 8 (the operand-swapped form of `ScaleF8F4_16x16x128`: `D^T = B A^T`)
+    ScaleF4F8_16x16x128,
+    /// ... FP4 A and B (`matrix_a_fmt` / `matrix_b_fmt:MATRIX_FMT_FP4`): A / B 8 dwords, C / D 8
+    ScaleF4F4_16x16x128,
+    /// `v_wmma_scale16_f32_16x16x128_f8f6f4` (VOP3PX2; block 16, 2-VGPR scale pairs `Frag2` below v256): FP8 x FP8, FP8 x FP4, FP4 x FP8, FP4 x FP4
+    Scale16F8F8_16x16x128,
+    Scale16F8F4_16x16x128,
+    Scale16F4F8_16x16x128,
+    Scale16F4F4_16x16x128,
 }
 
 impl WmmaKind {
     pub const fn a_dwords(self) -> u32 {
         match self {
-            WmmaKind::Fp8_16x16x64 => 8,
-            WmmaKind::Fp8_16x16x128 | WmmaKind::ScaleF4_32x16x128 => 16,
+            WmmaKind::Fp8_16x16x64
+            | WmmaKind::Bf16_16x16x32
+            | WmmaKind::ScaleF4F4_16x16x128
+            | WmmaKind::ScaleF4F8_16x16x128
+            | WmmaKind::Scale16F4F4_16x16x128
+            | WmmaKind::Scale16F4F8_16x16x128 => 8,
+            WmmaKind::Fp8_16x16x128
+            | WmmaKind::ScaleF4_32x16x128
+            | WmmaKind::ScaleF8F8_16x16x128
+            | WmmaKind::ScaleF8F4_16x16x128
+            | WmmaKind::Scale16F8F8_16x16x128
+            | WmmaKind::Scale16F8F4_16x16x128 => 16,
         }
     }
     pub const fn b_dwords(self) -> u32 {
         match self {
-            WmmaKind::Fp8_16x16x64 | WmmaKind::ScaleF4_32x16x128 => 8,
-            WmmaKind::Fp8_16x16x128 => 16,
+            WmmaKind::Fp8_16x16x64
+            | WmmaKind::ScaleF4_32x16x128
+            | WmmaKind::Bf16_16x16x32
+            | WmmaKind::ScaleF8F4_16x16x128
+            | WmmaKind::ScaleF4F4_16x16x128
+            | WmmaKind::Scale16F8F4_16x16x128
+            | WmmaKind::Scale16F4F4_16x16x128 => 8,
+            WmmaKind::Fp8_16x16x128
+            | WmmaKind::ScaleF8F8_16x16x128
+            | WmmaKind::ScaleF4F8_16x16x128
+            | WmmaKind::Scale16F8F8_16x16x128
+            | WmmaKind::Scale16F4F8_16x16x128 => 16,
         }
     }
     pub const fn c_dwords(self) -> u32 {
         match self {
-            WmmaKind::Fp8_16x16x64 | WmmaKind::Fp8_16x16x128 => 8,
             WmmaKind::ScaleF4_32x16x128 => 16,
+            _ => 8,
+        }
+    }
+    pub const fn scale_dwords(self) -> u32 {
+        match self {
+            WmmaKind::Scale16F8F8_16x16x128
+            | WmmaKind::Scale16F8F4_16x16x128
+            | WmmaKind::Scale16F4F8_16x16x128
+            | WmmaKind::Scale16F4F4_16x16x128 => 2,
+            WmmaKind::ScaleF4_32x16x128
+            | WmmaKind::ScaleF8F8_16x16x128
+            | WmmaKind::ScaleF8F4_16x16x128
+            | WmmaKind::ScaleF4F8_16x16x128
+            | WmmaKind::ScaleF4F4_16x16x128 => 1,
+            _ => 0,
         }
     }
     pub const fn scaled(self) -> bool {
-        matches!(self, WmmaKind::ScaleF4_32x16x128)
+        self.scale_dwords() > 0
     }
-    /// issue repeat (MI450 rates: fp8 16x16x64 = 4, 16x16x128 = 8, f4 32x16x128 = 8)
+    /// issue repeat (MI450 rates: fp8 16x16x64 = 4, 16x16x128 = 8, f4 32x16x128 = 8, bf16 16x16x32 = 8, scaled f8f6f4 16x16x128 = 8, F4 x F4 = 4)
     pub const fn passes(self) -> u8 {
         match self {
-            WmmaKind::Fp8_16x16x64 => 4,
-            WmmaKind::Fp8_16x16x128 | WmmaKind::ScaleF4_32x16x128 => 8,
+            WmmaKind::Fp8_16x16x64 | WmmaKind::ScaleF4F4_16x16x128 | WmmaKind::Scale16F4F4_16x16x128 => 4,
+            _ => 8,
         }
     }
     pub const fn mnemonic(self) -> &'static str {
@@ -237,6 +290,15 @@ impl WmmaKind {
             WmmaKind::Fp8_16x16x64 => "v_wmma_f32_16x16x64_fp8_fp8",
             WmmaKind::Fp8_16x16x128 => "v_wmma_f32_16x16x128_fp8_fp8",
             WmmaKind::ScaleF4_32x16x128 => "v_wmma_scale_f32_32x16x128_f4",
+            WmmaKind::Bf16_16x16x32 => "v_wmma_f32_16x16x32_bf16",
+            WmmaKind::ScaleF8F8_16x16x128
+            | WmmaKind::ScaleF8F4_16x16x128
+            | WmmaKind::ScaleF4F8_16x16x128
+            | WmmaKind::ScaleF4F4_16x16x128 => "v_wmma_scale_f32_16x16x128_f8f6f4",
+            WmmaKind::Scale16F8F8_16x16x128
+            | WmmaKind::Scale16F8F4_16x16x128
+            | WmmaKind::Scale16F4F8_16x16x128
+            | WmmaKind::Scale16F4F4_16x16x128 => "v_wmma_scale16_f32_16x16x128_f8f6f4",
         }
     }
     /// the fragment type of an operand of `n` dwords
@@ -252,13 +314,55 @@ impl WmmaKind {
     }
 }
 
-/// The E8M0 block scales of a block-scaled WMMA: one VGPR each. `b_row1`: B's scales come from lanes 16..31 (`matrix_b_scale:MATRIX_SCALE_ROW1`;
-/// A's 32 x 128 scales use all 32 lanes).
+/// Scale format codes of `v_wmma_scale*` (`smod` bits 2:1 for A, 4:3 for B; `smod` bit 0 = `matrix_a_scale:MATRIX_SCALE_ROW1`).
+pub const WMMA_SCALE_E8: u8 = 0;
+pub const WMMA_SCALE_E5M3: u8 = 1;
+pub const WMMA_SCALE_E4M3: u8 = 2;
+
+/// The E8M0 block scales of a block-scaled WMMA: one VGPR each (or `Frag2` for `Scale16*`). `b_row1`: B's scales come from lanes 16..31
+/// (`matrix_b_scale:MATRIX_SCALE_ROW1`; A's 32 x 128 scales use all 32 lanes).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct WmmaScale {
     pub sa: Opnd,
     pub sb: Opnd,
     pub b_row1: bool,
+}
+
+/// The gfx1250 block-scale conversions of eight values at once (`v_cvt_scalef32_pk8_*`): source element type and result format.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum CvtPk8Kind {
+    /// eight f32 (`Frag8`) -> eight FP4 E2M1 (`I32`)
+    Fp4F32,
+    /// eight bf16 (four packed dwords, `Frag4`) -> eight FP4 E2M1 (`I32`)
+    Fp4Bf16,
+    /// eight f32 (`Frag8`) -> eight FP8 E4M3 (`Frag2`)
+    Fp8F32,
+    /// eight bf16 (four packed dwords, `Frag4`) -> eight FP8 E4M3 (`Frag2`)
+    Fp8Bf16,
+}
+
+impl CvtPk8Kind {
+    /// dwords of the source fragment (8 f32 or 4 packed bf16 pairs)
+    pub const fn src_dwords(self) -> u32 {
+        match self {
+            CvtPk8Kind::Fp4F32 | CvtPk8Kind::Fp8F32 => 8,
+            CvtPk8Kind::Fp4Bf16 | CvtPk8Kind::Fp8Bf16 => 4,
+        }
+    }
+    pub const fn result_ty(self) -> DType {
+        match self {
+            CvtPk8Kind::Fp4F32 | CvtPk8Kind::Fp4Bf16 => DType::I32,
+            CvtPk8Kind::Fp8F32 | CvtPk8Kind::Fp8Bf16 => DType::Frag2,
+        }
+    }
+    pub const fn mnemonic(self) -> &'static str {
+        match self {
+            CvtPk8Kind::Fp4F32 => "v_cvt_scalef32_pk8_fp4_f32",
+            CvtPk8Kind::Fp4Bf16 => "v_cvt_scalef32_pk8_fp4_bf16",
+            CvtPk8Kind::Fp8F32 => "v_cvt_scalef32_pk8_fp8_f32",
+            CvtPk8Kind::Fp8Bf16 => "v_cvt_scalef32_pk8_fp8_bf16",
+        }
+    }
 }
 
 impl MmaKind {
@@ -521,17 +625,21 @@ impl MemTy {
             MemTy::U8 | MemTy::I8 => 1,
             MemTy::U16 | MemTy::I16 => 2,
             MemTy::B32 => 4,
-            MemTy::B64 | MemTy::TrB8 => 8,
+            MemTy::B64 | MemTy::TrB8 | MemTy::Tr4B64 => 8,
             MemTy::B96 => 12,
-            MemTy::B128 => 16,
+            MemTy::B128 | MemTy::Tr16B128 => 16,
         }
     }
     pub fn value_ty(self) -> DType {
         match self {
-            MemTy::B64 | MemTy::TrB8 => DType::Frag2,
-            MemTy::B96 | MemTy::B128 => DType::Frag4,
+            MemTy::B64 | MemTy::TrB8 | MemTy::Tr4B64 => DType::Frag2,
+            MemTy::B96 | MemTy::B128 | MemTy::Tr16B128 => DType::Frag4,
             _ => DType::I32,
         }
+    }
+    /// A transposing form (`TrB8`, `Tr4B64`, `Tr16B128`): exists for gfx1250 global loads only.
+    pub fn transposing(self) -> bool {
+        matches!(self, MemTy::TrB8 | MemTy::Tr4B64 | MemTy::Tr16B128)
     }
 }
 impl D16Ty {
@@ -816,8 +924,10 @@ pub enum Op {
     /// global atomic returning the old value (`global_atomic_<op> ... sc0`)
     AtomicGlobal { op: AtomicOp, base: Opnd, byte_off: u32, value: Opnd },
     /// returning buffer atomic (`buffer_atomic_add ... sc0`, AddU32): the old value. Lanes whose offset is out of range (`>= num_records`) are
-    /// dropped by the range check before reaching L2 and return 0 - a per-lane mask: e.g. only lane 0 takes a ticket (no same-address storm)
-    BufferAtomicRet { op: AtomicOp, rsrc: Opnd, voff: Option<Opnd>, soff: Opnd, imm: u32, value: Opnd },
+    /// dropped by the range check before reaching L2 and return 0 - a per-lane mask: e.g. only lane 0 takes a ticket (no same-address storm).
+    /// `cache.sc1`: the device-coherent form (`scope:SCOPE_DEV` on gfx1250: a cross-CTA arrival counter must be performed at device scope, never against a stale
+    /// per-WGP / per-CU cache state; the gfx950 spelling is unchanged: atomics are performed at L2 there)
+    BufferAtomicRet { op: AtomicOp, rsrc: Opnd, voff: Option<Opnd>, soff: Opnd, imm: u32, value: Opnd, cache: CachePolicy },
     /// `v_readlane_b32`: lane `lane`'s value of `x` (wave-uniform result)
     ReadLane { x: Opnd, lane: u8 },
     /// `v_writelane_b32`: `old` with lane `lane` replaced by the (uniform) `x` (a non-uniform `x` is read from the first active lane)
@@ -858,7 +968,18 @@ pub enum Op {
     /// gfx1250: D = A x B + C (`c: None`: zero accumulator) of the WMMA `kind`; result `kind.acc_ty()`; `scale` exactly for the scaled kinds
     /// `raw`: exact replays only, the author's instruction words (their reuse hints and the fields an assembler fills differently); the
     /// operands still state the dataflow and must name the registers the words encode
-    Wmma { kind: WmmaKind, a: Opnd, b: Opnd, c: Option<Opnd>, scale: Option<WmmaScale>, raw: Option<Vec<u32>> },
+    Wmma { kind: WmmaKind, a: Opnd, b: Opnd, c: Option<Opnd>, scale: Option<WmmaScale>, smod: u8, raw: Option<Vec<u32>> },
+    /// gfx1250 `v_cvt_scalef32_pk8_*`: eight values (`srcs`: a `Frag8` of f32 for the `*F32` kinds, a `Frag4` of packed bf16 pairs for the `*Bf16`
+    /// kinds) converted to eight FP4 (result `I32`, one dword) or FP8 (`Frag2`) with the f32 factor `scale` (a power of two: the hardware uses
+    /// its exponent)
+    CvtScalePk8 { kind: CvtPk8Kind, srcs: Opnd, scale: Opnd },
+    /// gfx1250 `v_cvt_scale_pk8_bf16_{fp4,fp8}`: eight packed FP4 (`fp8 = false`, `src`: 1 dword) or FP8 (`fp8 = true`, `src`: `Frag2`) values
+    /// converted to eight BF16 (`Frag4`) with the E8M0 scale byte selected from `scale` by `sel` (`0..=7`: bit 0 = lanes 16..31, `[2:1]` = byte `(b0<<1)|b1`).
+    DequantPk8Bf16 { fp8: bool, src: Opnd, scale: Opnd, sel: u8 },
+    /// gfx1250 `v_pk_mul_bf16`: packed bf16 pair multiply (`sel` bits 1:0 = `op_sel[0..1]`, bits 3:2 = `op_sel_hi[0..1]`) -> `U32`.
+    PkMulBf16 { a: Opnd, b: Opnd, sel: u8 },
+    /// gfx1250 `ds_load_tr4_b64`: the 4-bit-element transposing LDS read, 8 bytes per lane -> `Frag2`
+    LoadLdsTr4B64 { addr: Opnd },
     /// Exact mode only: one instruction emitted VERBATIM (`text`, the author's spelling and encoding), for forms the DSL does not have yet.
     /// It reads `reads` and writes the value (`dwords` registers, SGPRs when `scalar`), pinned like every exact value. The compiler knows
     /// nothing else of it: no folding, no reordering (a pinned instruction), and its other effects (SCC, a second destination) are the
@@ -902,6 +1023,10 @@ impl Op {
             Op::LoadLdsTrB16 { .. } => DType::Frag2,
             Op::Mfma { kind, .. } => kind.acc_ty(),
             Op::Wmma { kind, .. } => kind.acc_ty(),
+            Op::CvtScalePk8 { kind, .. } => kind.result_ty(),
+            Op::DequantPk8Bf16 { .. } => DType::Frag4,
+            Op::PkMulBf16 { .. } => DType::U32,
+            Op::LoadLdsTr4B64 { .. } => DType::Frag2,
             Op::Raw { ty, .. } => *ty,
             Op::SysVal { op: SysValOp::GetPc, .. } | Op::SysVal { op: SysValOp::ShaderCycles, .. } => DType::Ptr,
             Op::SysVal { .. } => DType::I32,
@@ -1066,6 +1191,10 @@ impl Op {
             Op::Raw { reads, .. } => reads.clone(),
             Op::SysVal { .. } => vec![],
             Op::Salu { a, b, .. } => vec![*a, *b],
+            Op::CvtScalePk8 { srcs, scale, .. } => vec![*srcs, *scale],
+            Op::DequantPk8Bf16 { src, scale, .. } => vec![*src, *scale],
+            Op::PkMulBf16 { a, b, .. } => vec![*a, *b],
+            Op::LoadLdsTr4B64 { addr } => vec![*addr],
             Op::Wmma { a, b, c, scale, .. } => {
                 let mut v = vec![*a, *b];
                 v.extend(c.iter().copied());
@@ -1620,6 +1749,9 @@ pub enum Stmt {
     /// gfx1250 `global_load_async_to_lds_b128 lds, vaddr, off offset:imm`: each lane copies 16 bytes from the 64-bit address `vaddr` (+imm)
     /// to LDS byte `lds` (+imm), asynchronously (ASYNCcnt: `WaitCounter { Async }` completes it).
     LoadAsyncLds { lds: Opnd, vaddr: Opnd, imm: u32 },
+    /// gfx1250 `global_store_async_from_lds_b128 vaddr, lds, off offset:imm`: each lane copies 16 bytes from LDS byte `lds` (+imm) to the 64-bit
+    /// address `vaddr` (+imm), asynchronously (ASYNCcnt: `WaitCounter { Async }` completes it).
+    StoreAsyncLds { lds: Opnd, vaddr: Opnd, imm: u32 },
     /// wave32: EXEC = the lane mask `mask` (an I1 compare result held as a lane mask, e.g. in VCC) - `s_mov_b32 exec_lo, <mask>`
     ExecFromMask { mask: Opnd },
     /// wave32: EXEC = `cond` (a uniform I1 in SCC) ? `a` : `b` - `s_cselect_b32 exec_lo, a, b`
@@ -3155,7 +3287,14 @@ impl FnBuilder {
     /// Returning `buffer_atomic_add` (sc0): the old value per lane. Out-of-range lanes are dropped (return 0) - mask the lanes that must not
     /// take part with an out-of-range offset, e.g. `voff = select(tid == 0, off, 0x7fff_fff0)` for a single-lane ticket.
     pub fn buffer_atomic_add_ret(&mut self, rsrc: ValueId, voff: impl Into<Opnd>, soff: impl Into<Opnd>, imm: u32, value: impl Into<Opnd>) -> ValueId {
-        self.let_(Op::BufferAtomicRet { op: AtomicOp::AddU32, rsrc: Opnd::Val(rsrc), voff: Some(voff.into()), soff: soff.into(), imm, value: value.into() })
+        self.let_(Op::BufferAtomicRet { op: AtomicOp::AddU32, rsrc: Opnd::Val(rsrc), voff: Some(voff.into()), soff: soff.into(), imm, value: value.into(), cache: CachePolicy::NONE })
+    }
+    /// [`Self::buffer_atomic_add_ret`] at device scope (gfx1250 `scope:SCOPE_DEV`): the cross-CTA arrival counters of the last-arriver / rendezvous protocols
+    /// (`mega_mhc_gfx1250.cu`'s `DEV = 2 << 3`): the ticket and every poll of the counter are performed at device scope, so counter increments / returns of CTAs on other WGPs are never
+    /// observed through a stale WGP$ (`SCOPE_CU`) state.
+    #[track_caller]
+    pub fn buffer_atomic_add_ret_dev(&mut self, rsrc: ValueId, voff: impl Into<Opnd>, soff: impl Into<Opnd>, imm: u32, value: impl Into<Opnd>) -> ValueId {
+        self.let_(Op::BufferAtomicRet { op: AtomicOp::AddU32, rsrc: Opnd::Val(rsrc), voff: Some(voff.into()), soff: soff.into(), imm, value: value.into(), cache: CachePolicy { sc0: false, sc1: true, nt: false } })
     }
 
     #[track_caller]
@@ -3191,11 +3330,79 @@ impl FnBuilder {
     #[track_caller]
     /// gfx1250 WMMA (unscaled kinds).
     pub fn wmma(&mut self, kind: WmmaKind, a: impl Into<Opnd>, b: impl Into<Opnd>, c: Option<Opnd>) -> ValueId {
-        self.let_(Op::Wmma { kind, a: a.into(), b: b.into(), c, scale: None, raw: None })
+        self.let_(Op::Wmma { kind, a: a.into(), b: b.into(), c, scale: None, smod: 0, raw: None })
+    }
+    /// gfx1250 `v_cvt_scalef32_pk8_fp4_f32`: eight f32 values -> eight FP4 E2M1 in one dword (`I32`), each multiplied by the f32 power of two `scale` first.
+    #[track_caller]
+    pub fn cvt_scale_pk8_fp4_f32(&mut self, vals8: &[ValueId], scale: impl Into<Opnd>) -> ValueId {
+        self.cvt_scale_pk8(CvtPk8Kind::Fp4F32, vals8, scale)
+    }
+    /// gfx1250 `v_cvt_scalef32_pk8_fp4_bf16`: eight bf16 values (four packed dwords) -> eight FP4 E2M1 in one dword (`I32`).
+    #[track_caller]
+    pub fn cvt_scale_pk8_fp4_bf16(&mut self, packs4: &[ValueId], scale: impl Into<Opnd>) -> ValueId {
+        self.cvt_scale_pk8(CvtPk8Kind::Fp4Bf16, packs4, scale)
+    }
+    /// gfx1250 `v_cvt_scalef32_pk8_fp8_f32`: eight f32 values -> eight FP8 E4M3 (`Frag2`).
+    #[track_caller]
+    pub fn cvt_scale_pk8_fp8_f32(&mut self, vals8: &[ValueId], scale: impl Into<Opnd>) -> ValueId {
+        self.cvt_scale_pk8(CvtPk8Kind::Fp8F32, vals8, scale)
+    }
+    /// gfx1250 `v_cvt_scalef32_pk8_fp8_bf16`: eight bf16 values (four packed dwords) -> eight FP8 E4M3 (`Frag2`).
+    #[track_caller]
+    pub fn cvt_scale_pk8_fp8_bf16(&mut self, packs4: &[ValueId], scale: impl Into<Opnd>) -> ValueId {
+        self.cvt_scale_pk8(CvtPk8Kind::Fp8Bf16, packs4, scale)
+    }
+    /// A `v_cvt_scalef32_pk8_*` of the dwords `vals` (`kind.src_dwords()` of them; f32 values are taken as their bits) gathered into one fragment.
+    #[track_caller]
+    pub fn cvt_scale_pk8(&mut self, kind: CvtPk8Kind, vals: &[ValueId], scale: impl Into<Opnd>) -> ValueId {
+        assert_eq!(vals.len() as u32, kind.src_dwords(), "{kind:?}: {} source dwords", kind.src_dwords());
+        let parts: Vec<Opnd> = vals
+            .iter()
+            .map(|v| Opnd::Val(if self.f.value_tys[*v as usize] == DType::F32 { self.bitcast_i32(*v) } else { *v }))
+            .collect();
+        let frag = self.frag_cat(&parts);
+        self.cvt_scale_pk8_frag(kind, frag, scale)
+    }
+    /// A `v_cvt_scalef32_pk8_*` of an existing fragment (`Frag8` of f32 or `Frag4` of packed bf16).
+    #[track_caller]
+    pub fn cvt_scale_pk8_frag(&mut self, kind: CvtPk8Kind, srcs: impl Into<Opnd>, scale: impl Into<Opnd>) -> ValueId {
+        self.let_(Op::CvtScalePk8 { kind, srcs: srcs.into(), scale: scale.into() })
     }
     /// gfx1250 block-scaled WMMA.
     pub fn wmma_scaled(&mut self, kind: WmmaKind, a: impl Into<Opnd>, b: impl Into<Opnd>, c: Option<Opnd>, s: WmmaScale) -> ValueId {
-        self.let_(Op::Wmma { kind, a: a.into(), b: b.into(), c, scale: Some(s), raw: None })
+        self.let_(Op::Wmma { kind, a: a.into(), b: b.into(), c, scale: Some(s), smod: 0, raw: None })
+    }
+    /// gfx1250 block-scaled WMMA (`scale` or `scale16`) with explicit `a_row1` and scale format codes (`WMMA_SCALE_{E8,E5M3,E4M3}`).
+    #[track_caller]
+    pub fn wmma_scaled_ex(
+        &mut self,
+        kind: WmmaKind,
+        a: impl Into<Opnd>,
+        b: impl Into<Opnd>,
+        c: Option<Opnd>,
+        sa: impl Into<Opnd>,
+        sb: impl Into<Opnd>,
+        a_row1: bool,
+        b_row1: bool,
+        a_fmt: u8,
+        b_fmt: u8,
+    ) -> ValueId {
+        assert!(a_fmt <= 2 && b_fmt <= 2, "wmma scale format must be 0 (E8), 1 (E5M3), or 2 (E4M3)");
+        let smod = (a_row1 as u8) | ((a_fmt & 3) << 1) | ((b_fmt & 3) << 3);
+        let s = WmmaScale { sa: sa.into(), sb: sb.into(), b_row1 };
+        self.let_(Op::Wmma { kind, a: a.into(), b: b.into(), c, scale: Some(s), smod, raw: None })
+    }
+    /// gfx1250 `v_cvt_scale_pk8_bf16_{fp4,fp8}` (`fp8 = false`: 8 FP4 in 1 dword -> `Frag4`; `fp8 = true`: 8 FP8 in `Frag2` -> `Frag4`).
+    #[track_caller]
+    pub fn dequant_pk8_bf16(&mut self, fp8: bool, src: impl Into<Opnd>, scale: impl Into<Opnd>, sel: u8) -> ValueId {
+        assert!(sel < 8, "dequant_pk8_bf16: scale_sel must be in 0..8");
+        self.let_(Op::DequantPk8Bf16 { fp8, src: src.into(), scale: scale.into(), sel })
+    }
+    /// gfx1250 `v_pk_mul_bf16` (`op_sel = [s0, s1]`, `op_sel_hi = [h0, h1]`, each 0 or 1).
+    #[track_caller]
+    pub fn pk_mul_bf16(&mut self, a: impl Into<Opnd>, b: impl Into<Opnd>, op_sel: [u8; 2], op_sel_hi: [u8; 2]) -> ValueId {
+        let sel = (op_sel[0] & 1) | ((op_sel[1] & 1) << 1) | ((op_sel_hi[0] & 1) << 2) | ((op_sel_hi[1] & 1) << 3);
+        self.let_(Op::PkMulBf16 { a: a.into(), b: b.into(), sel })
     }
     pub fn mfma(&mut self, kind: MmaKind, a: impl Into<Opnd>, b: impl Into<Opnd>, c: Option<Opnd>) -> ValueId {
         self.let_(Op::Mfma { kind, a: a.into(), b: b.into(), c, scale: None })
@@ -3878,6 +4085,12 @@ impl FnBuilder {
         self.let_(Op::LoadLdsTrB8 { addr: addr.into() })
     }
 
+    /// gfx1250 `ds_load_tr4_b64` (4-bit elements, 8 bytes per lane) -> `Frag2`
+    #[track_caller]
+    pub fn load_lds_tr4_b64(&mut self, addr: impl Into<Opnd>) -> ValueId {
+        self.let_(Op::LoadLdsTr4B64 { addr: addr.into() })
+    }
+
     /// gfx1250 `ds_load_tr16_b128` (16-bit elements, 16 bytes per lane) -> `Frag4`
     #[track_caller]
     pub fn load_lds_tr16_b128(&mut self, addr: impl Into<Opnd>) -> ValueId {
@@ -3917,6 +4130,19 @@ impl FnBuilder {
     /// gfx1250 lane permute (`Op::Permlane`): `a` / `b` per `kind` (see there), the result starting as `old`.
     pub fn permlane(&mut self, kind: PermlaneKind, x: impl Into<Opnd>, a: impl Into<Opnd>, b: impl Into<Opnd>, old: impl Into<Opnd>, fi: bool, bc: bool) -> ValueId {
         self.let_(Op::Permlane { kind, x: x.into(), a: a.into(), b: b.into(), old: old.into(), fi, bc })
+    }
+    /// gfx1250 `v_permlane_xor_b32`: lane `i` of a group of `group` lanes reads lane `i ^ mask` of `x` (a full permutation: the 32-bit result is the bit pattern of `x`'s element; no `old`, no select). The cross-lane
+    /// exchange of a wave32 (`mask = 16, group = 32`: the two 16-lane rows) is ONE VALU instruction: prefer it, a DPP control or `permlane16_swap` to LDS (`ds_bpermute`) inside a wave.
+    #[track_caller]
+    pub fn permlane_xor(&mut self, x: impl Into<Opnd>, mask: i32, group: i32) -> ValueId {
+        let x = x.into();
+        self.permlane(PermlaneKind::Xor, x, mask, group, x, false, false)
+    }
+    /// gfx1250 `v_permlane_bcast_b32`: every lane of a group of `group` lanes reads lane `lane` of its group (a broadcast; the result is the bit pattern of `x`'s element).
+    #[track_caller]
+    pub fn permlane_bcast(&mut self, x: impl Into<Opnd>, lane: i32, group: i32) -> ValueId {
+        let x = x.into();
+        self.permlane(PermlaneKind::Bcast, x, lane, group, x, false, false)
     }
     /// gfx1250 `v_permlane_idx_gen_b32`.
     pub fn permlane_idx_gen(&mut self, x: impl Into<Opnd>, a: impl Into<Opnd>) -> ValueId {
@@ -4051,6 +4277,12 @@ impl FnBuilder {
         self.push_stmt(Stmt::LoadAsyncLds { lds: lds.into(), vaddr: vaddr.into(), imm });
     }
 
+    /// gfx1250: `global_store_async_from_lds_b128 vaddr, lds, off offset:imm`: each lane copies 16 bytes from LDS byte `lds` + imm to its 64-bit
+    /// address `vaddr` + imm, asynchronously (completed by `wait_counter(WaitCtr::Async, n)`).
+    pub fn store_async_lds_b128(&mut self, lds: impl Into<Opnd>, vaddr: impl Into<Opnd>, imm: u32) {
+        self.push_stmt(Stmt::StoreAsyncLds { lds: lds.into(), vaddr: vaddr.into(), imm });
+    }
+
     /// gfx1250: the shader-clock cycle counter (`s_get_shader_cycles_u64`), a wave-uniform 64-bit value (as a Ptr-typed pair; `PtrLo` gives
     /// the low word). A debugging / timing aid.
     pub fn shader_cycles(&mut self) -> ValueId {
@@ -4105,6 +4337,19 @@ impl FnBuilder {
     /// gfx1250: eight uniform words in consecutive SGPRs (a tensor descriptor's group 1).
     pub fn sgpr_cat8(&mut self, words: [Opnd; 8]) -> ValueId {
         self.let_(Op::SgprCat8 { words })
+    }
+
+    /// `tensor_desc_2d` for TDM 2D Gather with 32-bit row indices (`g0[0] = 0xc000_0001`: valid + 32-bit gather mode); pass `(g2, g3)` (4 int32
+    /// row indices each, 8 gathered rows total) to `tensor_load_to_lds`.
+    pub fn tensor_desc_2d_gather(&mut self, t: &TensorTile, base: Opnd, byte_off: Opnd, lds_addr: Opnd) -> (ValueId, ValueId) {
+        let (_, g1) = self.tensor_desc_2d(t, base, byte_off, lds_addr);
+        let p = self.let_(Op::PtrAdd { base, byte_off });
+        let lo = self.let_(Op::PtrLo(Opnd::Val(p)));
+        let hi = self.let_(Op::PtrHi(Opnd::Val(p)));
+        let hm = self.let_(Op::AndI32(Opnd::Val(hi), Opnd::I32(0x01ff_ffff)));
+        let w3 = self.let_(Op::AddI32(Opnd::Val(hm), Opnd::I32(0x8000_0000u32 as i32)));
+        let g0 = self.let_(Op::RsrcCat { words: [Opnd::I32(0xc000_0001u32 as i32), lds_addr, Opnd::Val(lo), Opnd::Val(w3)] });
+        (g0, g1)
     }
 
     /// gfx1250: the tensor descriptor groups 0 and 1 of a 1-D / 2-D tile `t` whose first element is at `base + byte_off` (a uniform pointer
@@ -4327,8 +4572,8 @@ fn check_mem_stmt(f: &Function, st: &Stmt) -> Vec<String> {
     let mut e = Vec::new();
     let data = |e: &mut Vec<String>, value: Opnd, ty: MemTy, hi: bool| {
         let want = match ty {
-            MemTy::B64 | MemTy::TrB8 => Some(DType::Frag2),
-            MemTy::B96 | MemTy::B128 => Some(DType::Frag4),
+            MemTy::B64 | MemTy::TrB8 | MemTy::Tr4B64 => Some(DType::Frag2),
+            MemTy::B96 | MemTy::B128 | MemTy::Tr16B128 => Some(DType::Frag4),
             _ => None,
         };
         match (want, opnd_ty(f, value)) {
@@ -4454,7 +4699,13 @@ fn check_wmma(f: &Function, kind: WmmaKind, a: Opnd, b: Opnd, c: Option<Opnd>, s
     }
     if let Some(s) = scale {
         for (what, o) in [("scale A", s.sa), ("scale B", s.sb)] {
-            if let Err(x) = expect_int(f, o, &format!("wmma {what}")) {
+            if kind.scale_dwords() == 2 {
+                match opnd_ty(f, o) {
+                    Ok(DType::Frag2) => {}
+                    Ok(t) => e.push(format!("wmma {what}: expected Frag2, found {}", t.name())),
+                    Err(x) => e.push(x),
+                }
+            } else if let Err(x) = expect_int(f, o, &format!("wmma {what}")) {
                 e.push(x);
             }
         }
@@ -4474,7 +4725,45 @@ fn check_mem_op(f: &Function, op: &Op) -> Vec<String> {
                 e.push(format!("global load: byte offset {byte_off} exceeds the 13-bit signed immediate (4095)"));
             }
         }
-        Op::BufferLoadN { ty: MemTy::TrB8, .. } | Op::LoadLdsN { ty: MemTy::TrB8, .. } => e.push("the transposing 8-byte form (MemTy::TrB8) exists for global loads only (gfx1250 global_load_tr8_b64)".into()),
+        Op::BufferLoadN { ty, .. } | Op::LoadLdsN { ty, .. } if ty.transposing() => e.push(format!("the transposing form (MemTy::{ty:?}) exists for global loads only (gfx1250 global_load_tr*)")),
+        Op::CvtScalePk8 { kind, srcs, scale } => {
+            let want = if kind.src_dwords() == 8 { DType::Frag8 } else { DType::Frag4 };
+            match opnd_ty(f, *srcs) {
+                Ok(t) if t == want => {}
+                Ok(t) => e.push(format!("cvt_scale_pk8 {kind:?}: sources expected {}, found {}", want.name(), t.name())),
+                Err(x) => e.push(x),
+            }
+            if let Err(x) = expect_float(f, *scale, "cvt_scale_pk8 scale") {
+                e.push(x);
+            }
+        }
+        Op::DequantPk8Bf16 { fp8, src, scale, sel } => {
+            if *sel >= 8 {
+                e.push(format!("dequant_pk8_bf16: scale_sel {sel} exceeds 7"));
+            }
+            if *fp8 {
+                match opnd_ty(f, *src) {
+                    Ok(DType::Frag2) => {}
+                    Ok(t) => e.push(format!("dequant_pk8_bf16 fp8: expected Frag2, found {}", t.name())),
+                    Err(x) => e.push(x),
+                }
+            } else if let Err(x) = expect_int(f, *src, "dequant_pk8_bf16 fp4 src") {
+                e.push(x);
+            }
+            if let Err(x) = expect_int(f, *scale, "dequant_pk8_bf16 scale") {
+                e.push(x);
+            }
+        }
+        Op::PkMulBf16 { a, b, sel } => {
+            if *sel >= 16 {
+                e.push(format!("pk_mul_bf16: sel {sel} exceeds 15"));
+            }
+            for (what, o) in [("a", *a), ("b", *b)] {
+                if let Err(x) = expect_int(f, o, &format!("pk_mul_bf16 {what}")) {
+                    e.push(x);
+                }
+            }
+        }
         Op::BufferLoadN { rsrc, voff, soff, imm, .. } => e.extend(check_buffer_access(f, *rsrc, *voff, *soff, *imm, 1)),
         Op::Mfma { kind, a, b, c, scale } => e.extend(check_mfma(f, *kind, *a, *b, *c, scale.as_ref())),
         Op::Wmma { kind, a, b, c, scale, .. } => e.extend(check_wmma(f, *kind, *a, *b, *c, scale.as_ref())),
@@ -4497,7 +4786,7 @@ fn check_mem_op(f: &Function, op: &Op) -> Vec<String> {
                 e.push(x);
             }
         }
-        Op::BufferAtomicRet { op, rsrc, voff, soff, imm, value } => {
+        Op::BufferAtomicRet { op, rsrc, voff, soff, imm, value, .. } => {
             if *op != AtomicOp::AddU32 {
                 e.push(format!("returning buffer atomic {op:?}: only AddU32"));
             }
@@ -4592,7 +4881,7 @@ fn check_mem_op(f: &Function, op: &Op) -> Vec<String> {
                 }
             }
         }
-        Op::LoadLdsN { addr, .. } | Op::LoadLdsD16 { addr, .. } | Op::LoadLds2 { addr, .. } | Op::LoadLdsTrB16 { addr } => {
+        Op::LoadLdsN { addr, .. } | Op::LoadLdsD16 { addr, .. } | Op::LoadLds2 { addr, .. } | Op::LoadLdsTrB16 { addr } | Op::LoadLdsTr4B64 { addr } => {
             if let Err(x) = expect_int(f, *addr, "lds load address") {
                 e.push(x);
             }
@@ -5202,7 +5491,7 @@ pub fn verify(f: &Function) -> Vec<String> {
                             }
                         }
                     }
-                    Op::LoadLdsTrB8 { addr } | Op::LoadLdsTr16B128 { addr } => {
+                    Op::LoadLdsTrB8 { addr } | Op::LoadLdsTr16B128 { addr } | Op::LoadLdsTr4B64 { addr } => {
                         if let Err(e) = expect_int(f, *addr, "lds transposing load address") {
                             errs.push(here(e));
                         }
@@ -5360,7 +5649,7 @@ pub fn verify(f: &Function) -> Vec<String> {
             // (the tensor operations' descriptor groups are checked by lowering: SGPR tuples of the right width)
             Stmt::WaitTensor { .. } | Stmt::TensorLoadToLds { .. } | Stmt::TensorStoreFromLds { .. } => {}
             Stmt::WaitCounter { .. } | Stmt::BarrierSignal { .. } | Stmt::BarrierWait { .. } | Stmt::SetVgprMsb { .. } | Stmt::WaitLdsWrites => {}
-            Stmt::Sys { .. } | Stmt::ExecFromMask { .. } | Stmt::ExecSelect { .. } | Stmt::LoadAsyncLds { .. } => {}
+            Stmt::Sys { .. } | Stmt::ExecFromMask { .. } | Stmt::ExecSelect { .. } | Stmt::LoadAsyncLds { .. } | Stmt::StoreAsyncLds { .. } => {}
             Stmt::LayoutKey { .. } | Stmt::Goto { .. } | Stmt::AuthorWords { .. } => {
                 if !f.exact {
                     errs.push(here("a layout key / goto outside exact mode".to_string()));
@@ -6031,7 +6320,7 @@ pub fn stmt_operands(st: &Stmt) -> Vec<Opnd> {
         Stmt::Raw { reads, .. } => reads.clone(),
         Stmt::Sys { reads, .. } => reads.clone(),
         Stmt::ExecFromMask { mask } => vec![*mask],
-        Stmt::LoadAsyncLds { lds, vaddr, .. } => vec![*lds, *vaddr],
+        Stmt::LoadAsyncLds { lds, vaddr, .. } | Stmt::StoreAsyncLds { lds, vaddr, .. } => vec![*lds, *vaddr],
         Stmt::ExecSelect { cond, a, b } => vec![*cond, *a, *b],
         Stmt::GotoIf { cond, .. } => vec![*cond],
         Stmt::TensorLoadToLds { g0, g1, g2, g3, .. } | Stmt::TensorStoreFromLds { g0, g1, g2, g3, .. } => {
@@ -6181,7 +6470,7 @@ pub fn uniform_values(f: &Function) -> (std::collections::HashSet<ValueId>, std:
                         | Op::Bpermute { .. } | Op::Permute { .. } | Op::Swizzle { .. } | Op::WriteLane { .. } | Op::PartnerMaxF32(..)
                         | Op::MfmaF16 { .. } | Op::MfmaF16Wide { .. } | Op::MfmaBf16Wide { .. } | Op::MfmaScaleFp8_32x32x64 { .. } | Op::MfmaFp8_32x32x64 { .. }
                         | Op::SmfmacFp8_16x16x128 { .. } | Op::Mfma { .. } | Op::AtomicLds { .. } | Op::AtomicGlobal { .. } | Op::BufferAtomicRet { .. } | Op::AtomicAddU32 { .. }
-                        | Op::Asm { .. } | Op::LoadLdsTrB8 { .. } | Op::LoadLdsTr4B8 { .. } | Op::LoadLdsTrB16 { .. } | Op::LoadLdsTr16B128 { .. } => false,
+                        | Op::Asm { .. } | Op::LoadLdsTrB8 { .. } | Op::LoadLdsTr4B8 { .. } | Op::LoadLdsTrB16 { .. } | Op::LoadLdsTr16B128 { .. } | Op::LoadLdsTr4B64 { .. } | Op::CvtScalePk8 { .. } | Op::DequantPk8Bf16 { .. } | Op::PkMulBf16 { .. } => false,
                         _ => op.operands().iter().all(|o| is_u(o, &u, &uvars)),
                     };
                     if uni {

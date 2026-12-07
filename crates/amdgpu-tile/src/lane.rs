@@ -32,6 +32,25 @@ impl Lane {
         let half = b.bind_i32(ev(lane).lshr(5));
         Lane { tid, lane, wave, j, half }
     }
+    /// `Lane::new` for a wave of `wave_lanes` lanes (32 or 64; 64 is `Lane::new`).
+    pub fn new_w(b: &mut FnBuilder, wave_lanes: u32) -> Lane {
+        let tid = b.let_(Op::WorkitemId);
+        Lane::from_tid_w(b, tid, wave_lanes)
+    }
+    /// `Lane::from_tid` for a wave of `wave_lanes` lanes. Wave32 (gfx1250): `lane = tid & 31`, `wave = tid >> 5`, `j = lane` (the 16x16
+    /// WMMA column index is `lane & 15`; callers derive it), `half = 0` (there is no second 32-lane half inside a wave).
+    pub fn from_tid_w(b: &mut FnBuilder, tid: ValueId, wave_lanes: u32) -> Lane {
+        match wave_lanes {
+            64 => Lane::from_tid(b, tid),
+            32 => {
+                let lane = b.bind_i32(ev(tid) & 31);
+                let wave = b.bind_i32(ev(tid).lshr(5));
+                let half = b.c_i32(0);
+                Lane { tid, lane, wave, j: lane, half }
+            }
+            n => panic!("Lane::from_tid_w: wave size {n} (32 or 64)"),
+        }
+    }
     pub fn tid(&self) -> I32 {
         ev(self.tid)
     }

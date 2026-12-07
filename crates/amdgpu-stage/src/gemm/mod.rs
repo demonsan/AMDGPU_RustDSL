@@ -6,5 +6,6 @@ pub mod formats;
 pub mod mma;
 pub mod tdm;
 pub mod tdm_f4;
+pub mod tdm_mx;
 
 pub use formats::{Elem, Scales};

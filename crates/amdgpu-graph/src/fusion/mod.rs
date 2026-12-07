@@ -5,6 +5,7 @@
 
 pub mod canonical;
 pub mod rules;
+pub mod rules_1250;
 
 use crate::opgraph::json::Json;
 
@@ -29,6 +30,8 @@ pub enum OpKind {
     Rope,
     /// x, gamma -> y: per-head RMSNorm (`eps`)
     QkNorm,
+    /// x0, gamma0, x1, gamma1 -> y0, y1: two RMSNorms of two slices in one launch (`eps`; gfx1250 fuses it with the two `QuantMx`)
+    DualRmsNorm,
     /// k, v, slot_mapping, key_cache, value_cache [, scales] -> (caches written in place; blocked fp8: k_scales, v_scales) (`layout`)
     KvCacheWrite,
     /// gating -> weights, ids (`k`, `renorm`)
@@ -44,10 +47,16 @@ pub enum OpKind {
     MlaAttention,
     /// q, k, v, o, do, lse -> dq, dk, dv: attention backward, hd128 bf16 BSHD (`causal`)
     AttentionBwd,
-    /// a, b [, a_scale, b_scale] -> c [M, N] bf16 = A B^T, B preshuffled (`kind`: bf16 | fp8_rowcol | i8_rowcol | fp8_blockscale | mxfp4)
+    /// a, b [, a_scale, b_scale] -> c [M, N] bf16 = A B^T, B preshuffled (`kind`: bf16 | fp8_rowcol | i8_rowcol | fp8_blockscale | mxfp4; gfx1250: mxfp8 | a8w4 | mxfp4 | bf16 | bf16_router)
     Gemm,
     /// a, b, b_scale [, a_scale] -> c: MXFP4-weight GEMM (`kind`: a16w4 | a8w4)
     GemmW4,
+    /// gfx1250: a [B, M, K], b [B, N, K] [, a_scale, b_scale] -> c [B, M, N] bf16: the batched GEMM of the MLA projections (`kind`: mxfp8 | bf16)
+    BatchedGemm,
+    /// gfx1250: x [M, N], bias [N] -> y [M, N]: the per-column bias add (fuses into the GEMM epilogue)
+    Bias,
+    /// gfx1250: x [T, 512], gamma [512] -> y [T / R, 512] (+ E8M0 scales): the hierarchical compressed KV, `R` latent rows mean-pooled and RMSNorm'ed (`r`, `to`: bf16 | fp8, `eps`)
+    CompressKv,
     /// x, w -> y: implicit-GEMM convolution, bf16 NDHWC (`r`, `s`, `t`, `stride`, `pad`, `dil`, `rows`, `channels_out`)
     Conv,
     /// x [, weights] -> y [T, D]: the MoE top-k sum, weighted or plain
@@ -58,9 +67,24 @@ pub enum OpKind {
     Sample,
     /// logits, seq_lens | row_starts, row_ends -> indices: the sparse-attention indexer top-k (`mode`: decode | prefill, `next_n`)
     TopkPerRow,
+    /// gfx1250: q, k_cache, k_scale, head_w, page_table, ctx_lens [, q_scale (mxfp4)] -> logits [T, stride]: the DSA indexer's weighted multi-head scores over a paged index-key cache,
+    /// `sum_h head_w[t, h] relu(q[t, h] . K[k] * scale)` (`dtype`: fp8 | mxfp4)
+    PagedMqaLogits,
+    /// gfx1250: x [T, H, 128] -> q, scale: the orthonormal 32-point Walsh-Hadamard rotation of every MX block and the MX 1x32 quantization (`to`: mxfp8 | mxfp4); after a `Rope` with the attribute `inverse`
+    /// the rotation fuses with the inverse RoPE
+    RotateQuant,
     /// causal conv1d: fwd x, weight, bias, cu_seqlens, cache_indices, has_initial, conv_states -> out; update x, weight, bias, state
     /// [, state_indices] -> out (`mode`: fwd | update, `silu`, `max_seqlen`)
     CausalConv1d,
+    /// gfx1250: scores [M, E], bias [E] [, bias_alt [E], alt_mask [M] (dual bias)] -> weights [M, K] f32, ids [M, K] i32: the DSv4 expert gate (`score`: sqrtsoftplus | sigmoid, `k`, `routed_scale`,
+    /// sigmoid: `groups`, `topk_groups`; the renormalised weights are `routed_scale * s / sum(s of the chosen)`)
+    MoeGate,
+    /// gfx1250: x [M, D] bf16, topk_weights [M, K], topk_ids [M, K], w13 [E, 2 I, D / 2], w13_scale, w2 [E, D, I / 2], w2_scale [, shared_out [M, D]] -> y [M, D] bf16: the grouped MoE (route sort, quantizing
+    /// scatter, stage 1 + clamped SwiGLU + MX quantization, stage 2, weighted combine; `experts`, `inter`, `act`: a8w4 | a4w4, `limit`)
+    FusedMoE,
+    /// gfx1250: h_in [T, 4, D], sublayer_out [T, D], hc_fn [24, 4 D] f32, hc_scale [3] f32, hc_base [24] f32 -> h_out [T, 4, D], x_next [T, D]: the hyper-connection residual seam (`hc`: 4, `sinkhorn_iters`: 20, `hc_eps`,
+    /// `rms_eps`); fuses with the following `RmsNorm` + `QuantMx` (mxfp8)
+    HcSinkhornMix,
 }
 
 impl OpKind {
@@ -75,6 +99,7 @@ impl OpKind {
             "act_mul" => OpKind::ActMul,
             "rope" => OpKind::Rope,
             "qknorm" => OpKind::QkNorm,
+            "dual_rmsnorm" => OpKind::DualRmsNorm,
             "kvcache_write" => OpKind::KvCacheWrite,
             "topk_softmax" => OpKind::TopkSoftmax,
             "moe_experts" => OpKind::MoeExperts,
@@ -84,12 +109,20 @@ impl OpKind {
             "attention_bwd" => OpKind::AttentionBwd,
             "gemm" => OpKind::Gemm,
             "gemm_w4" => OpKind::GemmW4,
+            "bmm" => OpKind::BatchedGemm,
+            "bias" => OpKind::Bias,
+            "compress_kv" => OpKind::CompressKv,
             "conv" => OpKind::Conv,
             "moe_reduce" => OpKind::MoeReduce,
             "argmax" => OpKind::Argmax,
             "sample" => OpKind::Sample,
             "topk_per_row" => OpKind::TopkPerRow,
+            "paged_mqa_logits" => OpKind::PagedMqaLogits,
+            "rotate_quant" => OpKind::RotateQuant,
             "causal_conv1d" => OpKind::CausalConv1d,
+            "moe_gate" => OpKind::MoeGate,
+            "fused_moe" => OpKind::FusedMoE,
+            "hc_sinkhorn_mix" => OpKind::HcSinkhornMix,
             _ => return None,
         })
     }
@@ -98,24 +131,33 @@ impl OpKind {
         match self {
             OpKind::Add => (2, 2, 1, 1),
             OpKind::RmsNorm | OpKind::QkNorm => (2, 2, 1, 1),
+            OpKind::DualRmsNorm => (4, 4, 2, 2),
             OpKind::QuantToken | OpKind::QuantGroup | OpKind::QuantMx => (1, 1, 2, 2),
             OpKind::QuantStatic | OpKind::ActMul => (1, 1, 1, 1),
             OpKind::Rope => (3, 3, 1, 1),
             OpKind::KvCacheWrite => (5, 5, 0, 2),
             OpKind::TopkSoftmax => (1, 1, 2, 2),
             OpKind::MoeExperts => (5, 5, 1, 1),
-            OpKind::Attention => (3, 6, 1, 2),
+            OpKind::Attention => (3, 7, 1, 2),
             OpKind::PagedAttention => (5, 5, 1, 1),
             OpKind::MlaAttention => (4, 4, 1, 1),
             OpKind::AttentionBwd => (6, 6, 3, 3),
             OpKind::Gemm => (2, 4, 1, 1),
             OpKind::GemmW4 => (3, 4, 1, 1),
+            OpKind::BatchedGemm => (2, 4, 1, 1),
+            OpKind::Bias => (2, 2, 1, 1),
+            OpKind::CompressKv => (2, 2, 1, 2),
             OpKind::Conv => (2, 2, 1, 1),
             OpKind::MoeReduce => (1, 2, 1, 1),
             OpKind::Argmax => (1, 1, 1, 1),
             OpKind::Sample => (2, 2, 1, 1),
             OpKind::TopkPerRow => (2, 3, 1, 1),
+            OpKind::PagedMqaLogits => (6, 7, 1, 1),
+            OpKind::RotateQuant => (1, 1, 2, 2),
             OpKind::CausalConv1d => (4, 7, 1, 1),
+            OpKind::MoeGate => (2, 4, 2, 2),
+            OpKind::FusedMoE => (7, 8, 1, 1),
+            OpKind::HcSinkhornMix => (5, 5, 2, 2),
         }
     }
 }
@@ -299,6 +341,7 @@ pub struct Launch {
     pub py: &'static str,
     pub bind: Vec<(&'static str, String)>,
     pub params: Vec<(String, Json)>,
+    /// plan-owned workspaces (name, bytes); the contents are undefined at the start of a launch, EXCEPT a workspace whose name ends in `_ctr` (the arrival counters of a multi-CTA kernel): it is zeroed ONCE at allocation and every launch leaves it zero again
     pub workspaces: Vec<(String, i64)>,
     /// multi-kernel launches: each kernel with the tensors / workspaces it reads and writes, in launch order (empty for one kernel)
     pub steps: Vec<KStep>,
@@ -389,11 +432,57 @@ pub fn plan(g: &ModelGraph) -> Plan {
 /// `plan` with the fused rules switched off (`fuse = false`): every op through its single-op rule (the unfused reference plan of the
 /// numerics check, docs/l1-graph.md §7.3).
 pub fn plan_with(g: &ModelGraph, fuse: bool) -> Plan {
-    let mut rs: Vec<&Rule> = if fuse { rules::FUSED.iter().collect() } else { Vec::new() };
+    let rs: Vec<&Rule> = if fuse { rules::FUSED.iter().collect() } else { Vec::new() };
+    plan_rules(g, rs, vec![false; g.ops.len()], Vec::new(), rules::single)
+}
+
+/// The architectures the launch plans know (docs/l1-graph.md).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TargetArch {
+    /// MI355X (CDNA4, wave64): the shipped rules (`plan`)
+    Gfx950,
+    /// MI450 (wave32): the gfx1250 row / token families (`rules_1250`, docs/g1250-rows.md)
+    Gfx1250,
+}
+
+impl TargetArch {
+    pub fn from_name(s: &str) -> Option<TargetArch> {
+        match s {
+            "gfx950" => Some(TargetArch::Gfx950),
+            "gfx1250" => Some(TargetArch::Gfx1250),
+            _ => None,
+        }
+    }
+}
+
+/// Plans the graph for a target: `gfx950` is exactly [`plan`]; `gfx1250` fuses the row families (`rules_1250`: `Add + RmsNorm + QuantMx`, `RmsNorm +
+/// QuantMx`, `Add + RmsNorm`, `ActMul(silu, limit) + QuantMx`, `DualRmsNorm + 2 QuantMx`, `QkNorm + Rope + KvCacheWrite`) with the shape-regime kernels of
+/// `crate::dispatch::g1250_*`. Err: an unknown target.
+pub fn plan_for_target(g: &ModelGraph, target: &str) -> Result<Plan, String> {
+    match TargetArch::from_name(target).ok_or_else(|| format!("unknown target `{target}` (gfx950 | gfx1250)"))? {
+        TargetArch::Gfx950 => Ok(plan(g)),
+        TargetArch::Gfx1250 => {
+            let mut covered = vec![false; g.ops.len()];
+            let (duals, rejected) = rules_1250::match_dual(g, &covered);
+            let mut pre = Vec::new();
+            for (ops, l) in duals {
+                for &i in &ops {
+                    covered[i] = true;
+                }
+                pre.push((ops[0], l));
+            }
+            let mut p = plan_rules(g, rules_1250::FUSED_1250.iter().chain(rules_1250::FUSED_MHC_1250.iter()).collect(), covered, pre, rules_1250::single_1250);
+            p.rejected.extend(rejected.into_iter().map(|(at, why)| Rejected { rule: "dual_rmsnorm+quant_mx.g1250", at, why }));
+            Ok(p)
+        }
+    }
+}
+
+/// Maximal munch of `rules` (longest first) over the ops not yet `covered`, then `single` for the rest; `pre` are launches already planned (at their op index).
+fn plan_rules(g: &ModelGraph, mut rs: Vec<&Rule>, mut covered: Vec<bool>, pre: Vec<(usize, Launch)>, single: fn(&ModelGraph, usize) -> Result<Launch, String>) -> Plan {
     rs.sort_by_key(|r| std::cmp::Reverse(r.steps.len()));
-    let mut covered = vec![false; g.ops.len()];
     let mut out = Plan::default();
-    let mut launches: Vec<(usize, Launch)> = Vec::new();
+    let mut launches: Vec<(usize, Launch)> = pre;
     for s in 0..g.ops.len() {
         if covered[s] {
             continue;
@@ -417,7 +506,7 @@ pub fn plan_with(g: &ModelGraph, fuse: bool) -> Plan {
     }
     for (i, o) in g.ops.iter().enumerate() {
         if !covered[i] {
-            match rules::single(g, i) {
+            match single(g, i) {
                 Ok(l) => launches.push((i, l)),
                 Err(why) => out.errors.push((o.id.clone(), why)),
             }

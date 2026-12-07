@@ -67,7 +67,7 @@ pub fn build(m: &MFunction, insts: &[MInst], term: &Term, alu_across: bool) -> G
     // matrix op: the hardware does not interlock the matrix op's late source reads, so issuing the load sooner costs an s_wait_alu va_vdst
     // drain of the matrix pipe
     let wmma_war: u32 = std::env::var("AMDC_SCHED_WMMA_WAR").ok().and_then(|v| v.parse().ok()).unwrap_or_else(|| WMMA_WAR.with(|c| c.get()));
-    let is_mm = |op: MOp| matches!(op, MOp::VWmmaScaleF32_32x16x128F4 | MOp::VWmmaScaleF32_32x16x128F4Z);
+    let is_mm = |op: MOp| op.is_wmma();
     for i in 0..n {
         let e = &eff[i];
         g.ver[i] = e.mem.as_ref().and_then(|a| a.base).and_then(|b| last_def.get(&b).copied());

@@ -54,6 +54,10 @@ pub enum Sym {
     Ka(u32),
     Grid(u8),
     Named(String),
+    /// Verifier-internal fresh variable that no `Ext` in a host `Contract` can construct.
+    Internal(u32),
+    /// Upper-bound slack variable `ub(s) - s >= 0` used by `nonneg_upper` / `nonneg_flipped`; unreachable from `Ext`.
+    Slack(Box<Sym>),
 }
 
 impl Sym {
@@ -62,6 +66,8 @@ impl Sym {
             Sym::Ka(o) => format!("ka(0x{o:X})"),
             Sym::Grid(a) => ["grid_x", "grid_y", "grid_z"][(*a as usize).min(2)].to_string(),
             Sym::Named(n) => n.clone(),
+            Sym::Internal(k) => format!("_internal_{k}"),
+            Sym::Slack(s) => format!("~{}", s.name()),
         }
     }
 }
@@ -183,7 +189,7 @@ impl Ctx {
             Some(v) => *v as i128,
             None => match s {
                 Sym::Grid(_) | Sym::Named(_) => 1,
-                Sym::Ka(_) => 0,
+                Sym::Ka(_) | Sym::Internal(_) | Sym::Slack(_) => 0,
             },
         }
     }
@@ -224,7 +230,7 @@ impl Ctx {
         for (mono, c) in &p.0 {
             if c.is_neg() {
                 for s in mono {
-                    if self.ub.contains_key(s) && !flip.contains(s) && !matches!(s, Sym::Named(n) if n.starts_with('~')) {
+                    if self.ub.contains_key(s) && !flip.contains(s) && !matches!(s, Sym::Slack(_)) {
                         flip.push(s.clone());
                     }
                 }
@@ -246,7 +252,7 @@ impl Ctx {
             let mut term = Poly::konst(*c);
             for s in mono {
                 let f = if flip.contains(s) {
-                    let u = Sym::Named(format!("~{}", s.name()));
+                    let u = Sym::Slack(Box::new(s.clone()));
                     cx.lb.insert(u.clone(), 0);
                     Poly::int(self.ub[s] as i128).sub(&Poly::sym(u))
                 } else {

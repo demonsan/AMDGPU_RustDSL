@@ -342,10 +342,23 @@ pub fn interleave_density(m: &mut MFunction, plan: &amdgpu_dsl::plan::KernelPlan
                 continue;
             }
             let mfma: Vec<usize> = in_skel.iter().copied().filter(|&i| crate::op_attrs::attrs(b.insts[i].op).cost.pipe == Pipe::Mfma).collect();
-            if mfma.is_empty() {
-                continue;
-            }
-            let per = in_fill.len().div_ceil(mfma.len());
+            // the anchors the fillers are woven behind: the matrix ops of the skeleton (exactly as before whenever it has any); a skeleton without
+            // one (the stages of a non-matrix kernel: loads, converts, reductions, stores) anchors on its memory ops, else its transcendentals,
+            // else every instruction of it
+            let anchors: Vec<usize> = if !mfma.is_empty() {
+                mfma
+            } else {
+                let on = |p: &[Pipe]| -> Vec<usize> { in_skel.iter().copied().filter(|&i| p.contains(&crate::op_attrs::attrs(b.insts[i].op).cost.pipe)).collect() };
+                let mem = on(&[Pipe::Vmem, Pipe::Lds]);
+                if !mem.is_empty() {
+                    mem
+                } else {
+                    let tr = on(&[Pipe::Trans]);
+                    if !tr.is_empty() { tr } else { in_skel.clone() }
+                }
+            };
+            let anchor_set: std::collections::HashSet<usize> = anchors.iter().copied().collect();
+            let per = in_fill.len().div_ceil(anchors.len());
             // ALU may cross the LDS-DMA fences (they order memory, not ALU), and a ring DMA is independent of the LDS reads of other
             // slots / rings (the wait pass keeps the slot dependences); every other edge of the dependence graph stays
             let g = {
@@ -403,7 +416,7 @@ pub fn interleave_density(m: &mut MFunction, plan: &amdgpu_dsl::plan::KernelPlan
                             }
                             done[s] = true;
                             ord.push(s);
-                            if crate::op_attrs::attrs(b.insts[s].op).cost.pipe == Pipe::Mfma {
+                            if anchor_set.contains(&s) {
                                 let mut k = 0;
                                 for &f in &in_fill {
                                     if k == density.unwrap_or(per) {

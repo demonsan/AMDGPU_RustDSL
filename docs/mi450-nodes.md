@@ -16,6 +16,10 @@ reported as `HANG`.
   selection are taken on the host). Hosts are built inside the same image (`mxbuild <compiler command>`); code objects assembled on the
   host run unchanged.
 
+`tools/mi450/g1250_node_run.sh` is the node-side half of the G1250 family harness (`g1250_run.py`): `emit` (code objects, CPU only), `stage` (harness + launcher library into the reference ROCm container), `warm` (`--warm-jit`: every
+vendor FlyDSL / Triton / HIP-JIT baseline is built and called once so that its on-disk cache is filled; outside the GPU lock, only while the lock is free) and `run` (ONE short invocation under the lock with `timeout -s KILL 90`).
+Every vendor JIT compile (minutes) belongs in `warm`, never in a locked run.
+
 ## 2. Picking and using a GPU
 
 - Take the per-GPU lock for timing / correctness runs; never run outside the lock and never hold it longer than the run.

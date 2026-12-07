@@ -386,6 +386,13 @@ pub fn mla_g1250_qh16_ws4() -> Function {
     with_mla_shipped_opts(mla_ws_with("mla_g1250_qh16_ws4", false, 64 | 256 | 4096 | 16384 | 65536 | 536870912 | 1073741824 | (1u64 << 34) | (1u64 << 35) | (1u64 << 36) | 1048576 | (1u64 << 48) | (1u64 << 52) | (1u64 << 53) | (1u64 << 55) | (1u64 << 56), false))
 }
 
+/// The `_ws4` recipe before 2026-11-30 (not in the registry): no `with_mla_shipped_opts`, no precomputed slot-row addresses (bit 56) - every LDS fragment address is computed right in front of its `ds_load`.
+/// The shipped `_ws4` hoists those address VALU ops into the prologue, so only this form still has the site (a VALU-written LDS address with two younger VALU issues) that
+/// `exact_1250::mode2_ws4_stale_address_wait_is_rejected` mutates (the 2026-11-21 mode-2 miscompile).
+pub fn mla_g1250_qh16_ws4_prev() -> Function {
+    with_mode2(with_vopd(mla_ws_with("mla_g1250_qh16_ws4_prev", false, 64 | 256 | 4096 | 65536 | 536870912 | 1073741824 | (1u64 << 34) | (1u64 << 35) | 1048576 | (1u64 << 53), false)))
+}
+
 /// `_ws` with wave pairs sharing a page (256 dims each), scalar loads and the odd tail page.
 pub fn mla_g1250_qh16_ws2() -> Function {
     // (2026-11-21: the pairwise merge with 8-byte packed direct stores: bits 33 .. 35; -1 % vs the merge + final pass)

@@ -14,6 +14,7 @@
 pub mod epilogue;
 pub mod frag;
 pub mod lane;
+pub mod mx;
 pub mod reduce;
 pub mod rows;
 pub mod shared;

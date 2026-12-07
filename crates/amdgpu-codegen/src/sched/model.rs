@@ -108,8 +108,9 @@ fn gfx1250_cost(op: MOp, c: OpCost) -> OpCost {
     let g = Grade::Experimental;
     match c.pipe {
         Pipe::Mfma => match op {
-            MOp::VWmmaF32_16x16x64Fp8 | MOp::VWmmaF32_16x16x64Fp8Z => co(Pipe::Mfma, 4, 4, 4, g),
+            MOp::VWmmaF32_16x16x64Fp8 | MOp::VWmmaF32_16x16x64Fp8Z | MOp::VWmmaScaleF32_16x16x128F4F4 | MOp::VWmmaScaleF32_16x16x128F4F4Z | MOp::VWmmaScale16F32_16x16x128F4F4 | MOp::VWmmaScale16F32_16x16x128F4F4Z => co(Pipe::Mfma, 4, 4, 4, g),
             MOp::VWmmaF32_16x16x128Fp8 | MOp::VWmmaF32_16x16x128Fp8Z | MOp::VWmmaScaleF32_32x16x128F4 | MOp::VWmmaScaleF32_32x16x128F4Z => co(Pipe::Mfma, 8, 8, 8, g),
+            MOp::VWmmaF32_16x16x32Bf16 | MOp::VWmmaF32_16x16x32Bf16Z | MOp::VWmmaScaleF32_16x16x128F8F8 | MOp::VWmmaScaleF32_16x16x128F8F8Z | MOp::VWmmaScaleF32_16x16x128F8F4 | MOp::VWmmaScaleF32_16x16x128F8F4Z | MOp::VWmmaScaleF32_16x16x128F4F8 | MOp::VWmmaScaleF32_16x16x128F4F8Z | MOp::VWmmaScale16F32_16x16x128F8F8 | MOp::VWmmaScale16F32_16x16x128F8F8Z | MOp::VWmmaScale16F32_16x16x128F8F4 | MOp::VWmmaScale16F32_16x16x128F8F4Z | MOp::VWmmaScale16F32_16x16x128F4F8 | MOp::VWmmaScale16F32_16x16x128F4F8Z => co(Pipe::Mfma, 8, 8, 8, g),
             _ => c,
         },
         Pipe::Valu => match op {

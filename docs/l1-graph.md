@@ -62,6 +62,12 @@ These are the ops of today's Python surface, named by what they compute rather t
 | `attention` | q, k, v → o (, lse) | `causal`, `scale`, `layout`: bshd |
 | `paged_attention` | q, k_cache, v_cache, block_table, context_lens → o | `page` |
 | `mla_attention` | q, kv_cache, block_table, context_lens → o | `page` |
+| `mla_attention` (gfx1250) | q [B, H, 576] fp8, kv_cache [NP, 64, 576], block_table, context_lens → o [B, H, 512] bf16 (sparse: kv [T, 576], topk_idx [B, K_top], the window pool) | `sparse`, `swa` |
+| `attention` (gfx1250, hd 192 / 128) | q, k [B, S, H, 192], v [B, S, H, 128] [, scales] [, block_indices] → o, lse | `causal`, `sparse` |
+| `compress_kv` (gfx1250) | x [R M, 512], gamma → y [M, 512] [, scale] | `r`, `to`: bf16 / fp8, `eps` |
+| `gemm` (gfx1250) | a, b [, a_scale, b_scale] → c [M, N] bf16 (the router: f32) | `kind`: mxfp8 / a8w4 / mxfp4 / bf16 / bf16_router |
+| `bmm` (gfx1250) | a [B, M, K], b [B, N, K] [, a_scale, b_scale] → c [B, M, N] | `kind`: mxfp8 / bf16 |
+| `bias` (gfx1250) | x [M, N], bias [N] → y | — (fuses into the GEMM epilogue) |
 | `argmax`, `sample`, `topk_per_row`, `moe_reduce`, `causal_conv1d`, ... | as the Python ops | as the Python ops |
 
 Every op also has a **single-op rule**, so any graph built from the vocabulary has a plan; fusion is an optimisation over that baseline.
@@ -187,6 +193,12 @@ The rule is the place where a future fusion would go. If sorting is folded into 
 - **Graph source.** For now graphs are hand-written JSON or built by Python helpers. Importing from a framework trace (torch.fx, vLLM model code) is out of scope for this layer.
 
 ## 10. Status
+
+- gfx1250 MLA (docs/g1250-mla-v4.md): `mla_attention`, the 192 / 128-wide `attention` and the new op `compress_kv` plan through `dispatch::g1250_mla_decode_plan_ex` (single CTA / KV split + `mla_reduce_g1250_d512_s<S>` through the `mla_po` / `mla_plse` workspaces / multi Q-tile heads), `g1250_mla_prefill_kernel`, `g1250_compress_kv_kernel`; `compose::g1250_mla_decode` / `g1250_mla_sparse` / `g1250_mla_prefill` / `g1250_compress_kv`.
+- gfx1250 (`fusion::plan_for_target(g, "gfx1250")`, docs/g1250-rows.md): the row / token families fuse through `fusion/rules_1250.rs` (the gfx950 `plan` is untouched; `plan_for_target(g, "gfx950")` is `plan`).
+- gfx1250 DSA indexer (docs/g1250-indexer.md): the new ops `paged_mqa_logits` and `rotate_quant` and the existing `topk_per_row` / `argmax` plan through `dispatch::g1250_mqa_logits_kernel` (+ `g1250_mqa_split`: the context chunks of the Small form), `g1250_topk_per_row_kernel`, `g1250_rotate_quant_kernel`, `g1250_argmax_kernel`; the fusion `rope_inverse+rotate_quant` folds a `rope` with the attribute `inverse` into the `_invrope` kernel; `compose::g1250_mqa_logits` / `g1250_topk_per_row` / `g1250_rotate_quant` / `g1250_dsa_indexer` (the `[rotate_quant, paged_mqa_logits, topk_per_row]` composition); `canonical::graphs_1250()` includes the end-to-end indexer -> sparse MLA decode graph.
+- gfx1250 MoE and hyper-connections (docs/g1250-moe-mhc.md): the new ops `moe_gate`, `fused_moe` and `hc_sinkhorn_mix` plan through `dispatch::g1250_moe_gate_kernel`, `g1250_moe_plan_ex` (Small `M <= 16`: `BM = 16` + atomic combine; Medium: `BM = 64`; Large: `BM = 128`; sort, quantizing scatter, grouped stage 1 / 2, `moe_gather_reduce`, the `moe_*` workspaces and per-kernel read / write steps) and `g1250_mhc_plan` (the single kernel; for `T <= 64` the split `dot_part` + `apply` with the `hc_ws` workspace); the fusion `hc_sinkhorn_mix+rmsnorm+quant_mx` folds the mHC seam, the RMSNorm and the MXFP8 quantization into one kernel; `compose::g1250_fused_moe` / `g1250_mhc`; `canonical::graphs_1250()` includes the full DSv4 decoder-block graph.
+- gfx1250 GEMMs (docs/g1250-gemm-compose.md): `gemm` (kinds `mxfp8`, `a8w4`, `mxfp4`, `bf16`, `bf16_router`) and the new ops `bmm` (batched GEMM) and `bias` plan through `dispatch::g1250_gemm_config_epi` / `g1250_bmm_kernel` (S / M / L regimes, split-K + `gemm_splitk_reduce_g1250_s<S>`); the fusions `gemm+bias+add`, `gemm+bias`, `gemm+quant_mx` fold the epilogue into the GEMM kernel; `compose::g1250_gemm` / `g1250_bmm` return the `Composition`.
 
 - **Step 1** (`l1-graph-step1`):
   - `amdgpu-graph::fusion` with the §5 rules and the single-op rules;

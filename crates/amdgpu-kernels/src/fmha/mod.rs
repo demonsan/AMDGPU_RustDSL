@@ -19,6 +19,7 @@ pub mod decode;
 pub mod decode16;
 pub mod paged;
 pub mod mla;
+pub mod g1250_mla;
 pub mod fp8pt;
 mod skeleton_kvsplit;
 mod skeleton_t128;

@@ -87,6 +87,118 @@ impl MmaAtom {
     }
 }
 
+impl MmaAtom {
+    /// `v_wmma_f32_16x16x32_bf16` (dense, 8 VGPRs per A / B and C; ISA 7.12.2 "16-bit A-Matrix 16x32"): A lane l = 16 h + m holds row m; VGPR v half j
+    /// holds k = j + 2 (v % 4) + 8 h + 16 (v / 4).
+    pub fn wmma_f32_16x16x32_bf16() -> MmaAtom {
+        let ab = make_layout(tup![tup![16, 2], tup![2, 4, 2]], tup![tup![1, 8 * 16], tup![16, 2 * 16, 16 * 16]]);
+        MmaAtom {
+            name: "Wmma16x16x32Bf16",
+            mnemonic: "v_wmma_f32_16x16x32_bf16",
+            m: 16,
+            n: 16,
+            k: 32,
+            ab_bits: 16,
+            a_tv: ab.clone(),
+            b_tv: ab,
+            c_tv: c_16x16(),
+            a_dwords: 8,
+            b_dwords: 8,
+            c_dwords: 8,
+            scaled: false,
+            passes: 8,
+            provenance: Provenance::Probe("probe_g1250_wmma_bf16 on MI450 (bit-exact)"),
+        }
+    }
+    /// `v_wmma_scale_f32_16x16x128_f8f6f4` with FP8 A and B (VOP3PX2, block size 32; hardware-proven against `probe_g1250_wmma_scale_f8f4`):
+    /// lane l = 16 h + m holds row m; VGPR v byte b holds `k = b + 4 (v % 4) + 16 h + 32 ((v / 4) % 2) + 64 (v / 8)` (four 16-byte chunks at
+    /// K bytes `16 h + 32 c` for `c = 0..3`), plus one E8M0 scale VGPR per operand.
+    pub fn wmma_scale_f32_16x16x128_f8f8() -> MmaAtom {
+        let ab = make_layout(tup![tup![16, 2], tup![16, 2, 2]], tup![tup![1, 16 * 16], tup![16, 32 * 16, 64 * 16]]);
+        MmaAtom {
+            name: "WmmaScale16x16x128F8F8",
+            mnemonic: "v_wmma_scale_f32_16x16x128_f8f6f4",
+            m: 16,
+            n: 16,
+            k: 128,
+            ab_bits: 8,
+            a_tv: ab.clone(),
+            b_tv: ab,
+            c_tv: c_16x16(),
+            a_dwords: 16,
+            b_dwords: 16,
+            c_dwords: 8,
+            scaled: true,
+            passes: 8,
+            provenance: Provenance::Probe("probe_g1250_wmma_scale_f8f8 / probe_g1250_wmma_scale_f8f4 on MI450"),
+        }
+    }
+    /// `v_wmma_scale_f32_16x16x128_f8f6f4` with FP4 A and B (`matrix_a_fmt` / `matrix_b_fmt` FP4, 8 VGPRs each, block size 32): the 4-bit layout of
+    /// `v_wmma_scale_f32_32x16x128_f4`'s B operand for both (lane l = 16 h + m: VGPR v nibble j holds k = j + 8 (v % 4) + 32 h + 64 (v / 4)).
+    pub fn wmma_scale_f32_16x16x128_f4f4() -> MmaAtom {
+        let ab = make_layout(tup![tup![16, 2], tup![8, 4, 2]], tup![tup![1, 32 * 16], tup![16, 8 * 16, 64 * 16]]);
+        MmaAtom {
+            name: "WmmaScale16x16x128F4F4",
+            mnemonic: "v_wmma_scale_f32_16x16x128_f8f6f4",
+            m: 16,
+            n: 16,
+            k: 128,
+            ab_bits: 4,
+            a_tv: ab.clone(),
+            b_tv: ab,
+            c_tv: c_16x16(),
+            a_dwords: 8,
+            b_dwords: 8,
+            c_dwords: 8,
+            scaled: true,
+            passes: 4,
+            provenance: Provenance::Probe("probe_g1250_wmma_scale_f4f4 on MI450 (bit-exact)"),
+        }
+    }
+    /// `v_wmma_scale16_f32_16x16x128_f8f6f4` with FP8 A and B (16 VGPRs each, block size 16, 2-VGPR scale pairs): the data layout of `ScaleF8F8`.
+    pub fn wmma_scale16_f32_16x16x128_f8f8() -> MmaAtom {
+        let ab = make_layout(tup![tup![16, 2], tup![16, 2, 2]], tup![tup![1, 16 * 16], tup![16, 32 * 16, 64 * 16]]);
+        MmaAtom {
+            name: "WmmaScale16_16x16x128F8F8",
+            mnemonic: "v_wmma_scale16_f32_16x16x128_f8f6f4",
+            m: 16,
+            n: 16,
+            k: 128,
+            ab_bits: 8,
+            a_tv: ab.clone(),
+            b_tv: ab,
+            c_tv: c_16x16(),
+            a_dwords: 16,
+            b_dwords: 16,
+            c_dwords: 8,
+            scaled: true,
+            passes: 8,
+            provenance: Provenance::Probe("verified against llvm-mc and mla_v41 on MI450"),
+        }
+    }
+    /// `v_wmma_scale16_f32_16x16x128_f8f6f4` with FP4 A and B (8 VGPRs each, block size 16, 2-VGPR scale pairs): the 4-bit data layout of `ScaleF4F4`.
+    pub fn wmma_scale16_f32_16x16x128_f4f4() -> MmaAtom {
+        let ab = make_layout(tup![tup![16, 2], tup![8, 4, 2]], tup![tup![1, 32 * 16], tup![16, 8 * 16, 64 * 16]]);
+        MmaAtom {
+            name: "WmmaScale16_16x16x128F4F4",
+            mnemonic: "v_wmma_scale16_f32_16x16x128_f8f6f4",
+            m: 16,
+            n: 16,
+            k: 128,
+            ab_bits: 4,
+            a_tv: ab.clone(),
+            b_tv: ab,
+            c_tv: c_16x16(),
+            a_dwords: 8,
+            b_dwords: 8,
+            c_dwords: 8,
+            scaled: true,
+            passes: 4,
+            provenance: Provenance::Probe("verified against llvm-mc and mla_v41 on MI450"),
+        }
+    }
+}
+
 /// The 32-bit C / D matrix of the 16 x 16 WMMAs (ISA 7.12.2): lane l = 16 h + n, VGPR v holds (m = v + 8 h, n).
 fn c_16x16() -> amdgpu_layout::Layout {
     make_layout(tup![tup![16, 2], 8], tup![tup![16, 8], 1])
@@ -104,7 +216,22 @@ pub fn scale_32x16x128_f4_b() -> amdgpu_layout::Layout {
     make_layout(tup![16, 4], tup![1, 16])
 }
 
+/// The 2-VGPR scale pair of `v_wmma_scale16_f32_16x16x128_f8f6f4` (block 16, lanes 0..15 with `ROW0` or 16..31 with `ROW1`):
+/// `(lane % 16, byte 0..8) -> row + 16 * kb`.
+pub fn scale16_16x128() -> amdgpu_layout::Layout {
+    make_layout(tup![16, 8], tup![1, 16])
+}
+
 /// The gfx1250 matrix atoms (for table-wide checks).
 pub fn mma_atoms() -> Vec<MmaAtom> {
-    vec![MmaAtom::wmma_f32_16x16x64_fp8(), MmaAtom::wmma_f32_16x16x128_fp8(), MmaAtom::wmma_scale_f32_32x16x128_f4()]
+    vec![
+        MmaAtom::wmma_f32_16x16x64_fp8(),
+        MmaAtom::wmma_f32_16x16x128_fp8(),
+        MmaAtom::wmma_scale_f32_32x16x128_f4(),
+        MmaAtom::wmma_f32_16x16x32_bf16(),
+        MmaAtom::wmma_scale_f32_16x16x128_f8f8(),
+        MmaAtom::wmma_scale_f32_16x16x128_f4f4(),
+        MmaAtom::wmma_scale16_f32_16x16x128_f8f8(),
+        MmaAtom::wmma_scale16_f32_16x16x128_f4f4(),
+    ]
 }

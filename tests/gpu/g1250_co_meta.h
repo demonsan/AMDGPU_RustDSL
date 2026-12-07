@@ -12,7 +12,7 @@
 #include <unistd.h>
 #include "g1250_launch_grid.h"
 
-struct CoMeta { long kernarg = -1; long max_flat = -1; long cluster = 0; long abi = 0; long ws_bytes = 0; long ctr_bytes = 0; long bpre = 0; long sshuf = 0; long pgrid = 0; long splitk = 0; int out_type = 0; };   // out_type: 0 = not declared, 1 = f32, 2 = bf16 (.amdc_out_type)   // cluster: work-groups per cluster the kernel was built for (0 = not a cluster kernel)
+struct CoMeta { long kernarg = -1; long max_flat = -1; long cluster = 0; long dyn_cluster = 0; long abi = 0; long ws_bytes = 0; long ctr_bytes = 0; long bpre = 0; long sshuf = 0; long pgrid = 0; long splitk = 0; int out_type = 0; };   // out_type: 0 = not declared, 1 = f32, 2 = bf16 (.amdc_out_type)   // cluster: work-groups per cluster the kernel was built for (0 = not a cluster kernel; dyn_cluster = 1: runtime 1..=cluster)
 
 static inline bool co_msgpack_int(const std::vector<unsigned char>& d, size_t p, long* v) {
     if (p >= d.size()) return false;
@@ -86,6 +86,7 @@ static inline CoMeta co_meta(const char* path, const char* kname) {
         last_int(std::string(1, (char)(0xa0 | 22)) + ".amdc_scale_preshuffle", &m.sshuf);
         last_int(std::string(1, (char)(0xa0 | 21)) + ".amdc_persistent_grid", &m.pgrid);
         last_int(std::string(1, (char)(0xa0 | 13)) + ".amdc_split_k", &m.splitk);
+        last_int(std::string(1, (char)(0xa0 | 21)) + ".amdc_dynamic_cluster", &m.dyn_cluster);
         {   // `.amdc_out_type: f32 | bf16` (a msgpack fixstr value)
             const std::string key = std::string(1, (char)(0xa0 | 14)) + ".amdc_out_type";
             size_t pos = (size_t)-1;
@@ -158,11 +159,18 @@ static inline void g1250_check_out_type(const char* path, const char* kname, boo
         _exit(2);
     }
 }
-// the cluster launch shape: a kernel built for a cluster of N work-groups must be launched with exactly N per cluster, and a plain kernel must not be (its work-group ids come from different registers)
+// the cluster launch shape: a kernel built for a cluster of N work-groups must be launched with exactly N per cluster (or 1..=N when `.amdc_dynamic_cluster: 1`), and a plain kernel must not be
 static inline void g1250_check_cluster(const char* path, const char* kname, long launch_cluster /* work-groups per cluster the host launches (1 = none) */) {
     const CoMeta m = co_meta(path, kname);
-    const long built = m.cluster > 1 ? m.cluster : 1;
     if (m.kernarg < 0) return;   // the metadata was not found: g1250_check_launch reports it
+    if (m.dyn_cluster != 0 && m.cluster > 1) {
+        if (launch_cluster < 1 || launch_cluster > m.cluster) {
+            fprintf(stderr, "LAUNCH-REFUSED: kernel %s supports dynamic clusters of 1..=%ld work-groups, the host launches clusters of %ld\n", kname, m.cluster, launch_cluster);
+            _exit(2);
+        }
+        return;
+    }
+    const long built = m.cluster > 1 ? m.cluster : 1;
     if (built != launch_cluster) {
         fprintf(stderr, "LAUNCH-REFUSED: kernel %s was built for clusters of %ld work-groups, the host launches clusters of %ld\n", kname, built, launch_cluster);
         _exit(2);

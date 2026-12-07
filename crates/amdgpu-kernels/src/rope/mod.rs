@@ -6,6 +6,8 @@
 //!
 //! D in {64, 128, 256} (full rotary dimension), H in 1..=256. ABI: x @0, out @8, positions @16, cos_sin @24, T @32 (i32), P @36 (i32).
 
+pub mod g1250;
+
 use amdgpu_dsl::{CachePolicy, MemTy, CompileProfile, DType, Ext, FnBuilder, Function, Op, Opnd, ValueId};
 use amdgpu_tile::prims::{bf16x8_to_f32, fp8_pack, group_reduce_dpp, lane_reduce, rsqrt_f32, RedOp};
 use amdgpu_tile::ev;

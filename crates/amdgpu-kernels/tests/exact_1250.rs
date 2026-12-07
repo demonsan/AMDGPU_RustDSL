@@ -344,9 +344,12 @@ fn mode2_waits_are_checked_and_each_one_is_needed() {
 /// The mode-2 miscompile of `mla_g1250_qh16_ws4` (wrong results from the second page on, 2026-11-21): the plan counted a VOPD pair as two
 /// VALU issues and waited `va_vdst(3)` for an LDS address written three lines earlier, where only two younger VALU issues exist. Both layers
 /// must now agree on the correct wait, and the text-level check must reject the old (too weak) wait on the real kernel.
+/// The kernel is the `_ws4` recipe of that day (`mla_g1250_qh16_ws4_prev`): since 2026-11-30 the shipped `_ws4` computes its slot-row addresses in the prologue
+/// (no address VALU op in front of the fragment loads), so the site below no longer exists there; the shipped kernel is checked to compile (every wait is
+/// verified) and to carry no weak address wait, by the same text-level rule.
 #[test]
 fn mode2_ws4_stale_address_wait_is_rejected() {
-    let mut f = amdgpu_kernels::kernel_by_name("mla_g1250_qh16_ws4").expect("kernel");
+    let mut f = amdgpu_kernels::probes::g1250_mla_ws::mla_g1250_qh16_ws4_prev();
     f.lower_opts.push("mode2".to_string());
     // the MIR plan alone (no text completion) is already correct now
     let c = amdgpu_codegen::gpu_verify_1250::without_mode2_completion(|| amdgpu_codegen::compile_target(&f, "gfx1250")).unwrap_or_else(|e| panic!("{e}"));
@@ -364,4 +367,42 @@ fn mode2_ws4_stale_address_wait_is_rejected() {
     bad[k - 1] = "    s_wait_alu 0x3f9f".to_string();
     let v = amdgpu_codegen::gpu_verify_1250::verify_asm(&bad.join("\n"));
     assert!(v.iter().any(|x| x.rule == "GV-1250-MODE2-WAIT"), "the too-weak wait was accepted");
+    // the shipped `_ws4` (address math hoisted): its mode-2 plan alone, without the text completion, is accepted by the text-level rule
+    let mut g = amdgpu_kernels::kernel_by_name("mla_g1250_qh16_ws4").expect("kernel");
+    g.lower_opts.push("mode2".to_string());
+    let c = amdgpu_codegen::gpu_verify_1250::without_mode2_completion(|| amdgpu_codegen::compile_target(&g, "gfx1250")).unwrap_or_else(|e| panic!("{e}"));
+    assert!(amdgpu_codegen::gpu_verify_1250::verify_asm(&c.asm).iter().all(|v| v.rule != "GV-1250-MODE2-WAIT"));
+}
+
+#[test]
+fn async_load_to_lds_tracks_mode2_vm_vsrc_and_xnack_xcnt() {
+    use amdgpu_dsl::{ev, DType, Ext, FnBuilder, MemTy, Op, Opnd, WaitCtr};
+    let mut b = FnBuilder::new("probe_async_lds_mode2_xnack", 32);
+    b.arg("src", DType::Ptr, 0, 8);
+    b.arg("out", DType::Ptr, 8, 8);
+    b.arg_tensor("src", Ext::c(1024));
+    b.arg_tensor("out", Ext::c(512));
+    b.lds(1024);
+    let ps = b.let_(Op::KernargPtr { offset: 0 });
+    let po = b.let_(Op::KernargPtr { offset: 8 });
+    let tid = b.let_(Op::WorkitemId);
+    let off0 = b.bind_i32(ev(tid) * 16);
+    let p0 = b.let_(Op::PtrAdd { base: Opnd::Val(ps), byte_off: Opnd::Val(off0) });
+    b.load_async_lds_b128(off0, p0, 0);
+    // Issue a second async copy whose address reuses/overwrites registers before `s_wait_asynccnt 0`
+    let off1 = b.bind_i32(ev(tid) * 16 + 512);
+    let p1 = b.let_(Op::PtrAdd { base: Opnd::Val(ps), byte_off: Opnd::Val(off1) });
+    b.load_async_lds_b128(off1, p1, 0);
+    b.wait_counter(WaitCtr::Async, 0);
+    b.barrier();
+    let v = b.load_lds_b128(off0);
+    let pout = b.let_(Op::PtrAdd { base: Opnd::Val(po), byte_off: Opnd::Val(off0) });
+    b.store_global(pout, 0, v, MemTy::B128, false);
+    let mut f = b.finish();
+    f.lower_opts.extend(["mode2".to_string(), "unpin_async".to_string()]);
+    f.kd.push(("xnack".to_string(), 1));
+    let c = amdgpu_codegen::gpu_verify_1250::without_mode2_completion(|| amdgpu_codegen::compile_target(&f, "gfx1250"))
+        .unwrap_or_else(|e| panic!("async mode2+xnack compile failed: {e}"));
+    assert!(c.asm.contains("global_load_async_to_lds_b128"));
+    assert!(amdgpu_codegen::gpu_verify_1250::verify_asm(&c.asm).is_empty(), "asm violations: {:?}", amdgpu_codegen::gpu_verify_1250::verify_asm(&c.asm));
 }

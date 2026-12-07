@@ -203,9 +203,14 @@ pub fn info_json_arch(f: &Function, spec: &[(String, u32, SpecValue)], derived: 
     let specd: Vec<String> = spec.iter().map(|(n, _, v)| format!("\"{}\":{}", esc(n), v.to_json())).collect();
     let name_of = |o: u32| f.args.iter().find(|a| a.kernarg_offset == o).map(|a| a.name.clone()).unwrap_or_else(|| format!("ka{o}"));
     let derd: Vec<String> = derived.iter().map(|(o, v)| format!("\"{}\":{v}", esc(&name_of(*o)))).collect();
+    let kdv = |k: &str| f.kd.iter().rev().find(|x| x.0 == k).map(|x| x.1);
+    let dyn_cl = match (kdv("cluster_dims"), kdv("dynamic_cluster")) {
+        (Some(c), Some(d)) if c > 1 && d != 0 => format!("\"cluster_dims\":{c},\"dynamic_cluster\":true,"),
+        _ => String::new(),
+    };
     format!(
         "{{\"schema\":1,\"source\":\"{}\",\"kernel\":\"{k}\",\"symbol\":\"{k}\",\"arch\":\"{}\",\"compiler\":{{\"version\":\"{}\",\"git\":\"{}\"}},\"compiler_hash\":\"{}\",\"backend\":\"{}\",\"specialize\":{{{}}},\"derived\":{{{}}},\
-\"block\":[{},1,1],\"lds_bytes\":{},\"vgpr\":{},\"agpr\":{},\"sgpr\":{},\"scratch_bytes\":{},\"kernarg_size\":{},\"kernarg_align\":8,\"args\":[{}],\
+{dyn_cl}\"block\":[{},1,1],\"lds_bytes\":{},\"vgpr\":{},\"agpr\":{},\"sgpr\":{},\"scratch_bytes\":{},\"kernarg_size\":{},\"kernarg_align\":8,\"args\":[{}],\
 \"contract\":{{\"grid\":[{}],\"ka_is\":[{}],\"ka_range\":[{}],\"ka_set\":[{}],\"ka_pow2\":[{}],\"tensors\":[{}],\"syms\":[{}]}}}}",
         esc(source),
         esc(arch),

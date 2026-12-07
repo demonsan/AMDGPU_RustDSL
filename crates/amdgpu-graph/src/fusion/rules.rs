@@ -7,38 +7,38 @@ use super::{KStep, Launch, ModelGraph, OpKind, Rule, Step};
 use crate::dispatch;
 use crate::opgraph::json::Json;
 
-type R<T> = Result<T, String>;
+pub(super) type R<T> = Result<T, String>;
 
-fn last(g: &ModelGraph, t: &str) -> R<i64> {
+pub(super) fn last(g: &ModelGraph, t: &str) -> R<i64> {
     g.shape(t)?.last().copied().ok_or(format!("`{t}` is a scalar"))
 }
-fn rows(g: &ModelGraph, t: &str) -> R<i64> {
+pub(super) fn rows(g: &ModelGraph, t: &str) -> R<i64> {
     let s = g.shape(t)?;
     Ok(s[..s.len().saturating_sub(1)].iter().product())
 }
-fn need(cond: bool, why: impl FnOnce() -> String) -> R<()> {
+pub(super) fn need(cond: bool, why: impl FnOnce() -> String) -> R<()> {
     if cond { Ok(()) } else { Err(why()) }
 }
-fn dt(g: &ModelGraph, t: &str, want: &str) -> R<()> {
+pub(super) fn dt(g: &ModelGraph, t: &str, want: &str) -> R<()> {
     need(g.dtype(t) == want, || format!("`{t}` is {} (the kernel takes {want})", g.dtype(t)))
 }
-fn p_int(k: &str, v: i64) -> (String, Json) {
+pub(super) fn p_int(k: &str, v: i64) -> (String, Json) {
     (k.into(), Json::Int(v))
 }
-fn p_str(k: &str, v: &str) -> (String, Json) {
+pub(super) fn p_str(k: &str, v: &str) -> (String, Json) {
     (k.into(), Json::Str(v.into()))
 }
 /// `eps` of a norm op, passed through (a JSON string, e.g. "1e-6"); absent = the wrapper's default
-fn eps(g: &ModelGraph, op: usize) -> Vec<(String, Json)> {
+pub(super) fn eps(g: &ModelGraph, op: usize) -> Vec<(String, Json)> {
     g.ops[op].attr("eps").map(|e| vec![("eps".to_string(), e.clone())]).unwrap_or_default()
 }
-fn launch(rule: &'static str, g: &ModelGraph, m: &[usize], kernels: Vec<String>, py: &'static str, bind: Vec<(&'static str, String)>, params: Vec<(String, Json)>) -> Launch {
+pub(super) fn launch(rule: &'static str, g: &ModelGraph, m: &[usize], kernels: Vec<String>, py: &'static str, bind: Vec<(&'static str, String)>, params: Vec<(String, Json)>) -> Launch {
     Launch { rule, covers: m.iter().map(|&i| g.ops[i].id.clone()).collect(), kernels, py, bind, params, workspaces: Vec::new(), steps: Vec::new() }
 }
 fn st(kernel: &str, reads: &[&str], writes: &[&str]) -> KStep {
     KStep { kernel: kernel.into(), reads: reads.iter().map(|s| s.to_string()).collect(), writes: writes.iter().map(|s| s.to_string()).collect() }
 }
-fn quant_to<'a>(g: &'a ModelGraph, op: usize) -> &'a str {
+pub(super) fn quant_to<'a>(g: &'a ModelGraph, op: usize) -> &'a str {
     g.ops[op].attr_str("to").unwrap_or("fp8")
 }
 /// row widths of the norm row kernels (rows/mod.rs: N % 8 == 0, 8 ..= 8192)
@@ -50,7 +50,7 @@ fn row_n(n: i64) -> R<()> {
 fn quant_n(n: i64, mult: i64) -> R<()> {
     need(n % mult == 0 && (8..=32768).contains(&n), || format!("row width {n} outside the quant kernels (multiple of {mult}, 8 ..= 32768)"))
 }
-fn style(g: &ModelGraph, op: usize) -> R<&'static str> {
+pub(super) fn style(g: &ModelGraph, op: usize) -> R<&'static str> {
     match g.ops[op].attr_str("style").unwrap_or("neox") {
         "neox" => Ok("neox"),
         "gptj" => Ok("gptj"),
@@ -58,7 +58,7 @@ fn style(g: &ModelGraph, op: usize) -> R<&'static str> {
     }
 }
 /// [T, H, D] of a head tensor with the rope family's supported set (rope/mod.rs)
-fn thd(g: &ModelGraph, t: &str) -> R<(i64, i64, i64)> {
+pub(super) fn thd(g: &ModelGraph, t: &str) -> R<(i64, i64, i64)> {
     let s = g.shape(t)?;
     need(s.len() == 3, || format!("`{t}` must be [T, H, D]"))?;
     let (h, d) = (s[1], s[2]);
@@ -193,6 +193,7 @@ pub fn single(g: &ModelGraph, i: usize) -> R<Launch> {
     match o.kind {
         OpKind::Add => Err("no standalone add kernel (fuses as add+rmsnorm)".into()),
         OpKind::QkNorm => Err("no standalone qknorm kernel (fuses as qknorm+rope)".into()),
+        OpKind::DualRmsNorm => Err("no gfx950 dual rmsnorm kernel (gfx1250: plan_for_target fuses it with its two quant_mx ops)".into()),
         OpKind::QuantMx => Err("no standalone MXFP4 quant kernel in the Python surface (fuses as rmsnorm+quant_mx)".into()),
         OpKind::RmsNorm => {
             dt(g, &o.ins[0], "bf16")?;
@@ -292,6 +293,9 @@ pub fn single(g: &ModelGraph, i: usize) -> R<Launch> {
         OpKind::AttentionBwd => attention_bwd(g, i),
         OpKind::Gemm => gemm(g, i),
         OpKind::GemmW4 => gemm_w4(g, i),
+        OpKind::BatchedGemm => Err("the batched GEMM is a gfx1250 kernel (plan_for_target(.., \"gfx1250\"))".into()),
+        OpKind::Bias => Err("no standalone bias kernel (gfx1250 fuses it into the GEMM epilogue)".into()),
+        OpKind::CompressKv => Err("the compressed-KV kernel is a gfx1250 kernel (plan_for_target(.., \"gfx1250\"))".into()),
         OpKind::Conv => conv(g, i),
         OpKind::MoeReduce => {
             let s = g.shape(&o.ins[0])?;
@@ -346,6 +350,9 @@ pub fn single(g: &ModelGraph, i: usize) -> R<Launch> {
                 m => Err(format!("topk_per_row mode `{m}` (decode | prefill)")),
             }
         }
+        OpKind::PagedMqaLogits => Err("the paged MQA logits kernel is a gfx1250 kernel (plan_for_target(.., \"gfx1250\"))".into()),
+        OpKind::RotateQuant => Err("the rotate + quantize kernel is a gfx1250 kernel (plan_for_target(.., \"gfx1250\"))".into()),
+        OpKind::MoeGate | OpKind::FusedMoE | OpKind::HcSinkhornMix => Err("the gfx1250 MoE gate / grouped MoE / hyper-connection kernels are gfx1250 kernels (plan_for_target(.., \"gfx1250\"))".into()),
         OpKind::CausalConv1d => {
             dt(g, &o.ins[0], "bf16")?;
             let w = last(g, &o.ins[1])?;

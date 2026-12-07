@@ -51,6 +51,25 @@ pub fn wmma_windows(op: MOp) -> Option<(u32, u32)> {
         MOp::VWmmaF32_16x16x64Fp8 | MOp::VWmmaF32_16x16x64Fp8Z => (2, 1),
         // latency 8: 16x16x128 FP8, 32x16x128 F4 (scaled)
         MOp::VWmmaF32_16x16x128Fp8 | MOp::VWmmaF32_16x16x128Fp8Z | MOp::VWmmaScaleF32_32x16x128F4 | MOp::VWmmaScaleF32_32x16x128F4Z => (5, 4),
+        // 16x16x32 BF16 (repeat 8)
+        MOp::VWmmaF32_16x16x32Bf16 | MOp::VWmmaF32_16x16x32Bf16Z => (5, 4),
+        // scaled f8f6f4 16x16x128 (`scale` and `scale16`): FP8 x FP8 / FP8 x FP4 (repeat 8), FP4 x FP4 (repeat 4)
+        MOp::VWmmaScaleF32_16x16x128F8F8
+        | MOp::VWmmaScaleF32_16x16x128F8F8Z
+        | MOp::VWmmaScaleF32_16x16x128F8F4
+        | MOp::VWmmaScaleF32_16x16x128F8F4Z
+        | MOp::VWmmaScaleF32_16x16x128F4F8
+        | MOp::VWmmaScaleF32_16x16x128F4F8Z
+        | MOp::VWmmaScale16F32_16x16x128F8F8
+        | MOp::VWmmaScale16F32_16x16x128F8F8Z
+        | MOp::VWmmaScale16F32_16x16x128F8F4
+        | MOp::VWmmaScale16F32_16x16x128F8F4Z
+        | MOp::VWmmaScale16F32_16x16x128F4F8
+        | MOp::VWmmaScale16F32_16x16x128F4F8Z => (4, 3),
+        MOp::VWmmaScaleF32_16x16x128F4F4
+        | MOp::VWmmaScaleF32_16x16x128F4F4Z
+        | MOp::VWmmaScale16F32_16x16x128F4F4
+        | MOp::VWmmaScale16F32_16x16x128F4F4Z => (2, 1),
         _ => return None,
     })
 }

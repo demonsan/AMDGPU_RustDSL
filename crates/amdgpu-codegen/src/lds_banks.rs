@@ -225,9 +225,9 @@ fn mem_bytes(t: MemTy) -> u32 {
         MemTy::U8 | MemTy::I8 => 1,
         MemTy::U16 | MemTy::I16 => 2,
         MemTy::B32 => 4,
-        MemTy::B64 | MemTy::TrB8 => 8,
+        MemTy::B64 | MemTy::TrB8 | MemTy::Tr4B64 => 8,
         MemTy::B96 => 12,
-        MemTy::B128 => 16,
+        MemTy::B128 | MemTy::Tr16B128 => 16,
     }
 }
 

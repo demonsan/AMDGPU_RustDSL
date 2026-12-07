@@ -537,15 +537,18 @@ pub fn encode_line(line: &str, pc: usize, label: &dyn Fn(&str) -> Option<usize>)
         "SMEM" => {
             let d = sdst(op_at(&i, 0)?)?;
             let b = match op_at(&i, 1)? {
-                Op::S(r, 2) => *r,
+                Op::S(r, 2) | Op::S(r, 4) => *r,
                 x => return Err(format!("`{t}`: base {x:?}")),
             };
-            let off = match op_at(&i, 2)? {
-                Op::Imm(v) => *v,
-                x => return Err(format!("`{t}`: offset {x:?}")),
+            let off_mod = modv(&i, "offset").map(|v| parse_num(v).ok_or_else(|| format!("`{t}`: offset"))).transpose()?;
+            let (so, off) = match op_at(&i, 2)? {
+                Op::Imm(v) if off_mod.is_none() => (0x7Cu32, *v),
+                Op::S(r, 1) => (*r, off_mod.unwrap_or(0)),
+                Op::Special(124) => (0x7Cu32, off_mod.unwrap_or(0)),
+                x => return Err(format!("`{t}`: offset/soffset {x:?}")),
             };
             out.extend_from_slice(&d32(0xF400_0000 | op << 13 | d << 6 | (b >> 1)));
-            out.extend_from_slice(&d32(0x7C << 25 | (off as u32 & 0x00ff_ffff)));
+            out.extend_from_slice(&d32(so << 25 | (off as u32 & 0x00ff_ffff)));
         }
         "VOP1" if !e64 => {
             if base == "v_nop" {
@@ -628,6 +631,10 @@ pub fn encode_line(line: &str, pc: usize, label: &dyn Fn(&str) -> Option<usize>)
             let clamp = i.mods.iter().any(|(m, _)| m == "clamp") as u32;
             // op_sel:[s0, s1(, s2), dst]: the sources' bits at [11 + k], the destination's (the last element) at [14]
             let mut opsel = 0u32;
+            if let Some(v) = modv(&i, "scale_sel") {
+                let s = parse_num(v).ok_or_else(|| format!("`{t}`: scale_sel:{v}"))? as u32;
+                opsel |= (s & 7) << 11;
+            }
             if let Some(v) = modv(&i, "op_sel") {
                 let f: Vec<u32> = v.trim_start_matches('[').trim_end_matches(']').split(',').map(|x| x.trim().parse::<u32>().unwrap_or(0)).collect();
                 if base.starts_with("v_permlane") {
@@ -696,8 +703,15 @@ pub fn encode_line(line: &str, pc: usize, label: &dyn Fn(&str) -> Option<usize>)
                 x => return Err(format!("`{t}`: saddr {x:?}")),
             };
             let off = modv(&i, "offset").map(|v| parse_num(v).ok_or(format!("`{t}`: offset"))).transpose()?.unwrap_or(0);
+            // the temporal hint (llvm-mc: `th:TH_LOAD_NT` / `th:TH_STORE_NT` = TH 1 at [20])
+            let th = match modv(&i, "th") {
+                None => 0,
+                Some("TH_LOAD_NT") if !store => 1,
+                Some("TH_STORE_NT") if store => 1,
+                Some(x) => return Err(format!("`{t}`: th:{x}")),
+            };
             out.extend_from_slice(&d32(0xEE00_0000 | op << 14 | sa));
-            out.extend_from_slice(&d32(if store { data << 23 } else { data } | scope << 18));
+            out.extend_from_slice(&d32(if store { data << 23 } else { data } | th << 20 | scope << 18));
             out.extend_from_slice(&d32(((off as u32) & 0x00ff_ffff) << 8 | va));
         }
         "VBUFFER" => {
@@ -722,14 +736,19 @@ pub fn encode_line(line: &str, pc: usize, label: &dyn Fn(&str) -> Option<usize>)
             if has_va && offen + idxen == 0 {
                 return Err(format!("`{t}`: a VGPR address needs offen / idxen"));
             }
+            let store = base.starts_with("buffer_store");
             let th = match modv(&i, "th") {
                 None => 0,
                 Some("TH_ATOMIC_RETURN") => 1,
+                Some("TH_LOAD_NT") if !store => 1,
+                Some("TH_STORE_NT") if store => 1,
                 Some(x) => return Err(format!("`{t}`: th:{x}")),
             };
+            const SCB: [&str; 4] = ["", "SCOPE_SE", "SCOPE_DEV", "SCOPE_SYS"];
+            let scope = modv(&i, "scope").map(|v| SCB.iter().position(|x| *x == v).map(|p| p as u32).ok_or(format!("`{t}`: scope:{v}"))).transpose()?.unwrap_or(0);
             let off = modv(&i, "offset").map(|v| parse_num(v).ok_or(format!("`{t}`: offset"))).transpose()?.unwrap_or(0);
             out.extend_from_slice(&d32(0xC400_0000 | op << 14 | so));
-            out.extend_from_slice(&d32(idxen << 31 | offen << 30 | 1 << 23 | th << 20 | rs << 9 | data));
+            out.extend_from_slice(&d32(idxen << 31 | offen << 30 | 1 << 23 | th << 20 | scope << 18 | rs << 9 | data));
             out.extend_from_slice(&d32(((off as u32) & 0x00ff_ffff) << 8 | va));
         }
         "VDS" => {
@@ -773,9 +792,32 @@ pub fn encode_line(line: &str, pc: usize, label: &dyn Fn(&str) -> Option<usize>)
             out.extend_from_slice(&d32(g(0)? | g(1)? << 8 | g(2)? << 16 | g(3)? << 24));
         }
         "VOP3P" | "VOP3PX2" => {
+            // standalone `v_wmma_ld_scale_paired_b32` (op 0x35) / `v_wmma_ld_scale16_paired_b64` (op 0x3a): no destination, two scale operands
+            if base == "v_wmma_ld_scale_paired_b32" || base == "v_wmma_ld_scale16_paired_b64" {
+                let (sa, l0) = src9(op_at(&i, 0)?)?;
+                let (sb, l1) = src9(op_at(&i, 1)?)?;
+                if l0.is_some() || l1.is_some() {
+                    return Err(format!("`{t}`: a literal in a scale operand"));
+                }
+                let has = |k: &str| i.mods.iter().any(|(m, _)| m == k);
+                let reuse = (has("matrix_a_reuse") as u32) << 13 | (has("matrix_b_reuse") as u32) << 14;
+                let a_row1 = (modv(&i, "matrix_a_scale") == Some("MATRIX_SCALE_ROW1")) as u32;
+                let b_row1 = (modv(&i, "matrix_b_scale") == Some("MATRIX_SCALE_ROW1")) as u32;
+                let sfmt = |k: &str| -> Result<u32, String> {
+                    match modv(&i, k) {
+                        None | Some("MATRIX_SCALE_FMT_E8") => Ok(0),
+                        Some("MATRIX_SCALE_FMT_E5M3") => Ok(1),
+                        Some("MATRIX_SCALE_FMT_E4M3") => Ok(2),
+                        Some(x) => Err(format!("`{t}`: {k}:{x}")),
+                    }
+                };
+                let (af, bf) = (sfmt("matrix_a_scale_fmt")?, sfmt("matrix_b_scale_fmt")?);
+                out.extend_from_slice(&d32(0xCC00_0000 | op << 16 | reuse | a_row1 << 11 | bf << 8));
+                out.extend_from_slice(&d32(af << 29 | b_row1 << 27 | 128 << 18 | sb << 9 | sa));
+                return Ok(out);
+            }
             // WMMA: vD, A, B, C (C a VGPR tuple or the inline 0); op_sel_hi = 3 (the default). VOP3PX2 (the scaled forms) is first the scale
-            // prefix (VOP3P op 0x35: scale A, scale B, the inline 0; matrix_b_scale:MATRIX_SCALE_ROW1 sets its op_sel_hi bit 0), then the
-            // matrix instruction with op_sel_hi[2] (d0 bit 14) set
+            // prefix (VOP3P op 0x35 or 0x3A for scale16), then the matrix instruction.
             let d = vreg(op_at(&i, 0)?)?;
             // FMA_MIX (v_fma_mix_f32 / v_fma_mixlo_f16 / v_fma_mixhi_f16): op_sel [11 + k], op_sel_hi src0 / src1 at d1 [27] / [28], src2
             // at d0 [14] (default 0: the f32 sources), source negation d1 [29 + k], clamp d0 [15]
@@ -801,8 +843,8 @@ pub fn encode_line(line: &str, pc: usize, label: &dyn Fn(&str) -> Option<usize>)
                 out.extend_from_slice(&d32(neg << 29 | g(&oh, 1) << 28 | g(&oh, 0) << 27 | enc[2] << 18 | enc[1] << 9 | enc[0]));
                 return Ok(out);
             }
-            // the packed f32 forms (v_pk_add / mul / fma_f32): op_sel_hi = 1 for all three sources (d0 bit 14 + d1 [28:27]); a missing
-            // src2 is the inline 0 (llvm-mc: `v_pk_add_f32 v[20:21], v[16:17], v[16:17]` = cc294014 1a022110)
+            // the packed forms (v_pk_add / mul / fma_f32, v_pk_mul_bf16): op_sel_hi defaults to 1 for all three sources (d0 bit 14 + d1 [28:27]);
+            // a missing src2 is the inline 0 (llvm-mc: `v_pk_add_f32 v[20:21], v[16:17], v[16:17]` = cc294014 1a022110)
             let packed = i.mn.starts_with("v_pk_");
             let mut enc = [0u32; 3];
             for k in 0..3 {
@@ -816,17 +858,58 @@ pub fn encode_line(line: &str, pc: usize, label: &dyn Fn(&str) -> Option<usize>)
                 }
                 enc[k] = c;
             }
+            if packed {
+                let bits = |k: &str| -> Option<Vec<u32>> {
+                    modv(&i, k).map(|v| v.trim_start_matches('[').trim_end_matches(']').split(',').map(|x| x.trim().parse::<u32>().unwrap_or(0) & 1).collect())
+                };
+                let (os, oh, nl, nh) = (bits("op_sel"), bits("op_sel_hi"), bits("neg_lo"), bits("neg_hi"));
+                let g = |v: &Option<Vec<u32>>, k: usize, dflt: u32| v.as_ref().and_then(|x| x.get(k).copied()).unwrap_or(dflt);
+                let clamp = i.mods.iter().any(|(m, _)| m == "clamp") as u32;
+                let neg_lo = g(&nl, 0, 0) | g(&nl, 1, 0) << 1 | g(&nl, 2, 0) << 2;
+                let neg_hi = g(&nh, 0, 0) | g(&nh, 1, 0) << 1 | g(&nh, 2, 0) << 2;
+                out.extend_from_slice(&d32(0xCC00_0000 | op << 16 | clamp << 15 | g(&oh, 2, 1) << 14 | g(&os, 2, 0) << 13 | g(&os, 1, 0) << 12 | g(&os, 0, 0) << 11 | neg_hi << 8 | d));
+                out.extend_from_slice(&d32(neg_lo << 29 | g(&oh, 1, 1) << 28 | g(&oh, 0, 1) << 27 | enc[2] << 18 | enc[1] << 9 | enc[0]));
+                return Ok(out);
+            }
             // operand reuse hints: d0 bit 13 (A), bit 14 (B) - of the scale prefix for the VOP3PX2 forms (llvm-mc)
             let has = |k: &str| i.mods.iter().any(|(m, _)| m == k);
             let reuse = (has("matrix_a_reuse") as u32) << 13 | (has("matrix_b_reuse") as u32) << 14;
             if fmt == "VOP3PX2" {
                 let (sa, _) = src9(op_at(&i, 4)?)?;
                 let (sb, _) = src9(op_at(&i, 5)?)?;
-                let row1 = modv(&i, "matrix_b_scale") == Some("MATRIX_SCALE_ROW1");
-                out.extend_from_slice(&d32(0xCC00_0000 | 0x35 << 16 | reuse));
-                out.extend_from_slice(&d32((row1 as u32) << 27 | 128 << 18 | sb << 9 | sa));
+                let a_row1 = (modv(&i, "matrix_a_scale") == Some("MATRIX_SCALE_ROW1")) as u32;
+                let b_row1 = (modv(&i, "matrix_b_scale") == Some("MATRIX_SCALE_ROW1")) as u32;
+                let sfmt = |k: &str| -> Result<u32, String> {
+                    match modv(&i, k) {
+                        None | Some("MATRIX_SCALE_FMT_E8") => Ok(0),
+                        Some("MATRIX_SCALE_FMT_E5M3") => Ok(1),
+                        Some("MATRIX_SCALE_FMT_E4M3") => Ok(2),
+                        Some(x) => Err(format!("`{t}`: {k}:{x}")),
+                    }
+                };
+                let (af, bf) = (sfmt("matrix_a_scale_fmt")?, sfmt("matrix_b_scale_fmt")?);
+                let sop = if base.starts_with("v_wmma_scale16_") { 0x3Au32 } else { 0x35u32 };
+                out.extend_from_slice(&d32(0xCC00_0000 | sop << 16 | reuse | a_row1 << 11 | bf << 8));
+                out.extend_from_slice(&d32(af << 29 | b_row1 << 27 | 128 << 18 | sb << 9 | sa));
             }
-            let px2 = (fmt == "VOP3PX2" || packed) as u32;
+            // `v_wmma_scale_f32_16x16x128_f8f6f4` and `v_wmma_scale16_f32_16x16x128_f8f6f4`: no px2 bit and no op_sel_hi default (d3 [28:27] = 0);
+            // the operand formats (0 FP8, 1 BF8, 4 FP4; the FP6 forms take other tuple widths and are not encoded) are 3 bits each: A at d2 [13:11],
+            // B at d3 [28:27] and d2 [14]
+            if base == "v_wmma_scale_f32_16x16x128_f8f6f4" || base == "v_wmma_scale16_f32_16x16x128_f8f6f4" {
+                let fmt_of = |k: &str| -> Result<u32, String> {
+                    match modv(&i, k) {
+                        None | Some("MATRIX_FMT_FP8") => Ok(0),
+                        Some("MATRIX_FMT_BF8") => Ok(1),
+                        Some("MATRIX_FMT_FP4") => Ok(4),
+                        Some(x) => Err(format!("`{t}`: {k}:{x}")),
+                    }
+                };
+                let (fa, fb) = (fmt_of("matrix_a_fmt")?, fmt_of("matrix_b_fmt")?);
+                out.extend_from_slice(&d32(0xCC00_0000 | op << 16 | (fb >> 2) << 14 | fa << 11 | d));
+                out.extend_from_slice(&d32((fb & 3) << 27 | enc[2] << 18 | enc[1] << 9 | enc[0]));
+                return Ok(out);
+            }
+            let px2 = (fmt == "VOP3PX2") as u32;
             let reuse_main = if fmt == "VOP3PX2" { 0 } else { reuse };
             out.extend_from_slice(&d32(0xCC00_0000 | op << 16 | px2 << 14 | reuse_main | d));
             out.extend_from_slice(&d32(3 << 27 | enc[2] << 18 | enc[1] << 9 | enc[0]));
@@ -860,7 +943,7 @@ pub fn label_offsets(asm: &str) -> Result<(Labels, usize), String> {
     let is_inst = |l: &str| !(l.ends_with(':') || (l.starts_with('.') && !l.starts_with(".long")));
     let align = |l: &str| -> Option<usize> {
         let n: usize = l.strip_prefix(".p2align")?.trim().split(',').next()?.trim().parse().ok()?;
-        (n <= 8).then_some(1usize << n)
+        (n <= 14).then_some(1usize << n)
     };
     let pad = |pc: usize, a: usize| (a - pc % a) % a;
     layout(&lines, &is_inst, &align, &pad)
@@ -871,11 +954,10 @@ pub fn label_offsets(asm: &str) -> Result<(Labels, usize), String> {
 pub fn encode_text(asm: &str) -> Result<Vec<u8>, String> {
     let lines: Vec<&str> = asm.lines().map(|l| l.trim()).filter(|l| !l.is_empty() && !l.starts_with("//")).collect();
     let is_inst = |l: &str| !(l.ends_with(':') || (l.starts_with('.') && !l.starts_with(".long")));
-    // `.p2align N`: the assembler pads the code with `s_nop 0` (0xbf800000) up to a 2^N-byte boundary of the section (the function starts
-    // at a 256-byte boundary, so the function offset is enough); N <= 8
+    // `.p2align N`: the assembler pads the code with `s_nop 0` (0xbf800000) up to a 2^N-byte boundary of the section; N <= 14 (16 KiB)
     let align = |l: &str| -> Option<usize> {
         let n: usize = l.strip_prefix(".p2align")?.trim().split(',').next()?.trim().parse().ok()?;
-        (n <= 8).then_some(1usize << n)
+        (n <= 14).then_some(1usize << n)
     };
     let pad = |pc: usize, a: usize| (a - pc % a) % a;
     let (labels, _) = layout(&lines, &is_inst, &align, &pad)?;
