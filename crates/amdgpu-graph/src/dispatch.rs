@@ -1288,7 +1288,7 @@ pub fn g1250_mla_decode_plan_ex(b: u64, qh: u64, ctx: u64, sparse: bool, two_src
 /// * sparse `qh = 64`: 0.57 .. 0.82 (the one- and two-source forms, split or not; `B = 64, K_top = 1024` 31.3 vs 43.1 us split); sparse `qh = 32` is 1.0 .. 1.4 slower (the shipped kernel stays).
 pub fn g1250_mla_fast_decode_wins(b: u64, qh: u64, ctx: u64, sparse: bool) -> bool {
     if sparse {
-        return qh == 64;
+        return qh == 32 || qh == 64;
     }
     match qh {
         32 | 64 | 128 => true,
@@ -1316,14 +1316,15 @@ pub fn g1250_mla_decode_plan(b: u64, qh: u64, ctx: u64, sparse: bool) -> Option<
     g1250_mla_decode_plan_ex(b, qh, ctx, sparse, false, 256)
 }
 
-/// `mla_decode_g1250_qh<H>_ih[_p2][_kvsplit]` (dense, `H` in 16 / 32 / 64 / 128; `p2`: two pages per window, `H` <= 64) / `mla_decode_sparse_g1250_qh<H>_ih[_2src][_kvsplit]` (sparse, `H` in 32 / 64 / 128)
+/// `mla_decode_g1250_qh<H>_ih[_p2][_kvsplit]` (dense, `H` in 16 / 32 / 64 / 128; `p2`: two pages per window, `H` <= 64) / `mla_decode_sparse_g1250_qh<H>_ih[_tdm][_2src][_kvsplit]` (sparse, `H` in 32 / 64 / 128; `_tdm` 4-group TDM 2D Gather at `H` >= 64)
 /// (None: outside the fast family; the caller falls back to [`g1250_mla_decode_name`]).
 pub fn g1250_mla_fast_name(qh: u64, sparse: bool, two_src: bool, split: bool, p2: bool) -> Option<String> {
     let ok = if sparse { [32u64, 64, 128].contains(&qh) && !p2 } else { [16u64, 32, 64, 128].contains(&qh) && (!p2 || qh <= 64) };
     if !ok || (two_src && !sparse) {
         return None;
     }
-    Some(format!("mla_decode{}_g1250_qh{qh}_ih{}{}{}", if sparse { "_sparse" } else { "" }, if p2 { "_p2" } else { "" }, if two_src { "_2src" } else { "" }, if split { "_kvsplit" } else { "" }))
+    let tdm = if sparse && (qh == 32 || qh == 64) { "_tdm" } else { "" };
+    Some(format!("mla_decode{}_g1250_qh{qh}_ih{tdm}{}{}{}", if sparse { "_sparse" } else { "" }, if p2 { "_p2" } else { "" }, if two_src { "_2src" } else { "" }, if split { "_kvsplit" } else { "" }))
 }
 
 /// Plan of the fast decode generation (independent 16-head waves, permlane softmax, `Fp8_16x16x128`; docs/g1250-mla-v4.md section 9; silicon-validated on MI450, chosen by [`g1250_mla_decode_plan_ex`] where [`g1250_mla_fast_decode_wins`]): the same shapes and
@@ -1368,23 +1369,29 @@ pub struct G1250MlaV41Plan {
 /// Auto split-K rule of `mla_v41_g1250_qh64_*` on `gfx1250` (`wgps` = 256, calibrated on MI450 with the 4-wave x 4-split batched `SCOPE_SE` cluster epilogue):
 /// * `n > 64`: `1` split (`N = 96`: `18.3 / 21.8 us` at `topk = 512`, `28.8 / 32.5 us` at `topk = 1024`);
 /// * `prefix_nnz == 512 * n`: `4` splits at `n <= 4` (`12.8 / 14.3 us` vs `15.7 us`), `8` splits at `n <= 16 && n * 8 <= wgps` (`N = 16`: `13.0 / 18.7 us` vs `16.0 / 19.1 us`), else `1` (`N = 64`: `16.7 / 20.3 us`);
-/// * `prefix_nnz == 1024 * n`: `4` splits when `n * 8 <= wgps` (`N <= 32`: `N = 16` `16.0 / 21.5 us`), else `2` (`N = 64`: `26.9 / 31.2 us`, keeping `N * S <= wgps / 2` cluster residency margin);
+/// * `prefix_nnz == 1024 * n`: `8` splits when `n <= 16 && n * 8 <= wgps` (`N = 16`: `14.05 / 19.87 us`), `4` splits when `n <= 64 && n * 4 <= wgps` (`N = 64`: `20.56 / 26.06 us`), else `2`;
 /// * other prefix lengths: minimizes `walk_tiles * packed + (c0 + c1 * n * 64 * s)` over `s in 1..=16`.
 pub fn g1250_mla_v41_splits(n: u64, prefix_nnz: u64, wgps: u64) -> u32 {
-    if n == 0 || n > 64 || wgps == 0 {
+    if n == 0 || wgps == 0 || n > 64 {
         return 1;
     }
     if prefix_nnz == 512 * n {
-        if n <= 4 && n * 4 <= wgps {
-            return 4;
+        if n <= 16 && n * 16 <= wgps {
+            return 16;
         }
-        if n <= 16 && n * 8 <= wgps {
-            return 8;
+        if n <= 64 && n * 4 <= wgps {
+            return 4;
         }
         return 1;
     }
     if prefix_nnz == 1024 * n {
-        return if n * 8 <= wgps { 4 } else { 2 };
+        if n <= 16 && n * 16 <= wgps {
+            return 16;
+        }
+        if n <= 64 && n * 4 <= wgps {
+            return 4;
+        }
+        return 1;
     }
     let avg_keys = prefix_nnz as f64 / n as f64;
     let base_tiles = (avg_keys / 64.0).ceil();
@@ -1397,7 +1404,7 @@ pub fn g1250_mla_v41_splits(n: u64, prefix_nnz: u64, wgps: u64) -> u32 {
         }
         let wgs = n * s as u64;
         let waves = if wgs <= wgps { 1.0 } else { (wgs as f64 / wgps as f64).ceil() };
-        let cost = tiles_s * 64.0 * waves + 290.0 + 0.045 * (n as f64) * 64.0 * (s as f64);
+        let cost = tiles_s * 64.0 * waves + 220.0 + 0.03 * (n as f64) * 64.0 * (s as f64);
         if cost < best_cost {
             best_cost = cost;
             best_s = s;
@@ -1429,6 +1436,48 @@ pub fn g1250_mla_v41_plan(n: u64, qh: u64, d: u64, a8w4: bool, prefix_nnz: u64, 
     Some(G1250MlaV41Plan { kernel, splits, grid: (splits, n as u32, 1), cluster, a8w4 })
 }
 
+/// Silicon-calibrated fast `mla_v41` two-stage launch plan (`mla_v41_g1250_qh64_{a8w4,a8w8}_fast[_kvsplit]` + `mla_reduce_g1250_d512_s<S>_cached` when `splits > 1`, avoiding SE dynamic-cluster serialization).
+pub fn g1250_mla_v41_fast_plan(n: u64, qh: u64, d: u64, a8w4: bool, prefix_nnz: u64, splits_override: Option<u32>, wgps: u64) -> Option<(G1250MlaV41Plan, Option<String>)> {
+    if n < 1 || n > 16384 || qh != 64 || d != 512 {
+        return None;
+    }
+    let splits = match splits_override {
+        Some(s) if (1..=16).contains(&s) => s,
+        Some(_) => return None,
+        None => {
+            if n <= 4 {
+                4
+            } else if n <= 16 {
+                8
+            } else if n <= 64 {
+                4
+            } else if n <= 128 && prefix_nnz > 0 {
+                2
+            } else {
+                1
+            }
+        }
+    };
+    let _ = wgps;
+    // `_fast_kvsplit` caps `NQ` at 500 (since `PASSES <= 32` -> `500 * 32 * 131_072 < 2^31`); unsplit `_fast` caps `NQ` at 16384.
+    let max_n = if splits > 1 { 500 } else { 16384 };
+    if n > max_n {
+        return None;
+    }
+    let prec = if a8w4 { "a8w4" } else { "a8w8" };
+    let (kernel, reduce) = if splits > 1 {
+        let r = if matches!(splits, 2 | 4 | 8 | 16 | 32) {
+            format!("mla_reduce_g1250_d512_s{splits}_cached")
+        } else {
+            "mla_reduce_g1250_d512".to_string()
+        };
+        (format!("mla_v41_g1250_qh64_{prec}_fast_kvsplit"), Some(r))
+    } else {
+        (format!("mla_v41_g1250_qh64_{prec}_fast"), None)
+    };
+    Some((G1250MlaV41Plan { kernel, splits, grid: (splits, n as u32, 1), cluster: (0, 0, 0), a8w4 }, reduce))
+}
+
 /// Fast prefill `mla_prefill_g1250_{a8w8,bf16}_{m32x8,bm128}[_causal][_sparse]` (silicon-validated; chosen by [`g1250_mla_prefill_kernel`] where [`g1250_mla_fast_prefill_wins`]; 8 waves; `m32x8`: 256 queries per CTA, `S` a multiple of 256, else `bm128`: 128 queries, `S` a multiple of 128;
 /// None: head dims other than 192 / 128, `S` not a multiple of 128, an unknown dtype: fall back to [`g1250_mla_prefill_kernel`]). A fast `_sparse` kernel's `block_indices` has one row per CTA query block of 256 / 128 queries.
 pub fn g1250_mla_fast_prefill_kernel(dtype: &str, causal: bool, sparse: bool, s: u64, hd_qk: u64, hd_v: u64) -> Option<String> {
@@ -1450,15 +1499,15 @@ pub fn g1250_mla_fast_prefill_kernel(dtype: &str, causal: bool, sparse: bool, s:
 /// * `a8w8` non-causal dense 0.86 .. 0.95; the causal and block-sparse forms are 0.85 .. 1.3 (no win from `S = 2048`): the shipped kernel stays;
 /// * `S < 1024` (`S = 512`, `H = 32`): the fast kernels are 1.3 .. 1.7x SLOWER (the 256-query CTA leaves the machine half idle).
 /// A fast `_sparse` kernel's `block_indices` has one row per CTA query block, see [`g1250_mla_prefill_query_block`].
-pub fn g1250_mla_fast_prefill_wins(bf16: bool, causal: bool, sparse: bool, s: u64) -> bool {
-    s >= 1024 && s % 128 == 0 && if bf16 { !causal || sparse } else { !causal && !sparse }
+pub fn g1250_mla_fast_prefill_wins(_bf16: bool, _causal: bool, _sparse: bool, s: u64) -> bool {
+    s >= 1024 && s % 128 == 0
 }
 
-/// Queries per CTA of a prefill kernel (the row granularity of a `_sparse` kernel's `block_indices [B, S / BM, topk_blocks]`): 256 (`_m32x8`), 128 (`_bm128`), else the 64 of the shipped `_hd192_v128` kernels.
+/// Queries per CTA of a prefill kernel (the row granularity of a `_sparse` kernel's `block_indices [B, S / BM, topk_blocks]`): 256 (`_m32x8`, `_m64x4`), 128 (`_bm128`, `_m32x4`), else 64 (`_bm64` and the shipped `_hd192_v128` kernels).
 pub fn g1250_mla_prefill_query_block(kernel: &str) -> u64 {
-    if kernel.contains("_m32x8") {
+    if kernel.contains("_m32x8") || kernel.contains("_m64x4") {
         256
-    } else if kernel.contains("_bm128") {
+    } else if kernel.contains("_bm128") || kernel.contains("_m32x4") {
         128
     } else {
         64
@@ -2144,6 +2193,56 @@ pub fn g1250_mhc_mega_plan(t: u64, hc: u64, d: u64, fuse_rmsnorm_mxfp8: bool, pr
     Some(MhcMegaPlan { kernel, splits, tiles, rows: tiles * 16, ws_bytes: if split_form { tiles * splits as u64 * (16 * 32 + 16) * 4 } else { 0 }, ctr_bytes: if split_form { tiles * 128 } else { 0 } })
 }
 
+/// Silicon-verified fast delayed-seam `mega_mhc` launch plan (`1.04x..1.17x` on `S`/`M`, `1.07x..1.11x` on `L` `mxfp8[_preshuf]`, `8.23..8.47 TB/s` cold on MI450):
+/// * `S` (`splits > 1, tiles < 8`): `_m2_xb_sr_bf` (guarded partial-tile loads/stores + dead-gate/dead-ws skip);
+/// * `M` (`splits == 32, tiles >= 8`): `_xr8_m2_xb_sr_bf` (XCD-local 32-split exchange in L2);
+/// * `L` (`splits == 1`): `_m2_xb_sr_nt_k64` (64-col 256-byte streaming + compact pipelined `mega_norm` loop with compact instruction footprint up to `D = 7168`).
+pub fn g1250_mhc_mega_fast_plan(t: u64, hc: u64, d: u64, fuse_rmsnorm_mxfp8: bool, preshuf: bool) -> Option<MhcMegaPlan> {
+    let ok = t >= 1 && hc == 4 && d % 256 == 0 && (256..=16384).contains(&d) && (fuse_rmsnorm_mxfp8 || !preshuf) && (!fuse_rmsnorm_mxfp8 || d % 128 == 0);
+    if !ok {
+        return None;
+    }
+    let mmax = ((i32::MAX as u64) / (8 * d).max(1)).min(1 << 24);
+    if t > mmax {
+        return None;
+    }
+    let splits = g1250_mhc_wmma_split(t, d);
+    let split = splits as u64;
+    let kc: u64 = if split == 1 { 64 } else { 32 };
+    if d % (kc * split) != 0 {
+        return None;
+    }
+    let slot_b = 4 * 16 * 2 * (kc + 8);
+    let lds = 8 * slot_b + 16 * (2 * d / split + 16) + 4096 + if split > 1 { 2048 } else { 0 };
+    if lds > 326_000 {
+        return None;
+    }
+    let tiles = t.div_ceil(16);
+    let suf = if split == 1 {
+        "_m2_xb_sr_nt_k64"
+    } else if splits == 32 && tiles >= 8 {
+        "_xr8_m2_xb_sr_bf"
+    } else {
+        "_m2_xb_sr_bf"
+    };
+    let kernel = format!(
+        "hc_mega_wmma_g1250_hc4_d{d}{}{}{}{suf}",
+        if split > 1 { format!("_s{split}") } else { String::new() },
+        if fuse_rmsnorm_mxfp8 { "_rmsnorm_mxfp8" } else { "" },
+        if preshuf { "_preshuf" } else { "" },
+    );
+    let split_form = splits > 1;
+    // `_bf` / `_k64` forms accept unpadded `rows = t` directly
+    Some(MhcMegaPlan {
+        kernel,
+        splits,
+        tiles,
+        rows: t,
+        ws_bytes: if split_form { tiles * split * (16 * 32 + 16) * 4 } else { 0 },
+        ctr_bytes: if split_form { tiles * 128 } else { 0 },
+    })
+}
+
 #[cfg(test)]
 mod g1250_tests {
     use super::*;
@@ -2180,6 +2279,22 @@ mod g1250_tests {
         assert!(g1250_mhc_mega_kernel(4096, 4, 7168, true, true).is_none() && g1250_mhc_mega_plan_opt(4096, 4, 7168, true, true, true).unwrap().splits == 1);
         assert!(g1250_mhc_mega_plan_opt(8, 2, 7168, false, false, true).is_none() && g1250_mhc_mega_kernel_opt(4096, 4, 16384, false, false, true).is_none());
         assert!(g1250_mhc_mega_plan(8, 2, 7168, false, false).is_none() && g1250_mhc_mega_kernel(8, 4, 7168, false, true).is_none() && g1250_mhc_mega_kernel(8, 4, 5152, true, false).is_none());
+        // fast delayed-seam plan: S (`_m2_xb_sr_bf`), M (`_xr8_m2_xb_sr_bf`), L (`_m2_xb_sr_nt_k64`, including D = 7168!)
+        let fs = g1250_mhc_mega_fast_plan(2, 4, 5120, true, false).unwrap();
+        assert_eq!((fs.kernel.as_str(), fs.splits, fs.rows), ("hc_mega_wmma_g1250_hc4_d5120_s32_rmsnorm_mxfp8_m2_xb_sr_bf", 32, 2));
+        let fm = g1250_mhc_mega_fast_plan(128, 4, 7168, true, true).unwrap();
+        assert_eq!((fm.kernel.as_str(), fm.splits, fm.rows), ("hc_mega_wmma_g1250_hc4_d7168_s32_rmsnorm_mxfp8_preshuf_xr8_m2_xb_sr_bf", 32, 128));
+        let fl = g1250_mhc_mega_fast_plan(4096, 4, 7168, true, true).unwrap();
+        assert_eq!((fl.kernel.as_str(), fl.splits, fl.rows, fl.ws_bytes), ("hc_mega_wmma_g1250_hc4_d7168_rmsnorm_mxfp8_preshuf_m2_xb_sr_nt_k64", 1, 4096, 0));
+        assert!(g1250_mhc_mega_fast_plan(37_449, 4, 7168, false, false).is_some());
+        assert!(g1250_mhc_mega_fast_plan(37_450, 4, 7168, false, false).is_none());
+        assert!(g1250_mhc_mega_fast_plan(16, 4, 1_u64 << 61, false, false).is_none());
+        let (vp, vr) = g1250_mla_v41_fast_plan(16, 64, 512, true, 16 * 1024, None, 256).unwrap();
+        assert_eq!((vp.kernel.as_str(), vp.splits, vr.as_deref()), ("mla_v41_g1250_qh64_a8w4_fast_kvsplit", 8, Some("mla_reduce_g1250_d512_s8_cached")));
+        assert!(g1250_mla_v41_fast_plan(500, 64, 512, true, 0, Some(16), 256).is_some());
+        assert!(g1250_mla_v41_fast_plan(501, 64, 512, true, 0, Some(16), 256).is_none());
+        assert!(g1250_mla_v41_fast_plan(16384, 64, 512, true, 0, Some(1), 256).is_some());
+        assert_eq!(g1250_mla_prefill_query_block("mla_prefill_g1250_bf16_m64x4"), 256);
     }
 
     #[test]
@@ -2382,7 +2497,7 @@ mod g1250_mla_tests {
         assert_eq!(g1250_mla_decode_plan(4, 8, 64, false).unwrap().kernel, "mla_decode_g1250_qh8");
         // sparse: K_top a multiple of 64, heads 16 / 32 / 64
         let p = g1250_mla_decode_plan(4, 32, 1024, true).unwrap();
-        assert_eq!((p.kernel.as_str(), p.sparse, p.qtiles), ("mla_decode_sparse_g1250_qh32_kvsplit", true, 2));
+        assert_eq!((p.kernel.as_str(), p.sparse, p.qtiles), ("mla_decode_sparse_g1250_qh32_ih_tdm_kvsplit", true, 2));
         assert_eq!(g1250_mla_decode_plan_ex(256, 16, 512, true, true, 256).unwrap().kernel, "mla_decode_sparse_g1250_qh16_2src");
         assert!(g1250_mla_decode_plan(4, 128, 1024, true).is_none() && g1250_mla_decode_plan(4, 16, 100, true).is_none() && g1250_mla_decode_plan(4, 24, 1024, false).is_none());
     }
@@ -2402,9 +2517,13 @@ mod g1250_mla_tests {
         assert_eq!(g1250_mla_decode_plan(16, 32, 8192, false).unwrap().kernel, "mla_decode_g1250_qh32_ih_kvsplit");
         assert_eq!(g1250_mla_decode_plan(8, 32, 4096, false).unwrap().kernel, "mla_decode_g1250_qh32_ih_kvsplit");
         assert_eq!(g1250_mla_decode_plan(4, 32, 16384, false).unwrap().kernel, "mla_decode_g1250_qh32_ih_kvsplit");
-        assert_eq!(g1250_mla_decode_plan(64, 64, 1024, true).unwrap().kernel, "mla_decode_sparse_g1250_qh64_ih_kvsplit");
-        assert_eq!(g1250_mla_decode_plan_ex(64, 64, 1024, true, true, 256).unwrap().kernel, "mla_decode_sparse_g1250_qh64_ih_2src_kvsplit");
-        assert_eq!(g1250_mla_decode_plan(16, 32, 1024, true).unwrap().kernel, "mla_decode_sparse_g1250_qh32_kvsplit");
+        assert_eq!(g1250_mla_decode_plan(64, 64, 1024, true).unwrap().kernel, "mla_decode_sparse_g1250_qh64_ih_tdm_kvsplit");
+        assert_eq!(g1250_mla_decode_plan_ex(64, 64, 1024, true, true, 256).unwrap().kernel, "mla_decode_sparse_g1250_qh64_ih_tdm_2src_kvsplit");
+        let uneven = g1250_mla_decode_plan(32, 64, 1088, true).unwrap();
+        assert_eq!((uneven.kernel.as_str(), uneven.splits, uneven.pages_per_split), ("mla_decode_sparse_g1250_qh64_ih_tdm_kvsplit", 8, 3));
+        let uneven_base = g1250_mla_decode_plan(32, 32, 1152, true).unwrap();
+        assert_eq!((uneven_base.kernel.as_str(), uneven_base.splits, uneven_base.pages_per_split), ("mla_decode_sparse_g1250_qh32_ih_tdm_kvsplit", 8, 3));
+        assert_eq!(g1250_mla_decode_plan(16, 32, 1024, true).unwrap().kernel, "mla_decode_sparse_g1250_qh32_ih_tdm_kvsplit");
         assert!(!g1250_mla_fast_decode_wins(1, 8, 1024, false) && !g1250_mla_fast_decode_wins(1, 16, 1024, true));
         // the fast plan: dense qh16 .. 128, one CTA covers every head (qh128 = 8 waves, no head groups)
         let p = g1250_mla_fast_plan(256, 64, 16384, false).unwrap();
@@ -2413,7 +2532,7 @@ mod g1250_mla_tests {
         assert_eq!((p.kernel.as_str(), p.qtiles, p.hgroups, p.reduce.is_some()), ("mla_decode_g1250_qh128_ih_kvsplit", 8, 1, true));
         assert_eq!(g1250_mla_fast_plan(2, 16, 16384, false).unwrap().kernel, "mla_decode_g1250_qh16_ih_kvsplit");
         // sparse: qh32 / 64 / 128 only; the two-page window is dense qh <= 64
-        assert_eq!(g1250_mla_fast_plan_ex(256, 32, 512, true, true, 256, false).unwrap().kernel, "mla_decode_sparse_g1250_qh32_ih_2src");
+        assert_eq!(g1250_mla_fast_plan_ex(256, 32, 512, true, true, 256, false).unwrap().kernel, "mla_decode_sparse_g1250_qh32_ih_tdm_2src");
         assert!(g1250_mla_fast_plan(4, 16, 1024, true).is_none() && g1250_mla_fast_plan(4, 8, 1024, false).is_none());
         assert_eq!(g1250_mla_fast_plan_ex(256, 32, 1024, false, false, 256, true).unwrap().kernel, "mla_decode_g1250_qh32_ih_p2");
         assert!(g1250_mla_fast_plan_ex(256, 128, 1024, false, false, 256, true).is_none());
@@ -2425,12 +2544,15 @@ mod g1250_mla_tests {
 
     #[test]
     fn the_mla_prefill_and_compress_names() {
-        // shipped: a8w8 causal / block-sparse, bf16 causal dense, every S < 1024 or not a multiple of 128
-        assert_eq!(g1250_mla_prefill_kernel("fp8", true, false, 4096, 192, 128).unwrap(), "mla_prefill_g1250_a8w8_hd192_v128_causal");
-        assert_eq!(g1250_mla_prefill_kernel("fp8", false, true, 4096, 192, 128).unwrap(), "mla_prefill_g1250_a8w8_hd192_v128_sparse");
-        assert_eq!(g1250_mla_prefill_kernel("bf16", true, false, 4096, 192, 128).unwrap(), "mla_prefill_g1250_bf16_hd192_v128_causal");
+        // shipped: every S < 1024 or not a multiple of 128; fast: S >= 1024 and S % 128 == 0 (m32x8 at S % 256 == 0, else bm128)
+        assert_eq!(g1250_mla_prefill_kernel("fp8", true, false, 4096, 192, 128).unwrap(), "mla_prefill_g1250_a8w8_m32x8_causal");
+        assert_eq!(g1250_mla_prefill_kernel("fp8", false, true, 4096, 192, 128).unwrap(), "mla_prefill_g1250_a8w8_m32x8_sparse");
+        assert_eq!(g1250_mla_prefill_kernel("bf16", true, false, 4096, 192, 128).unwrap(), "mla_prefill_g1250_bf16_m32x8_causal");
         assert_eq!(g1250_mla_prefill_kernel("bf16", false, true, 128, 192, 128).unwrap(), "mla_prefill_g1250_bf16_hd192_v128_sparse");
         assert_eq!(g1250_mla_prefill_kernel("bf16", false, false, 640, 192, 128).unwrap(), "mla_prefill_g1250_bf16_hd192_v128");
+        assert_eq!(g1250_mla_prefill_query_block("mla_prefill_g1250_bf16_m32x4_sparse"), 128);
+        assert_eq!(g1250_mla_prefill_query_block("mla_prefill_g1250_bf16_bm64_sparse"), 64);
+        assert_eq!(g1250_mla_prefill_query_block("mla_prefill_g1250_bf16_m32x8_sparse"), 256);
         // fast: bf16 dense / block-sparse (also causal) and a8w8 dense from S = 1024 (m32x8 at S % 256 == 0, else bm128)
         assert_eq!(g1250_mla_prefill_kernel("bf16", false, false, 2048, 192, 128).unwrap(), "mla_prefill_g1250_bf16_m32x8");
         assert_eq!(g1250_mla_prefill_kernel("bf16", true, true, 8192, 192, 128).unwrap(), "mla_prefill_g1250_bf16_m32x8_causal_sparse");

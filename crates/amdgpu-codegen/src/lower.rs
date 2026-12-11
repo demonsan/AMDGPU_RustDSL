@@ -1007,6 +1007,9 @@ struct Lowerer {
     uvars: HashSet<amdgpu_dsl::VarId>,
     /// `addrfold`: integer values held as `reg + constant` without an instruction for the constant (value -> (reg, k)).
     lazy: HashMap<ValueId, (VReg, i64)>,
+    /// `gfx1250` >= 64 KiB LDS base materialization cache: entry-block `(base_vreg, aligned_hi)` -> `VReg`, and per-block `(blk, base_vreg, aligned_hi)` -> `VReg`.
+    lds_hi_entry: HashMap<(VReg, i64), VReg>,
+    lds_hi_blk: HashMap<(usize, VReg, i64), VReg>,
     /// `tdmsel`: the `tensor_load_by_wave` chains decided up front (by the first condition value), and the per-arm descriptor tuples only
     /// those chains read (their words are selected directly: the tuples themselves are never built)
     tdmsel_ok: HashSet<ValueId>,
@@ -1014,6 +1017,7 @@ struct Lowerer {
     /// the words of a skipped descriptor as they were AT ITS DEFINITION (a word read from a loop variable, or from a register a loop variable
     /// owns, is copied there: a `set_var` between the definition and the chain must not change the descriptor)
     tdmsel_words: HashMap<ValueId, Vec<Src>>,
+    tdmsel_g1_cur: HashMap<(usize, ValueId, Vec<ValueId>), VReg>,
     /// lane tuples (`lanes.rs`): the plan and the tuple register of each group (u32::MAX until first needed)
     lanes: crate::lanes::LanePlan,
     lane_tuple: Vec<VReg>,
@@ -1153,9 +1157,12 @@ impl Lowerer {
             uniform: HashSet::new(),
             uvars: HashSet::new(),
             lazy: HashMap::new(),
+            lds_hi_entry: HashMap::new(),
+            lds_hi_blk: HashMap::new(),
             tdmsel_ok: HashSet::new(),
             tdmsel_skip: HashSet::new(),
             tdmsel_words: HashMap::new(),
+            tdmsel_g1_cur: HashMap::new(),
             lanes: crate::lanes::LanePlan::default(),
             lane_tuple: Vec::new(),
             cat_tuple: HashMap::new(),
@@ -1348,6 +1355,17 @@ impl Lowerer {
     }
 
     fn push(&mut self, mut inst: MInst) {
+        if matches!(
+            inst.op,
+            MOp::SExecFromMask | MOp::SExecSelect | MOp::SSaveExec | MOp::SExecAll | MOp::SExecSet | MOp::SRestoreExec
+        ) {
+            self.lds_hi_blk.clear();
+            if crate::target::cur().name == "gfx1250" {
+                // Explicit EXEC mutations invalidate live AND `scope_snaps`-saved VGPR materializations (`converted`, `consts`, `rfl_cache`)
+                // so neither straight-line code nor an enclosing `EndIf`/`EndLoop` join can reinstate a VGPR computed under an incompatible mask.
+                self.unit_boundary();
+            }
+        }
         inst.region = self.region_stack.last().copied().unwrap_or(0);
         inst.unit = self.unit_stack.last().map_or(0, |u| u + 1);
         if inst.origin == u32::MAX {
@@ -2327,6 +2345,7 @@ impl Lowerer {
     fn lds_addr(&mut self, o: Opnd) -> Result<(VReg, i64), String> {
         let mut cur = o;
         let mut off: i64 = 0;
+        let is_1250_fold = !self.exact && crate::target::cur().name == "gfx1250";
         loop {
             if let Opnd::Val(v) = cur {
                 if self.exact && self.exact_pinned.contains(&v) {
@@ -2335,9 +2354,13 @@ impl Lowerer {
                     return Ok((r, off));
                 }
                 if let Some(&(t, k)) = self.lazy.get(&v) {
-                    if  (0..65536).contains(&(off + k)) {
+                    let total = off + k;
+                    if (0..65536).contains(&total) {
                         self.touch(&[Src::Reg(t)]);
-                        return Ok((t, off + k));
+                        return Ok((t, total));
+                    }
+                    if let Some(res) = self.hoist_lds_hi_1250(t, total) {
+                        return Ok(res);
                     }
                 }
                 if let Some(Op::AddI32(x, y)) = self.defs.get(&v).cloned() {
@@ -2345,14 +2368,14 @@ impl Lowerer {
                     // rewrite in between - not a variable, nor a value living in a variable's register)
                     let in_place = self.fold_ok.contains(&v);
                     if let Some(k) = self.const_of(y) {
-                        if k >= 0 && off + k < 65536 && (self.stable_at_use(x) || in_place) {
+                        if k >= 0 && off.checked_add(k).map_or(false, |s| s < 65536 || (is_1250_fold && s <= i32::MAX as i64)) && (self.stable_at_use(x) || in_place) {
                             off += k;
                             cur = x;
                             continue;
                         }
                     }
                     if let Some(k) = self.const_of(x) {
-                        if k >= 0 && off + k < 65536 && (self.stable_at_use(y) || in_place) {
+                        if k >= 0 && off.checked_add(k).map_or(false, |s| s < 65536 || (is_1250_fold && s <= i32::MAX as i64)) && (self.stable_at_use(y) || in_place) {
                             off += k;
                             cur = y;
                             continue;
@@ -2362,7 +2385,91 @@ impl Lowerer {
             }
             break;
         }
-        Ok((self.as_v1(cur)?, off))
+        let r = self.as_v1(cur)?;
+        if off >= 65536 {
+            if let Some(res) = self.hoist_lds_hi_1250(r, off) {
+                return Ok(res);
+            }
+        }
+        Ok((r, off))
+    }
+
+    /// On `gfx1250`, split an LDS offset `total >= 65536` into a 32 KiB-aligned base `base_hi` + `rem in 0..32768`,
+    /// hoisting `t + base_hi` into `blocks[0]` when `t` is a pure single-definition entry-block value (or caching per block).
+    fn hoist_lds_hi_1250(&mut self, t: VReg, total: i64) -> Option<(VReg, i64)> {
+        if total < 65536 || total > i32::MAX as i64 || self.exact || crate::target::cur().name != "gfx1250" || self.mir.vreg_class(t) != RClass::V1 {
+            return None;
+        }
+        let base_hi = total & !0x7fff;
+        let rem = total - base_hi;
+        if !(0..65536).contains(&rem) {
+            return None;
+        }
+        if self.var_backed(t) {
+            let d = self.new_vreg(RClass::V1);
+            self.touch(&[Src::Reg(t)]);
+            self.push(MInst::new(MOp::VAddU32).def(d).src(Src::Imm(base_hi)).srcreg(t));
+            return Some((d, rem));
+        }
+        if let Some(&d) = self.lds_hi_entry.get(&(t, base_hi)) {
+            self.touch(&[Src::Reg(d)]);
+            return Some((d, rem));
+        }
+        let writes_exec = |op: MOp| {
+            matches!(
+                op,
+                MOp::SExecFromMask | MOp::SExecSelect | MOp::SSaveExec | MOp::SExecAll | MOp::SExecSet | MOp::SRestoreExec
+            )
+        };
+        let def_b0 = self.mir.blocks[0]
+            .insts
+            .iter()
+            .rposition(|i| i.dst == Some(t))
+            .filter(|&p| {
+                let op = self.mir.blocks[0].insts[p].op;
+                let pure_valu = matches!(
+                    op,
+                    MOp::VReadPhys
+                        | MOp::VMovB32
+                        | MOp::VMovFromS
+                        | MOp::VAddU32
+                        | MOp::VAddNcI32
+                        | MOp::VSubrevU32
+                        | MOp::VAdd3U32
+                        | MOp::VLshlAddU32
+                        | MOp::VAndB32
+                        | MOp::VOrB32
+                        | MOp::VXorB32
+                        | MOp::VLshrB32
+                        | MOp::VLshlB32
+                        | MOp::VMulLoU32
+                        | MOp::VMinI32
+                        | MOp::VCndmask
+                        | MOp::VCndmaskM
+                );
+                pure_valu
+                    && self.mir.blocks[0].insts[..=p].iter().all(|i| !writes_exec(i.op))
+                    && self.mir.blocks[1..].iter().all(|blk| blk.insts.iter().all(|i| i.dst != Some(t)))
+            })
+            .map(|p| p + 1);
+        if let Some(ins_at) = def_b0 {
+            let d = self.new_vreg(RClass::V1);
+            // Always insert immediately after `t`'s definition in `blocks[0]` (verified above to precede any EXEC change),
+            // even when `self.cur == 0` has later narrowed EXEC!
+            self.mir.blocks[0].insts.insert(ins_at, MInst::new(MOp::VAddU32).def(d).src(Src::Imm(base_hi)).srcreg(t));
+            self.touch(&[Src::Reg(t), Src::Reg(d)]);
+            self.lds_hi_entry.insert((t, base_hi), d);
+            return Some((d, rem));
+        }
+        if let Some(&d) = self.lds_hi_blk.get(&(self.cur, t, base_hi)) {
+            self.touch(&[Src::Reg(d)]);
+            return Some((d, rem));
+        }
+        let d = self.new_vreg(RClass::V1);
+        self.touch(&[Src::Reg(t)]);
+        self.push(MInst::new(MOp::VAddU32).def(d).src(Src::Imm(base_hi)).srcreg(t));
+        self.lds_hi_blk.insert((self.cur, t, base_hi), d);
+        Some((d, rem))
     }
 
     /// May the operand of an earlier definition be read at a later instruction instead (the value cannot have changed)? Constants and SSA
@@ -2817,8 +2924,16 @@ impl Lowerer {
     /// Lowers the region tree: every node is handed to `lower_stmt` in program order, the structure markers of loops / ifs / tile
     /// regions at their boundaries (the handlers keep the label / snapshot stacks), so the emitted code is that of the linear walk.
     fn run(&mut self, f: &Function) -> Result<(), String> {
-        // `wmmahold=N` (allocator rule for mode 2, regalloc.rs)
-        if let Some(n) = current_opts().iter().find_map(|t| t.strip_prefix("wmmahold=").and_then(|v| v.parse::<u32>().ok())) {
+        // `wmmahold=N` (allocator rule for mode 2, regalloc.rs; accept in either `lower_opts` or `sched_opts`)
+        if let Some(n) = current_opts()
+            .iter()
+            .find_map(|t| t.strip_prefix("wmmahold=").and_then(|v| v.parse::<u32>().ok()))
+            .or_else(|| {
+                f.sched_opts
+                    .as_deref()
+                    .and_then(|s| s.split(',').find_map(|t| t.trim().strip_prefix("wmmahold=").and_then(|v| v.parse::<u32>().ok())))
+            })
+        {
             self.mir.reg_hints.wmma_hold = n;
         }
         // lane tuples: the replica with its register assignment released (`AMDC_EXACT_RELEASE=regs`), or the `lanetuples` token
@@ -3062,6 +3177,22 @@ impl Lowerer {
         let mut groups: Vec<VReg> = Vec::new();
         let ssel = self.s_operand(sel)?;
         for (gi, cls) in [(0usize, RClass::S4), (1usize, RClass::S8)] {
+            let cache_key: Option<(usize, ValueId, Vec<ValueId>)> = if gi == 1 {
+                if let Opnd::Val(sv) = sel {
+                    let g1_vs: Option<Vec<ValueId>> = arms.iter().map(|a| if let Opnd::Val(v) = a.1 { Some(v) } else { None }).collect();
+                    g1_vs.map(|vs| (self.cur, sv, vs))
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+            if let Some(ref ck) = cache_key {
+                if let Some(&cached_d) = self.tdmsel_g1_cur.get(ck) {
+                    groups.push(cached_d);
+                    continue;
+                }
+            }
             let mut per: Vec<Vec<Src>> = Vec::with_capacity(n);
             for a in &arms {
                 let g = if gi == 0 { a.0 } else { a.1 };
@@ -3106,6 +3237,9 @@ impl Lowerer {
                         }
                     }
                 }
+            }
+            if let Some(ck) = cache_key {
+                self.tdmsel_g1_cur.insert(ck, d);
             }
             groups.push(d);
         }
@@ -3964,7 +4098,8 @@ impl Lowerer {
                 }
                 Stmt::ClusterBarrier => {
                     tdm_target()?;
-                    self.push(MInst::new(MOp::SClusterBarrier));
+                    let one_wave = if f.workgroup_size <= 32 { 1 } else { 0 };
+                    self.push(MInst::new(MOp::SClusterBarrier).imm(one_wave));
                 }
                 Stmt::SetSchedMode { mode } => {
                     tdm_target()?;
@@ -8462,6 +8597,162 @@ mod peephole_preconditions {
         let mut g = mk(VCmpGtF32);
         with_opts(&["fminmax"], || select_minmax(&mut g));
         assert!(g.blocks[0].insts.iter().any(|x| x.op == VMaxF32), "fminmax (fast-math) folds");
+    }
+
+    #[test]
+    fn lds_hi_hoists_into_entry_under_gemm_profile_and_reuses_across_loop() {
+        crate::target::with_target(crate::target::by_name("gfx1250").unwrap(), || {
+            let mut b = amdgpu_dsl::FnBuilder::new("t_lds_hi_gemm", 128);
+            b.lds(163_840);
+            b.compile_profile(amdgpu_dsl::CompileProfile::Gemm);
+            b.arg("out", amdgpu_dsl::DType::Ptr, 0, 8);
+            let p_out = b.let_(amdgpu_dsl::Op::KernargPtr { offset: 0 });
+            let tid = b.let_(amdgpu_dsl::Op::WorkitemId);
+            let off = b.let_(amdgpu_dsl::Op::ShlI32(amdgpu_dsl::Opnd::Val(tid), amdgpu_dsl::Opnd::I32(4)));
+            let ksb = b.add_i32(off, amdgpu_dsl::Opnd::I32(131_072));
+            let lv = b.begin_loop(&[(amdgpu_dsl::DType::I32, amdgpu_dsl::Opnd::I32(0)), (amdgpu_dsl::DType::I32, amdgpu_dsl::Opnd::I32(0))]);
+            let (it, acc) = (lv[0], lv[1]);
+            let a0 = b.add_i32(ksb, amdgpu_dsl::Opnd::I32(256));
+            let a1 = b.add_i32(ksb, amdgpu_dsl::Opnd::I32(512));
+            let v0 = b.load_lds(a0, amdgpu_dsl::MemTy::B32);
+            let v1 = b.load_lds(a1, amdgpu_dsl::MemTy::B32);
+            let s0 = b.add_i32(amdgpu_dsl::Opnd::Var(acc), amdgpu_dsl::Opnd::Val(v0));
+            let s1 = b.add_i32(s0, amdgpu_dsl::Opnd::Val(v1));
+            b.set_var(acc, amdgpu_dsl::Opnd::Val(s1));
+            let it1 = b.add_i32(amdgpu_dsl::Opnd::Var(it), amdgpu_dsl::Opnd::I32(1));
+            b.set_var(it, amdgpu_dsl::Opnd::Val(it1));
+            let done = b.cmp(amdgpu_dsl::CmpPred::Ge, amdgpu_dsl::CmpTy::I32, it1, amdgpu_dsl::Opnd::I32(4));
+            b.break_if(done);
+            b.end_loop();
+            let res = b.add_i32(amdgpu_dsl::Opnd::Var(acc), amdgpu_dsl::Opnd::I32(0));
+            b.store_global(p_out, 0, res, amdgpu_dsl::MemTy::B32, false);
+            let f = b.finish();
+            let opts = f.compile_profile.unwrap().policy().lower;
+            assert!(!opts.contains(&"addrfold"), "Gemm profile does not enable addrfold");
+            let m = with_opts(opts, || lower(&f)).expect("lower succeeds");
+            let entry_hi = m.blocks[0]
+                .insts
+                .iter()
+                .filter(|i| i.op == MOp::VAddU32 && i.srcs.contains(&Src::Imm(131_072)))
+                .count();
+            assert_eq!(entry_hi, 1, "expected exactly 1 hoisted +131072 base add in blocks[0]");
+            let loop_hi: usize = m.blocks[1..]
+                .iter()
+                .map(|blk| blk.insts.iter().filter(|i| i.op == MOp::VAddU32 && i.srcs.contains(&Src::Imm(131_072))).count())
+                .sum();
+            assert_eq!(loop_hi, 0, "expected 0 >=64 KiB base adds remaining inside loop blocks");
+        });
+    }
+
+    #[test]
+    fn lds_hi_cache_respects_exec_changes_in_entry_and_loop_blocks() {
+        crate::target::with_target(crate::target::by_name("gfx1250").unwrap(), || {
+            let mut b = amdgpu_dsl::FnBuilder::new("t_lds_hi_exec", 128);
+            b.lds(163_840);
+            b.compile_profile(amdgpu_dsl::CompileProfile::Gemm);
+            b.arg("out", amdgpu_dsl::DType::Ptr, 0, 8);
+            b.arg("sbase", amdgpu_dsl::DType::I32, 8, 4);
+            b.arg("sbase2", amdgpu_dsl::DType::I32, 12, 4);
+            let p_out = b.let_(amdgpu_dsl::Op::KernargPtr { offset: 0 });
+            let s_base = b.let_(amdgpu_dsl::Op::KernargI32 { offset: 8 });
+            let s_base2 = b.let_(amdgpu_dsl::Op::KernargI32 { offset: 12 });
+            let tid = b.let_(amdgpu_dsl::Op::WorkitemId);
+            let off = b.let_(amdgpu_dsl::Op::ShlI32(amdgpu_dsl::Opnd::Val(tid), amdgpu_dsl::Opnd::I32(2)));
+            // Case A (`blocks[0]`, vector base): first >=64 KiB access under `exec_set(1)`, second after `exec_restore` -> hoisted add MUST precede `SExecSet`!
+            b.exec_save(40);
+            b.exec_set(1);
+            let a_in = b.add_i32(off, amdgpu_dsl::Opnd::I32(98_304));
+            b.store_lds(a_in, tid, amdgpu_dsl::MemTy::B32, false);
+            // Case A2 (`blocks[0]`, scalar kernarg base): `VMovFromS` emitted under `exec_set(1)` MUST NOT be reused after `exec_restore`!
+            let sa_in = b.add_i32(s_base, amdgpu_dsl::Opnd::I32(98_304));
+            b.store_lds(sa_in, tid, amdgpu_dsl::MemTy::B32, false);
+            b.exec_restore(40);
+            b.barrier();
+            let a_out = b.add_i32(off, amdgpu_dsl::Opnd::I32(98_308));
+            let v_entry = b.load_lds(a_out, amdgpu_dsl::MemTy::B32);
+            let sa_out = b.add_i32(s_base, amdgpu_dsl::Opnd::I32(98_308));
+            let sv_entry = b.load_lds(sa_out, amdgpu_dsl::MemTy::B32);
+            let init_acc = b.add_i32(v_entry, amdgpu_dsl::Opnd::Val(sv_entry));
+
+            // Case B (non-entry loop block): base defined inside loop block, used under `exec_set(1)` and again after `exec_restore` -> MUST NOT share a lane-0-only VReg!
+            let lv = b.begin_loop(&[(amdgpu_dsl::DType::I32, amdgpu_dsl::Opnd::I32(0)), (amdgpu_dsl::DType::I32, amdgpu_dsl::Opnd::Val(init_acc))]);
+            let (it, acc) = (lv[0], lv[1]);
+            let dyn_base = b.add_i32(off, amdgpu_dsl::Opnd::Var(it));
+            b.exec_save(42);
+            b.exec_set(1);
+            let b_in = b.add_i32(dyn_base, amdgpu_dsl::Opnd::I32(131_072));
+            let x0 = b.load_lds(b_in, amdgpu_dsl::MemTy::B32);
+            b.exec_restore(42);
+            let b_after = b.add_i32(dyn_base, amdgpu_dsl::Opnd::I32(131_076));
+            let x1 = b.load_lds(b_after, amdgpu_dsl::MemTy::B32);
+            let sum = b.add_i32(amdgpu_dsl::Opnd::Var(acc), amdgpu_dsl::Opnd::Val(x0));
+            let sum2 = b.add_i32(sum, amdgpu_dsl::Opnd::Val(x1));
+            b.set_var(acc, amdgpu_dsl::Opnd::Val(sum2));
+            let it1 = b.add_i32(amdgpu_dsl::Opnd::Var(it), amdgpu_dsl::Opnd::I32(4));
+            b.set_var(it, amdgpu_dsl::Opnd::Val(it1));
+            let done = b.cmp(amdgpu_dsl::CmpPred::Ge, amdgpu_dsl::CmpTy::I32, it1, amdgpu_dsl::Opnd::I32(8));
+            b.break_if(done);
+            b.end_loop();
+
+            // Case C (branch join after `exec_all()` in both arms): `s_base2` materialized under `exec_set(1)` before `begin_if`,
+            // then `exec_all()` runs in both arms -> `end_if` MUST NOT restore the pre-`if` lane-0 `VMovFromS` from `scope_snaps`!
+            b.exec_save(44);
+            b.exec_set(1);
+            let jc_pre = b.add_i32(s_base2, amdgpu_dsl::Opnd::I32(98_304));
+            let j0 = b.load_lds(jc_pre, amdgpu_dsl::MemTy::B32);
+            let cond_if = b.cmp(amdgpu_dsl::CmpPred::Gt, amdgpu_dsl::CmpTy::I32, s_base2, amdgpu_dsl::Opnd::I32(0));
+            b.begin_if(cond_if);
+            b.exec_all();
+            b.else_();
+            b.exec_all();
+            b.end_if();
+            let jc_post = b.add_i32(s_base2, amdgpu_dsl::Opnd::I32(98_308));
+            let j1 = b.load_lds(jc_post, amdgpu_dsl::MemTy::B32);
+            let acc_fin = b.add_i32(amdgpu_dsl::Opnd::Var(acc), amdgpu_dsl::Opnd::Val(j0));
+            let res = b.add_i32(acc_fin, amdgpu_dsl::Opnd::Val(j1));
+            b.store_global(p_out, 0, res, amdgpu_dsl::MemTy::B32, false);
+
+            let f = b.finish();
+            let opts = f.compile_profile.unwrap().policy().lower;
+            let m = with_opts(opts, || lower(&f)).expect("lower succeeds");
+            let b0 = &m.blocks[0].insts;
+            let pos_hi = b0.iter().position(|i| i.op == MOp::VAddU32 && i.srcs.contains(&Src::Imm(98_304))).expect("hoisted +98304 in blocks[0]");
+            let pos_exec = b0.iter().position(|i| i.op == MOp::SExecSet).expect("SExecSet in blocks[0]");
+            let pos_rest = b0.iter().position(|i| i.op == MOp::SRestoreExec).expect("SRestoreExec in blocks[0]");
+            assert!(pos_hi < pos_exec, "hoisted +98304 at {pos_hi} must execute before SExecSet at {pos_exec}");
+            let vmov_narrow: std::collections::HashSet<VReg> = b0[pos_exec..pos_rest]
+                .iter()
+                .filter(|i| i.op == MOp::VMovFromS)
+                .filter_map(|i| i.dst)
+                .collect();
+            assert!(!vmov_narrow.is_empty(), "expected scalar base VMovFromS inside narrowed EXEC region");
+            for i in &b0[pos_rest + 1..] {
+                for s in &i.srcs {
+                    if let Src::Reg(r) = s {
+                        assert!(!vmov_narrow.contains(r), "post-SRestoreExec instruction {i:?} must not reuse lane-0 VMovFromS r{r}");
+                    }
+                }
+            }
+
+            let loop_blk = m.blocks[1..].iter().find(|blk| blk.insts.iter().any(|i| i.op == MOp::SRestoreExec)).expect("loop block with SRestoreExec");
+            let hi_adds = loop_blk.insts.iter().filter(|i| i.op == MOp::VAddU32 && i.srcs.contains(&Src::Imm(131_072))).count();
+            assert_eq!(hi_adds, 2, "per-block cache must recompute +131072 after SRestoreExec instead of reusing lane-0 VReg");
+
+            let pre_if_blk = m.blocks[1..].iter().find(|blk| blk.insts.iter().any(|i| i.op == MOp::SSaveExec && i.imm == 44)).expect("pre-if narrowed block");
+            let narrow_sbase2: std::collections::HashSet<VReg> = pre_if_blk.insts.iter().filter(|i| i.op == MOp::VMovFromS).filter_map(|i| i.dst).collect();
+            assert!(!narrow_sbase2.is_empty(), "expected s_base2 VMovFromS in pre-if narrowed block");
+            let join_blk = m.blocks.last().expect("post-join exit block");
+            assert!(join_blk.insts.iter().any(|i| i.op == MOp::VMovFromS), "post-join block must rematerialize s_base2 via a fresh VMovFromS");
+            for i in &join_blk.insts {
+                if i.op == MOp::VAddU32 && i.srcs.contains(&Src::Imm(98_304)) {
+                    for s in &i.srcs {
+                        if let Src::Reg(r) = s {
+                            assert!(!narrow_sbase2.contains(r), "post-join +98304 add must not reuse pre-if lane-0 VMovFromS r{r}");
+                        }
+                    }
+                }
+            }
+        });
     }
 }
 

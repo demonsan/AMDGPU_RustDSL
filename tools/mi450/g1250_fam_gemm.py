@@ -20,14 +20,14 @@ def shuffle_weight_16x16(d):
     return x.permute(*range(nl), nl, nl + 2, nl + 3, nl + 1, nl + 4).reshape(*lead, n, kb).contiguous()
 
 
-def ps_grid(M, N, bm, bn, wgps=WGPS, cluster=False):
+def ps_grid(M, N, bm, bn, wgps=WGPS, cluster=False, cy=4):
     """The persistent (`_ps`) launch of `dispatch::g1250_mx_gemm_ps_plan`: grid (N / BN, GYS) and the kernargs (ty, ystep): GYS balances the rounds of tile rows.
-    A cluster launch (`4 x 4`): GYS a multiple of 4 dividing ty (every workgroup of a cluster runs the same number of tiles), at most `wgps / TX` (the contract: TY = GYS x NR)."""
+    A cluster launch (`4 x cy`): GYS a multiple of `cy` dividing ty (every workgroup of a cluster runs the same number of tiles), at most `wgps / TX` (the contract: TY = GYS x NR)."""
     tx, ty = N // bn, -(-M // bm)
     if cluster:
-        cands = [g for g in range(4, ty + 1, 4) if ty % g == 0 and tx * g <= wgps]
+        cands = [g for g in range(cy, ty + 1, cy) if ty % g == 0 and tx * g <= wgps]
         if not cands:
-            raise ValueError(f'LAUNCH-REFUSED: no uniform 4x4 cluster GYS dividing ty={ty} (M={M}, bm={bm}) with tx={tx} <= wgps={wgps}')
+            raise ValueError(f'LAUNCH-REFUSED: no uniform cluster GYS dividing ty={ty} (M={M}, bm={bm}) with tx={tx} <= wgps={wgps}')
         gys = max(cands)
         return (tx, gys, 1), ty, gys
     rounds = -(-ty // min(ty, max(1, wgps // tx)))
@@ -97,16 +97,17 @@ def gemm_case(fam, case, M, N, K, tile, S=1, epi='', dotime=False, baseline=None
     base, ak, bk, kslot = FAM[fam]
     bm, bn = tile_dims(tile)
     import re
-    tile, opts = re.match(r'(\d+x\d+(?:w[48])?(?:_c4x4)?)(.*)', tile).groups()   # `<tile>[_r<slots>][_sp][_la][_m2][_xb][_seg][_bps][_ps]`: the main-loop options go last in the kernel name (`256x256w8`: the 8-wave tile, `w4`: 2 x 2 waves)
+    tile, opts = re.match(r'(\d+x\d+(?:w[48])?(?:_c4x[24])?)(.*)', tile).groups()   # `<tile>[_r<slots>][_sp][_la][_m2][_xb][_seg][_bps][_ps]`: the main-loop options go last in the kernel name (`256x256w8`: the 8-wave tile, `w4`: 2 x 2 waves)
     fused = opts.startswith('@f')   # `<tile>@f<opts>` with S > 1: the fused split-K kernel `..._splitkf<S>` (the last split of a tile sums the partials: no reduce kernel)
     atomic = opts.startswith('@a')   # `<tile>@a<opts>` with S > 1: `..._splitka<opts>`: every split adds its bf16 tile into the zeroed C with global_atomic_pk_add_bf16 (the vendor split-K scheme): a zero kernel (G1250_ZERO=kernel, default) or a hipMemsetAsync node (G1250_ZERO=memset) first, no partials, no reduce kernel
     opts = opts[2:] if (fused or atomic) else opts
     name_opts = opts
     opts = opts[:-4] if opts.endswith('_a14') else opts   # `_a14`: .p2align 14 (16 KiB .text alignment), same host contract
-    opts = opts[:-3] if opts.endswith('_u4') else opts   # `_u4`: 4-slot static ring unroll, same host contract for K % 512 == 0
+    opts = opts[:-3] if opts.endswith('_ph') else opts    # `_ph`: declarative `sched_pattern` Q3 seed hint, same host contract
+    opts = opts[:-3] if opts.endswith('_u4') else opts    # `_u4`: 4-slot static ring unroll, same host contract for K % 512 == 0
     fcp = opts.endswith('_fcp')
     opts = opts[:-4] if fcp else opts   # `_fcp`: flat 16-cluster persistent launch over all 256 WGPs
-    opts = opts[:-4] if opts.endswith('_xcd') else opts   # `_xcd`: AID-pinned cluster swizzle, same host contract
+    opts = opts[:-4] if opts.endswith('_xcd') else opts   # `_xcd`: XCD-aware cluster swizzle, same host contract
     opts = opts[:-6] if opts.endswith('_carry') else opts   # `_carry` (after `_etdm`): the cross-tile persistent overlap, same host contract
     opts = opts[:-5] if opts.endswith('_etdm') else opts   # `_etdm` (the very last suffix): the tensor-store epilogue, same host contract (M a multiple of BM)
     o2 = opts[:-4] if opts.endswith('_opt') else opts   # `_opt`: the compiler pipeline (the very last suffix)
@@ -130,12 +131,14 @@ def gemm_case(fam, case, M, N, K, tile, S=1, epi='', dotime=False, baseline=None
             sa, sb = shuffle_scale_f4(sa), shuffle_scale_f4(sb)
         kw = dict(a=a, b=b, m=M, n=N, k=K)
         if ps:
+            cx_d = k.cluster[0] if k.cluster[0] > 0 else 4
+            cy_d = k.cluster[1] if k.cluster[1] > 0 else 4
             if fcp:
-                ntot = (N // 1024) * (M // 1024)
-                act = min(WGPS // 16, ntot)
+                ntot = (N // (cx_d * bn)) * (M // (cy_d * bm))
+                act = min(WGPS // (cx_d * cy_d), ntot)
                 kw.update(ty=ntot, ystep=act)
             else:
-                kw.update(ty=-(-M // bm), ystep=ps_grid(M, N, bm, bn, cluster='_c4x4' in tile)[2])
+                kw.update(ty=-(-M // bm), ystep=ps_grid(M, N, bm, bn, cluster=k.cluster[0] > 0, cy=cy_d)[2])
         if sa is not None:
             kw.update(sa=sa, sb=sb)
         c = torch.full((S, M, N) if S > 1 and not atomic else (M, N), float('nan'), dtype=torch.float32 if S > 1 and not atomic else torch.bfloat16, device=DEV)
@@ -148,9 +151,12 @@ def gemm_case(fam, case, M, N, K, tile, S=1, epi='', dotime=False, baseline=None
         return kw, da, db
     kw, da, db = make(0)
     if fcp:
-        grid = (kw['ystep'] * 4, 4, 1)
+        cx_d = k.cluster[0] if k.cluster[0] > 0 else 4
+        cy_d = k.cluster[1] if k.cluster[1] > 0 else 4
+        grid = (kw['ystep'] * cx_d, cy_d, 1)
     else:
-        grid = ps_grid(M, N, bm, bn, cluster=k.cluster[0] > 0)[0] if ps else k.grid(kw, syms={'SPL': S})
+        cy_d = k.cluster[1] if k.cluster[1] > 0 else 4
+        grid = ps_grid(M, N, bm, bn, cluster=k.cluster[0] > 0, cy=cy_d)[0] if ps else k.grid(kw, syms={'SPL': S})
     ka = k.karg(**kw)
     out = kw['c'] if atomic else (kw['o'] if fused else torch.empty(M, N, dtype=torch.bfloat16, device=DEV)) if S > 1 else None
     zgrid = zk.grid(dict(nbytes=M * N * 2)) if atomic else None
@@ -345,25 +351,34 @@ BMM_SHAPES = [('S', 16, 32, 512, 128), ('M', 32, 64, 512, 128), ('L', 64, 1024, 
 def bmm_case(kind, case, B, M, N, K, tile, dotime):
     fp8 = kind == 'a8w8'
     name = f'bmm_a8w8_mxfp8_g1250_{tile}' if fp8 else f'bmm_a16w16_bf16_g1250_{tile}'
-    tile = tile.partition('_r')[0]
+    tile = tile.partition('_')[0]
     bm, bn = tile_dims(tile)
-    k = Kern(name)
+    if '_etdm' in name and M % bm != 0:
+        return
     rows = ceil_to(M, bm)
+    g_xcd = 4 if bm >= 256 else 8
+    if '_xcd' in name and (M != rows or (rows // bm) % g_xcd != 0 or B % 8 != 0):
+        return
+    k = Kern(name)
     kind_ = 'fp8' if fp8 else 'bf16'
     es = 1 if fp8 else 2
 
     def make(i):
         a, sa, da = gen_op(kind_, M, K, rows, 300 + 7 * i, batch=B)
         b, sb, db = gen_op(kind_, N, K, N, 400 + 7 * i, batch=B)
-        if fp8 and name.endswith('_bps'):
+        if fp8 and '_bps' in name:
             b = shuffle_weight_16x16(b)   # the pre-shuffled weight (the vendor `shuffle_weight`), per batch
+        if fp8 and '_ssh' in name:
+            sa = torch.stack([shuffle_scale_f4(sa[bi]) for bi in range(B)]).contiguous()
+            sb = torch.stack([shuffle_scale_f4(sb[bi]) for bi in range(B)]).contiguous()
         c = torch.full((B, M, N), float('nan'), dtype=torch.bfloat16, device=DEV)
         kw = dict(a=a, b=b, c=c, m=M, n=N, k=K, bsa=rows * K * es, bsb=N * K * es, bsc=M * N * 2)
         if fp8:
             kw.update(sa=sa, sb=sb, bssa=rows * K // 32, bssb=N * K // 32)
         return kw, da, db
     kw, da, db = make(0)
-    grid = k.grid(kw, syms={'BT': B})
+    bmm_syms = {'MYG': (rows // bm) // g_xcd, 'BT8': B // 8} if '_xcd' in name else {'BT': B}
+    grid = k.grid(kw, syms=bmm_syms)
     ka = k.karg(**kw)
     k.run(ka, grid)
     torch.cuda.synchronize()

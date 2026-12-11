@@ -685,6 +685,7 @@ pub fn build(name: &str, s: GroupedSpec) -> Function {
         steady: false,
         leader: None,
         act,
+        coop_wid: None,
         q4: Default::default(),
         first_cond: None,
         slot_bases: Vec::new(),

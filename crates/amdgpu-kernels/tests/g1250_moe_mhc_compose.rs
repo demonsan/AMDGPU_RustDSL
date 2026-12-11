@@ -658,7 +658,7 @@ fn the_g1250_moe_and_mhc_dispatch_rules_name_buildable_kernels() {
 }
 
 /// Every `buffer_atomic_add_u32` of a cross-CTA arrival protocol (the generation ticket and each poll of the counter) is the returning form at DEVICE scope: `scope:SCOPE_DEV` is
-/// `mega_mhc_gfx1250.cu`'s `DEV = 2 << 3`; without it the atomic runs at the default CU scope and a counter written by a CTA on another WGP can be seen through stale WGP$ state.
+/// `mega_mhc_gfx1250.cu`'s `DEV = 2 << 3`; without it the atomic runs at the default CU scope and a counter written by a CTA on another WGP can be seen through stale CU-scope cache state.
 fn assert_arrival_atomics_are_device_scope(asm: &str, name: &str) {
     let atoms: Vec<&str> = asm.lines().map(|l| l.trim()).filter(|l| l.starts_with("buffer_atomic_add_u32")).collect();
     assert!(atoms.len() >= 2, "{name}: the ticket and the poll atomics");

@@ -350,6 +350,9 @@ struct MegaOpts {
     xb: bool,
     sr: bool,
     a14: bool,
+    bf: bool,
+    k64: bool,
+    nt: bool,
 }
 
 fn mega_cfg(rest: &str) -> Option<(MegaCfg, MegaOpts)> {
@@ -359,6 +362,17 @@ fn mega_cfg(rest: &str) -> Option<(MegaCfg, MegaOpts)> {
     loop {
         if let Some(r) = rest.strip_suffix("_v256") {
             lo = true;
+            rest = r;
+        } else if let Some(r) = rest.strip_suffix("_k64") {
+            o.k64 = true;
+            o.bf = true;
+            lo = true;
+            rest = r;
+        } else if let Some(r) = rest.strip_suffix("_nt") {
+            o.nt = true;
+            rest = r;
+        } else if let Some(r) = rest.strip_suffix("_bf") {
+            o.bf = true;
             rest = r;
         } else if let Some(r) = rest.strip_suffix("_m2") {
             o.m2 = true;
@@ -393,7 +407,20 @@ fn mega_cfg(rest: &str) -> Option<(MegaCfg, MegaOpts)> {
     };
     let cfg = MegaCfg { d, split, quant, preshuf, lo };
     let canon = format!("{d}{}", if split > 1 { format!("_s{split}") } else { String::new() });
-    cfg.valid().then_some(cfg).filter(|_| rest == canon && (o.xr == 0 || (o.xr.is_power_of_two() && split >= o.xr && split.is_power_of_two()))).map(|c| (c, o))
+    let kc = if o.k64 { 64u32 } else { 32u32 };
+    let slot_b = 4 * 16 * 2 * (kc as i64 + 8);
+    let ok = if o.bf {
+        [1, 2, 4, 8, 16, 32].contains(&cfg.split)
+            && cfg.d % 256 == 0
+            && (256..=16384).contains(&cfg.d)
+            && cfg.d % (kc * cfg.split) == 0
+            && (!cfg.preshuf || cfg.quant)
+            && (!cfg.quant || cfg.d % 128 == 0)
+            && 8 * slot_b + cfg.xb_bytes() + WM_TOT_BYTES + if cfg.split > 1 { WM_TOTP_BYTES } else { 0 } <= MG_LDS_LIMIT
+    } else {
+        cfg.valid()
+    };
+    ok.then_some(cfg).filter(|_| rest == canon && (o.xr == 0 || (o.xr.is_power_of_two() && split >= o.xr && split.is_power_of_two()))).map(|c| (c, o))
 }
 
 /// The delayed-seam kernel of a [`MegaCfg`] (docs/g1250-moe-mhc.md section 4.4): one 256-thread CTA per (16-token tile, column split). ABI (kernarg byte offsets): h_in @0 (bf16 `[T, 4, D]`), sub @8 (bf16 `[T, D]`),
@@ -422,17 +449,31 @@ fn build_mega(name: &str, cfg: MegaCfg, o: MegaOpts) -> Function {
     let mmax = mmax_for(8 * dd);
     // host contract of the tensor-data-mover forms: `M` (the rows of every tensor) is a multiple of the 16-token tile (`M = 16 MT`: pad the token count, the rows past `T` are computed and ignored),
     // which is what makes every tile origin provably inside its tensor
-    b.sym_range("MT", 1, mmax / 16);
-    b.ka_is(a.m_off, Ext::sym("MT") * Ext::c(16));
-    if cfg.split > 1 {
-        b.arg("tiles", DType::I32, tiles_off, 4);
-        b.ka_is(tiles_off, Ext::sym("MT"));
+    if o.bf {
+        b.ka_range(a.m_off, 1, mmax);
+        let mt = Ext::ka(a.m_off).ceil_div(16);
+        if cfg.split > 1 {
+            b.arg("tiles", DType::I32, tiles_off, 4);
+            b.ka_is(tiles_off, mt.clone());
+        }
+        if let Some(ms) = a.ms_off {
+            b.ka_range(ms, 1, mmax + 31);
+        }
+        b.grid_is(0, Ext::c(cfg.split as i64));
+        b.grid_is(1, mt);
+    } else {
+        b.sym_range("MT", 1, mmax / 16);
+        b.ka_is(a.m_off, Ext::sym("MT") * Ext::c(16));
+        if cfg.split > 1 {
+            b.arg("tiles", DType::I32, tiles_off, 4);
+            b.ka_is(tiles_off, Ext::sym("MT"));
+        }
+        if let Some(ms) = a.ms_off {
+            b.ka_range(ms, 1, mmax + 31);
+        }
+        b.grid_is(0, Ext::c(cfg.split as i64));
+        b.grid_is(1, Ext::sym("MT"));
     }
-    if let Some(ms) = a.ms_off {
-        b.ka_range(ms, 1, mmax + 31);
-    }
-    b.grid_is(0, Ext::c(cfg.split as i64));
-    b.grid_is(1, Ext::sym("MT"));
     b.arg_tensor("h_in", rows_ext(a.m_off, 8 * dd));
     b.arg_tensor("sub", rows_ext(a.m_off, 2 * dd));
     b.arg_tensor("post_mix", rows_ext(a.m_off, 16));
@@ -457,11 +498,17 @@ fn build_mega(name: &str, cfg: MegaCfg, o: MegaOpts) -> Function {
         b.buf_region("ws", "ws", Ext::c(0), ws_bytes);
         b.buf_trust("ws", "all splits of a token tile are co-resident (launch contract: tiles x split <= WGPs); every split publishes its partials with device-scope stores, a release, a ticket on a monotonically increasing counter and waits (bounded) for the whole generation before an acquire and device-scope loads");
     }
+    let kc = if o.k64 { 64u32 } else { cfg.kc() };
+    let slot_bytes = if o.k64 { 4 * 16 * 144i64 } else { cfg.slot_bytes() };
     let mut lds = LdsPlan::new();
-    let ina = lds.private("INA", cfg.in_bytes(), 8, &[]);
-    // the second input slot (none when the LDS holds only one: `MegaCfg::ring_slots`)
-    let inb = if cfg.ring_slots() == 2 { lds.private("INB", cfg.in_bytes(), 8, &[]) } else { ina.clone() };
-    let slot = lds.private("SLOT", cfg.slot_bytes(), 8, &[]);
+    let (ina, inb) = if o.bf {
+        (None, None)
+    } else {
+        let ina = lds.private("INA", cfg.in_bytes(), 8, &[]);
+        let inb = if cfg.ring_slots() == 2 { lds.private("INB", cfg.in_bytes(), 8, &[]) } else { ina.clone() };
+        (Some(ina), Some(inb))
+    };
+    let slot = lds.private("SLOT", slot_bytes, 8, &[]);
     let red = lds.tile_over("RED", MG_RED_BYTES, &[&slot]);
     let totp = (cfg.split > 1).then(|| lds.tile("TOTP", WM_TOTP_BYTES, Layout::Linear));
     let tot = lds.tile("TOT", WM_TOT_BYTES, Layout::Linear);
@@ -496,39 +543,61 @@ fn build_mega(name: &str, cfg: MegaCfg, o: MegaOpts) -> Function {
     };
     let (gcs, gc) = mega_gate_const_stage(b, &cx, r_sc, r_bs);
     gcs.emit(b);
-    let (cs, coef) = mega_coef_stage(b, &cx, &cfg, r_post, r_comb, r_pre);
+    let (cs, coef) = mega_coef_stage_kc(b, &cx, &cfg, kc, r_post, r_comb, r_pre);
     cs.emit(b);
-    let (ms, acc) = mega_main_stage(b, &cx, &cfg, &coef, g.p("h_in"), g.p("sub"), r_ho, r_fn, [&ina, &inb], &slot, &xb, cfg.split == 1);
+    let (ms, acc) = if o.bf {
+        let r_hi = desc_rows(b, g.p("h_in"), g.m, 8 * dd);
+        let r_sb = desc_rows(b, g.p("sub"), g.m, 2 * dd);
+        mega_main_buf_stage_kc(b, &cx, &cfg, kc, &coef, r_hi, r_sb, r_ho, r_fn, &slot, &xb, cfg.split == 1, o.nt)
+    } else if o.nt {
+        amdgpu_stage::g1250_mega::mega_main_stage_nt(b, &cx, &cfg, &coef, g.p("h_in"), g.p("sub"), r_ho, r_fn, [ina.as_ref().unwrap(), inb.as_ref().unwrap()], &slot, &xb, cfg.split == 1, cfg.split == 1)
+    } else {
+        mega_main_stage(b, &cx, &cfg, &coef, g.p("h_in"), g.p("sub"), r_ho, r_fn, [ina.as_ref().unwrap(), inb.as_ref().unwrap()], &slot, &xb, cfg.split == 1)
+    };
     ms.emit(b);
-    mega_reduce_stage(b, &cx, &cfg, &acc, &red, totp.as_ref().unwrap_or(&tot)).emit(b);
+    mega_reduce_stage_kc(b, &cx, &cfg, kc, &acc, &red, totp.as_ref().unwrap_or(&tot)).emit(b);
     if let (Some(totp), Some(r_ws), Some(r_ctr)) = (totp.as_ref(), r_ws, r_ctr) {
-        mhc_wmma_sync_stage(b, &cx, &wm, r_ws, r_ctr, totp, &tot).emit(b);
+        mhc_wmma_sync_stage_ex(b, &cx, &wm, r_ws, r_ctr, totp, &tot, o.bf).emit(b);
     }
-    mega_gates_stage(b, &cx, &cfg, &tot, &gc, r_np, r_po, r_co, rms_eps, pre_eps, sink_eps, post_mult).emit(b);
+    mega_gates_stage_ex(b, &cx, &cfg, &tot, &gc, r_np, r_po, r_co, rms_eps, pre_eps, sink_eps, post_mult, o.bf).emit(b);
     let quant = cfg.quant.then(|| {
         let Dst::Mx(dst) = out_dst(b, &g, Out::Mx(MxDtype::Fp8E4m3), cfg.preshuf, d, "q", "qscale") else { unreachable!() };
         (dst.q, dst.s)
     });
-    mega_norm_stage(b, &cx, &cfg, &xb, &tot, r_g, r_norm, quant, norm_eps).emit(b);
+    mega_norm_stage_ex(b, &cx, &cfg, &xb, &tot, r_g, r_norm, quant, norm_eps, o.bf || o.nt).emit(b);
     let mut f = fb.finish();
+    let strict_v256 = cfg.lo && !o.k64;
     f.kd.push(("preload_max".into(), 30));
     // the tensor descriptors are built from wave-uniform words: `scalarize` keeps their address arithmetic in SGPRs
     f.lower_opts.push("scalarize".into());
     f.lower_opts.push("scalarize2".into());
-    if cfg.lo {
+    if strict_v256 {
         // the low-register form: a compacting register allocation (the tuples of the WMMA operands and the accumulators are packed into the low 256 registers: no VGPR bank switch)
         f.lower_opts.push("racompact".into());
     }
     if o.m2 {
-        f.lower_opts.extend(["mode2".into(), "ralru".into(), "msbgroup".into()]);
+        if strict_v256 {
+            f.lower_opts.push("mode2".into());
+        } else {
+            f.lower_opts.extend(["mode2".into(), "ralru".into(), "msbgroup".into()]);
+        }
     }
     if o.xb {
         f.kd.push(("sched_xdl_nostall".into(), 1));
     }
     if o.sr {
-        f.sched_opts = Some("reorder,ldshoist,limit=256".into());
+        if strict_v256 {
+            f.sched_opts = Some("reorder,limit=256".into());
+        } else {
+            let lim = if o.bf { 512 } else { 256 };
+            f.sched_opts = Some(format!("reorder,ldshoist,limit={lim}"));
+        }
     }
-    if o.a14 {
+    if o.bf || o.nt {
+        f.lower_opts.push("vopd".into());
+        f.kd.push(("text_align".into(), 14));
+        f.kd.push(("inst_pref_size".into(), -1));
+    } else if o.a14 {
         f.kd.push(("text_align".into(), 14));
     }
     f

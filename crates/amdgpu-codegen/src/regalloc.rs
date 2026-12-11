@@ -19,7 +19,8 @@ pub struct Alloc {
 
 /// VGPRs of the compilation's target (gfx950 256; gfx1250 1024, above v255 through the VGPR MSBs the gfx1250 emitter sets)
 fn vgpr_count() -> usize {
-    crate::target::cur().regs.vgpr.count as usize
+    let hw = crate::target::cur().regs.vgpr.count as usize;
+    VGPR_CAP.with(|c| c.get()).map_or(hw, |cap| cap.min(hw))
 }
 /// AGPRs per wave (a0..a255); arch VGPR + AGPR together must fit the unified 512-register file.
 #[allow(non_snake_case)]
@@ -86,12 +87,34 @@ pub fn allocate(m: &MFunction) -> Result<Alloc, String> {
 }
 
 fn allocate_any(m: &MFunction) -> Result<Alloc, String> {
-    // `racompact` (a kernel's lowering token; `AMDC_RA_COMPACT` for A/B): the smaller of the scan and the two-phase packing
-    if m.ra_compact || std::env::var("AMDC_RA_COMPACT").is_ok() {
+    // `racompact` (a kernel's lowering token; `AMDC_RA_COMPACT` for A/B): the smaller of the scan and the two-phase packing.
+    // On gfx1250, when `ralru` is also requested, `two_phase` only wins when it crosses into a strictly higher WGP occupancy tier
+    // (taking both 16-VGPR block granularity and the 320 KiB WGP LDS pool into account); inside the same occupancy tier `scan` keeps
+    // `ralru`'s register rotation so Mode-2 loads do not stall on false WAR/WAW matrix drains.
+    let is_1250 = crate::target::cur().name == "gfx1250";
+    let hold = is_1250 && (m.reg_hints.wmma_hold > 0 || std::env::var("AMDC_WMMA_HOLD").is_ok()) && m.workgroup_size <= 128;
+    if (m.ra_compact || std::env::var("AMDC_RA_COMPACT").is_ok()) && !(is_1250 && !m.reg_hints.windows.is_empty()) {
         let tp = allocate_two_phase(m).and_then(|a| checked(m, a, "two-phase"));
         let sc = allocate_with(m, false);
+        let is_1250_lru = crate::target::cur().name == "gfx1250" && (m.ra_lru || m.mode2 || std::env::var("AMDC_RA_LRU").is_ok()) && std::env::var("AMDC_NO_RA_LRU").is_err();
+        let wgs_1250 = |mv: u32| -> usize {
+            wgs_per_wgp_1250(m.workgroup_size, m.lds_bytes, mv)
+        };
         return match (sc, tp) {
-            (Ok(s), Ok(t)) => Ok(if t.max_v < s.max_v { t } else { s }),
+            (Ok(s), Ok(t)) => Ok(if is_1250_lru {
+                if wgs_1250(t.max_v) > wgs_1250(s.max_v)
+                    || (hold && wgs_1250(t.max_v) == wgs_1250(s.max_v) && !(s.max_v <= 256 && t.max_v > 256))
+                    || (wgs_1250(t.max_v) == wgs_1250(s.max_v) && t.max_v <= 256 && s.max_v > 256)
+                {
+                    t
+                } else {
+                    s
+                }
+            } else if hold || t.max_v < s.max_v {
+                t
+            } else {
+                s
+            }),
             (Ok(s), Err(_)) => Ok(s),
             (Err(_), Ok(t)) => Ok(t),
             (Err(_), Err(_)) => allocate_any_default(m),
@@ -153,6 +176,14 @@ thread_local! {
     /// gfx1250 retry: wide tuples (accumulators) first above v255, so the low window stays free for the operands that must be in v0..v255
     static WIDE_HIGH: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static ACC_HIGH: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// gfx1250 two-phase compact retry when cold-gap rotation fragments across an occupancy or 256-VGPR window cliff
+    static COLD_OFF: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// gfx1250 fallback to baseline two-phase packing when Mode-2 load/VALU pool separation overflows tight 1024-VGPR kernels
+    static MEM_SEP_OFF: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// gfx1250 occupancy-cliff VGPR ceiling attempt (`512` for 4-wave <=160 KiB LDS kernels so 2 CTAs/WGP co-reside when peak live <= 512)
+    static VGPR_CAP: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
+    /// Progressive `wmmahold` relaxation (`0` = full, `1` = half, `2` = off) when a tight 256-VGPR window overflows under `wmmahold`.
+    static HOLD_RELAX: std::cell::Cell<u8> = const { std::cell::Cell::new(0) };
 }
 
 /// gfx1250: the VGPR values an instruction reads WITHOUT the VGPR MSBs, so they must sit in v0..v255 (CDNA5 ISA section 3.3.2.3, section 7.12.6:
@@ -224,7 +255,69 @@ fn matrix_accumulators(m: &MFunction) -> std::collections::HashSet<VReg> {
 }
 
 fn allocate_policy(m: &MFunction, policy: Policy) -> Result<Alloc, String> {
-    let r = allocate_policy_once(m, policy);
+    if crate::target::cur().name == "gfx1250" && VGPR_CAP.with(|c| c.get()).is_none() {
+        let waves_wg = (m.workgroup_size as usize).div_ceil(32).max(1);
+        let wgs_lds = if m.lds_bytes > 0 { (320 * 1024 / m.lds_bytes as usize).max(1) } else { 1 };
+        let max_win_reg = m.reg_hints.windows.iter().map(|&(_, g)| (g as usize + 1) * 256).max().unwrap_or(0);
+        if wgs_lds >= 2 {
+            let occ_waves = ((wgs_lds.min(2)) * waves_wg).div_ceil(4).max(1);
+            let cap = (1024 / occ_waves) / 16 * 16;
+            if (256..1024).contains(&cap) && max_win_reg <= cap {
+                VGPR_CAP.with(|c| c.set(Some(cap)));
+                let r_cap = allocate_policy(m, policy);
+                VGPR_CAP.with(|c| c.set(None));
+                if r_cap.is_ok() {
+                    return r_cap;
+                }
+            }
+        }
+        if waves_wg > 4 {
+            let hard_cap = (1024 / waves_wg.div_ceil(4).max(1)) / 16 * 16;
+            if (256..1024).contains(&hard_cap) && max_win_reg <= hard_cap {
+                VGPR_CAP.with(|c| c.set(Some(hard_cap)));
+                let r_hard = allocate_policy(m, policy);
+                VGPR_CAP.with(|c| c.set(None));
+                if r_hard.is_ok() {
+                    return r_hard;
+                }
+            }
+        }
+    }
+    let mut r = allocate_policy_once(m, policy);
+    if r.is_err()
+        && matches!(policy, Policy::TwoPhase)
+        && crate::target::cur().name == "gfx1250"
+        && m.mode2
+        && !MEM_SEP_OFF.with(|c| c.get())
+    {
+        MEM_SEP_OFF.with(|c| c.set(true));
+        r = allocate_policy(m, policy);
+        MEM_SEP_OFF.with(|c| c.set(false));
+        return r;
+    }
+    if matches!(policy, Policy::TwoPhase)
+        && crate::target::cur().name == "gfx1250"
+        && (m.ra_lru || m.mode2)
+        && !COLD_OFF.with(|c| c.get())
+        && r.as_ref().map_or(true, |a| a.max_v > 256)
+    {
+        COLD_OFF.with(|c| c.set(true));
+        let rc = allocate_policy_once(m, policy);
+        COLD_OFF.with(|c| c.set(false));
+        if let Ok(ac) = rc {
+            let take = match &r {
+                Err(_) => true,
+                Ok(a) => {
+                    let w_c = wgs_per_wgp_1250(m.workgroup_size, m.lds_bytes, ac.max_v);
+                    let w_a = wgs_per_wgp_1250(m.workgroup_size, m.lds_bytes, a.max_v);
+                    w_c > w_a || (ac.max_v <= 256 && a.max_v > 256)
+                }
+            };
+            if take {
+                r = Ok(ac);
+            }
+        }
+    }
     if let (Err(e), true) = (&r, std::env::var("AMDC_RA_PEAK").is_ok()) {
         eprintln!("RA-FIRST-ATTEMPT {}: {}", m.name, e.chars().take(160).collect::<String>());
     }
@@ -233,10 +326,29 @@ fn allocate_policy(m: &MFunction, policy: Policy) -> Result<Alloc, String> {
     let vgpr_failure = matches!(&r, Err(e) if !e.contains("out of SGPRs"));
     if vgpr_failure && !WIDE_HIGH.with(|c| c.get()) && !low_window_values(m).is_empty() {
         WIDE_HIGH.with(|c| c.set(true));
-        let r2 = allocate_policy_once(m, policy);
+        let mut r2 = allocate_policy_once(m, policy);
+        if r2.is_err() && !COLD_OFF.with(|c| c.get()) {
+            COLD_OFF.with(|c| c.set(true));
+            r2 = allocate_policy_once(m, policy);
+            COLD_OFF.with(|c| c.set(false));
+        }
         WIDE_HIGH.with(|c| c.set(false));
         if r2.is_ok() {
             return r2;
+        }
+    }
+    if r.is_err()
+        && matches!(policy, Policy::TwoPhase)
+        && HOLD_RELAX.with(|c| c.get()) == 0
+        && (m.reg_hints.wmma_hold > 0 || std::env::var("AMDC_WMMA_HOLD").is_ok())
+    {
+        for step in [1u8, 2u8] {
+            HOLD_RELAX.with(|c| c.set(step));
+            let rh = allocate_policy(m, policy);
+            HOLD_RELAX.with(|c| c.set(0));
+            if rh.is_ok() {
+                return rh;
+            }
         }
     }
     // gfx1250 window plan (`AMDC_ACC_HIGH`): a kernel that needs more than 256 VGPRs is allocated again with the matrix accumulators
@@ -418,7 +530,12 @@ fn allocate_policy_once(m: &MFunction, policy: Policy) -> Result<Alloc, String> 
     let mut segs: Vec<Vec<(usize, usize)>> = if matches!(policy, Policy::TwoPhase) { precise_segments(m, &idx_of, &succs) } else { vec![Vec::new(); n] };
     // (`wmmahold=N` / AMDC_WMMA_HOLD=N, mode 2) a matrix op's source registers stay occupied until N matrix ops of its block have issued after
     // it: a load written into them sooner would need an `s_wait_alu va_vdst` drain of the matrix pipe
-    let hold_n: usize = std::env::var("AMDC_WMMA_HOLD").ok().and_then(|v| v.parse().ok()).unwrap_or(m.reg_hints.wmma_hold as usize);
+    let raw_hold_n: usize = std::env::var("AMDC_WMMA_HOLD").ok().and_then(|v| v.parse().ok()).unwrap_or(m.reg_hints.wmma_hold as usize);
+    let hold_n: usize = match HOLD_RELAX.with(|c| c.get()) {
+        0 => raw_hold_n,
+        1 => raw_hold_n / 2,
+        _ => 0,
+    };
     if hold_n > 0 && matches!(policy, Policy::TwoPhase) {
         let is_mm = |op: MOp| op.is_wmma();
         let mm_blocks: Vec<Vec<usize>> = m
@@ -594,6 +711,39 @@ fn allocate_policy_once(m: &MFunction, policy: Policy) -> Result<Alloc, String> 
     // Highest slot ever handed out, not just the ones still live at the end:
     // the descriptor must cover every register the code touches.
     let mut max_v = 0usize;
+    let mut max_pos = 0usize;
+    for b in &idx_of {
+        if let Some(&last) = b.last() {
+            max_pos = max_pos.max(last + 2);
+        }
+    }
+    let mut valu_prefix = vec![0usize; max_pos + 1];
+    if crate::target::cur().name == "gfx1250" {
+        let mut is_va_pos = vec![0usize; max_pos];
+        for (bi, b) in m.blocks.iter().enumerate() {
+            for (ii, inst) in b.insts.iter().enumerate() {
+                let pos = idx_of[bi][ii];
+                let mn = crate::op_attrs::attrs(inst.op).mnemonic;
+                if pos < max_pos && mn.starts_with("v_") && !matches!(inst.op, MOp::VNop) {
+                    is_va_pos[pos] = 1;
+                }
+            }
+        }
+        for p in 0..max_pos {
+            valu_prefix[p + 1] = valu_prefix[p] + is_va_pos[p];
+        }
+    }
+    let total_va = valu_prefix[max_pos];
+    let va_gap_between = |pe: usize, s_at: usize| -> usize {
+        let sc = s_at.min(max_pos);
+        let ac = pe.min(max_pos);
+        if sc > ac { valu_prefix[sc] - valu_prefix[ac] } else { 0 }
+    };
+    let va_wrap_gap = |oe: usize, m0: usize| -> usize {
+        let oc = oe.min(max_pos);
+        let mc = m0.min(max_pos);
+        total_va.saturating_sub(valu_prefix[oc]).saturating_add(valu_prefix[mc])
+    };
     if matches!(policy, Policy::TwoPhase) {
         // Per physical register: the (start, end) intervals already placed on it. Wide tuples first (widest, then longest),
         // every placement checked for overlap in time, so a single may sit in a register between two phases of a tuple.
@@ -609,20 +759,6 @@ fn allocate_policy_once(m: &MFunction, policy: Policy) -> Result<Alloc, String> 
         // register whose earlier occupancy ends closest before it (best fit), the interval-graph order that leaves the fewest unusable holes
         // around the fixed tuples; first fit by length could leave no register free for a long single although the peak is far below the
         // file (256x256 ks2 persistent: 806 live dwords of 1024)
-        let best_fit = crate::target::cur().name == "gfx1250" && std::env::var("AMDC_RA_FIRSTFIT").is_err();
-        let mut singles: Vec<(usize, usize, VReg, RClass)> = Vec::new();
-        if best_fit {
-            let (rest, s1): (Vec<_>, Vec<_>) = order.into_iter().partition(|x| x.3.dwords() > 1 || plan.pin(x.2).is_some() || low_only.contains(&x.2));
-            order = rest;
-            singles = s1;
-            singles.sort_by_key(|x| (x.0, x.1));
-            // the values that must sit below v256 (the WMMA scale operands) before the tuples, which would otherwise fill the low window
-            order.sort_by_key(|x| (plan.pin(x.2).is_none(), !low_only.contains(&x.2), std::cmp::Reverse(x.3.dwords()), std::cmp::Reverse(seg_len(x.2)), x.0));
-        }
-        // (released exact kernel, AMDC_REL_WINDOWS=1) the author's VGPR window of each value as a placement hint: a value first searches
-        // the window its author used, so consecutive instructions keep the author's s_set_vgpr_msb fields
-        let rel_mode = std::env::var("AMDC_REL_WINDOWS").ok().and_then(|v| v.parse::<u32>().ok()).unwrap_or(0);
-        // the register groups by tuple root
         let group_of: HashMap<VReg, u8> = m
             .reg_hints
             .windows
@@ -635,14 +771,30 @@ fn allocate_policy_once(m: &MFunction, policy: Policy) -> Result<Alloc, String> 
                 (t, g)
             })
             .collect();
-        // (the values LDS loads write: their tuple roots)
+        let best_fit = crate::target::cur().name == "gfx1250" && std::env::var("AMDC_RA_FIRSTFIT").is_err();
+        let mut singles: Vec<(usize, usize, VReg, RClass)> = Vec::new();
+        if best_fit {
+            let (rest, s1): (Vec<_>, Vec<_>) = order.into_iter().partition(|x| x.3.dwords() > 1 || plan.pin(x.2).is_some() || low_only.contains(&x.2) || group_of.contains_key(&x.2));
+            order = rest;
+            singles = s1;
+            singles.sort_by_key(|x| (x.0, x.1));
+            // the values that must sit below v256 or in a fixed `RegMark::Window` before unconstrained tuples, which would otherwise fill their window
+            order.sort_by_key(|x| (plan.pin(x.2).is_none(), !low_only.contains(&x.2), !group_of.contains_key(&x.2), std::cmp::Reverse(x.3.dwords()), std::cmp::Reverse(seg_len(x.2)), x.0));
+        }
+        // (released exact kernel, AMDC_REL_WINDOWS=1) the author's VGPR window of each value as a placement hint: a value first searches
+        // the window its author used, so consecutive instructions keep the author's s_set_vgpr_msb fields
+        let rel_mode = std::env::var("AMDC_REL_WINDOWS").ok().and_then(|v| v.parse::<u32>().ok()).unwrap_or(0);
+        // (the values LDS / global / buffer loads write: their tuple roots; in gfx1250 Mode 2, keeping VALU temporaries off these registers avoids `va_mixed` `s_wait_alu 0xf9f` XDL drains)
+        let is_1250_mode2 = crate::target::cur().name == "gfx1250" && m.mode2 && !COLD_OFF.with(|c| c.get()) && !MEM_SEP_OFF.with(|c| c.get());
         let lds_defs: std::collections::HashSet<VReg> = m
             .blocks
             .iter()
             .flat_map(|b| b.insts.iter())
             .filter(|i| {
                 let mn = crate::op_attrs::attrs(i.op).mnemonic;
-                mn.starts_with("ds_read") || mn.starts_with("ds_load")
+                mn.starts_with("ds_read")
+                    || mn.starts_with("ds_load")
+                    || (is_1250_mode2 && (mn.starts_with("global_load") || mn.starts_with("buffer_load")))
             })
             .filter_map(|i| i.dst)
             .map(|d| {
@@ -653,6 +805,21 @@ fn allocate_policy_once(m: &MFunction, policy: Policy) -> Result<Alloc, String> 
                 t
             })
             .collect();
+        if best_fit && is_1250_mode2 {
+            order.sort_by_key(|x| {
+                (
+                    plan.pin(x.2).is_none(),
+                    !low_only.contains(&x.2),
+                    !group_of.contains_key(&x.2),
+                    std::cmp::Reverse(x.3.dwords()),
+                    std::cmp::Reverse(seg_len(x.2)),
+                    !lds_defs.contains(&x.2),
+                    x.0,
+                )
+            });
+            singles.sort_by_key(|x| (x.1.saturating_sub(x.0) <= 256, x.0, x.1));
+        }
+        let mut mem_used = vec![false; vgpr_count()];
         // (mode 2: also the author's exact base, tried first)
         let mut base_hint: HashMap<VReg, usize> = HashMap::new();
         let win_hint: HashMap<VReg, usize> = if rel_mode >= 1 {
@@ -694,16 +861,80 @@ fn allocate_policy_once(m: &MFunction, policy: Policy) -> Result<Alloc, String> 
             let lo = if width == 1 { V_RESERVED() } else { width };
             let forbid = plan.forbidden(r, s, e, &start, &end, &phys, m);
             let mut found = None;
-            // a register group (`RegMark::Window`, HARD): only inside its window
+            // a register group (`RegMark::Window`, HARD): only inside its window (with Mode-2 / LRU cold rotation on gfx1250)
             if let Some(&g) = group_of.get(&r) {
                 let (a0, a1) = ((256 * g as usize).max(lo), (256 * g as usize + 256).min(vgpr_count()));
+                let is_1250_cold = crate::target::cur().name == "gfx1250" && !COLD_OFF.with(|c| c.get()) && (m.ra_lru || m.mode2) && plan.pin(r).is_none();
+                let is_mem = is_1250_mode2 && lds_defs.contains(&r);
+                let mut best_warm: Option<((u8, usize), usize)> = None;
                 let mut i = a0.div_ceil(width) * width;
                 while i + width <= a1 {
                     if (0..width).all(|k| !forbid[i + k] && occ[i + k].iter().all(|(os, oe)| my_dw[k].iter().all(|(ms, me)| *oe < *ms || *me < *os))) {
-                        found = Some(i);
-                        break;
+                        if !is_1250_cold {
+                            found = Some(i);
+                            break;
+                        }
+                        let mut min_gap = usize::MAX;
+                        let mut min_va_gap = usize::MAX;
+                        for k in 0..width {
+                            let m0 = my_dw[k].first().map_or(s, |x| x.0);
+                            if let Some(pe) = occ[i + k].iter().filter(|&&(_, oe)| oe < m0).map(|&(_, oe)| oe).max() {
+                                min_gap = min_gap.min(m0 - pe);
+                                min_va_gap = min_va_gap.min(va_gap_between(pe, m0));
+                            }
+                            for &(_, oe) in &occ[i + k] {
+                                if oe > m0 {
+                                    min_va_gap = min_va_gap.min(va_wrap_gap(oe, m0));
+                                }
+                            }
+                        }
+                        let in_rot_cap = i + width <= a1.saturating_sub(16);
+                        let all_mem = (0..width).all(|k| mem_used[i + k]);
+                        let any_mem = (0..width).any(|k| mem_used[i + k]);
+                        if is_mem {
+                            let va_cold = min_va_gap >= 36;
+                            if in_rot_cap && va_cold && all_mem {
+                                found = Some(i);
+                                break;
+                            }
+                            let tier = if !in_rot_cap {
+                                0u8
+                            } else if va_cold && all_mem {
+                                4u8
+                            } else if va_cold && !any_mem {
+                                3u8
+                            } else if va_cold {
+                                2u8
+                            } else {
+                                1u8
+                            };
+                            let score = (tier, if va_cold { usize::MAX - i } else { min_va_gap });
+                            if best_warm.map_or(true, |(bs, _)| score > bs) {
+                                best_warm = Some((score, i));
+                            }
+                        } else {
+                            let no_mem_clash = !any_mem;
+                            if no_mem_clash && in_rot_cap && min_gap >= 8 {
+                                found = Some(i);
+                                break;
+                            }
+                            let tier = if !in_rot_cap {
+                                0u8
+                            } else if no_mem_clash {
+                                2u8
+                            } else {
+                                1u8
+                            };
+                            let score = (tier, min_gap.min(64));
+                            if best_warm.map_or(true, |(bs, _)| score > bs) {
+                                best_warm = Some((score, i));
+                            }
+                        }
                     }
                     i += width;
+                }
+                if found.is_none() {
+                    found = best_warm.map(|(_, slot)| slot);
                 }
                 if found.is_none() {
                     return Err(format!("register group: r{r} ({c:?}, live {s}..{e}) does not fit in group {g} (v{}..v{})", 256 * g as usize, 256 * g as usize + 255));
@@ -717,15 +948,58 @@ fn allocate_policy_once(m: &MFunction, policy: Policy) -> Result<Alloc, String> 
                 }
             }
             let tp_lru = crate::env_flags::get(|f| f.tp_lru, || std::env::var("AMDC_TP_LRU").map_or(false, |v| v == "1")) && lds_defs.contains(&r);
+            let is_1250_cold_hint = crate::target::cur().name == "gfx1250" && (m.ra_lru || m.mode2) && !COLD_OFF.with(|c| c.get()) && plan.pin(r).is_none();
+            let is_mem_hint = is_1250_mode2 && lds_defs.contains(&r);
             if let (None, Some(&w), false) = (found, win_hint.get(&r), tp_lru) {
                 let (a0, a1) = ((256 * w).max(lo), (256 * w + 256).min(if low_only.contains(&r) { 256 } else { vgpr_count() }));
+                let rot_top = {
+                    let waves_wg = (m.workgroup_size as usize).div_ceil(32).max(1);
+                    let wgs_lds = if m.lds_bytes > 0 { (320 * 1024 / m.lds_bytes as usize).max(1) } else { 64 };
+                    let occ_lds = (wgs_lds * waves_wg).div_ceil(4).max(1);
+                    ((1024 / occ_lds) / 16 * 16).min(a1)
+                };
+                let mut best_hint: Option<((u8, usize), usize)> = None;
                 let mut i = a0.div_ceil(width) * width;
                 while i + width <= a1 {
                     if plan.pin(r).is_none() && (0..width).all(|k| !forbid[i + k] && occ[i + k].iter().all(|(os, oe)| my_dw[k].iter().all(|(ms, me)| *oe < *ms || *me < *os))) {
-                        found = Some(i);
-                        break;
+                        if !is_1250_cold_hint {
+                            found = Some(i);
+                            break;
+                        }
+                        let min_gap = (0..width)
+                            .filter_map(|k| {
+                                let m0 = my_dw[k].first().map_or(s, |x| x.0);
+                                occ[i + k].iter().filter(|&&(_, oe)| oe < m0).map(|&(_, oe)| m0 - oe).min()
+                            })
+                            .min()
+                            .unwrap_or(usize::MAX);
+                        let in_cap = i + width <= rot_top;
+                        let no_mem_clash = is_mem_hint || (0..width).all(|k| !mem_used[i + k]);
+                        let min_req = if is_mem_hint { 256 } else { 96 };
+                        if in_cap && no_mem_clash && min_gap >= min_req {
+                            found = Some(i);
+                            break;
+                        }
+                        let tier = if !in_cap {
+                            0u8
+                        } else if no_mem_clash {
+                            2u8
+                        } else {
+                            1u8
+                        };
+                        let score = (tier, min_gap.min(512));
+                        if best_hint.map_or(true, |(bs, _)| score > bs) {
+                            best_hint = Some((score, i));
+                        }
                     }
                     i += width;
+                }
+                if found.is_none() {
+                    if let Some(((tier, gap), slot)) = best_hint {
+                        if tier >= 2 && gap >= 64 {
+                            found = Some(slot);
+                        }
+                    }
                 }
             }
             // (AMDC_TP_LRU=1, mode 2) no hint taken: among the fitting slots of the file (the author's window first when hinted), the one whose
@@ -760,6 +1034,18 @@ fn allocate_policy_once(m: &MFunction, policy: Policy) -> Result<Alloc, String> 
             // gfx1250: v0..v255-only values search below 256; under the retry, wide tuples search above v255 first
             let top = if low_only.contains(&r) { 256.min(vgpr_count()) } else { vgpr_count() };
             let high = wide_high && acc.contains(&r) && !low_only.contains(&r);
+            let is_1250_cold = crate::target::cur().name == "gfx1250" && (m.ra_lru || m.mode2) && !COLD_OFF.with(|c| c.get()) && plan.pin(r).is_none();
+            let cap_1250 = if is_1250_cold {
+                let waves_wg = (m.workgroup_size as usize).div_ceil(32).max(1);
+                let wgs_lds = if m.lds_bytes > 0 { (320 * 1024 / m.lds_bytes as usize).max(1) } else { 64 };
+                let occ_lds = (wgs_lds * waves_wg).div_ceil(4).max(1);
+                ((1024 / occ_lds) / 16 * 16).min(top)
+            } else {
+                top
+            };
+            let is_mem = is_1250_mode2 && lds_defs.contains(&r);
+            let mut fallback: Option<usize> = None;
+            let mut warm_fb: Option<((u8, usize), usize)> = None;
             let mut i = if high { 256 } else { lo };
             let mut wrapped = !high;
             while found.is_none() {
@@ -776,10 +1062,68 @@ fn allocate_policy_once(m: &MFunction, policy: Policy) -> Result<Alloc, String> 
                 // 64-bit aligned VGPR tuples; the vendor FMHA keeps its S tiles at v[52:67])
                 let aligned = i % width == 0 || (plan.pin(r).is_some() && i % 2 == 0);
                 if pin_ok && aligned && (0..width).all(|k| !forbid[i + k] && occ[i + k].iter().all(|(os, oe)| my_dw[k].iter().all(|(ms, me)| *oe < *ms || *me < *os))) {
-                    found = Some(i);
-                    break;
+                    if !is_1250_cold {
+                        found = Some(i);
+                        break;
+                    }
+                    if fallback.is_none() {
+                        fallback = Some(i);
+                    }
+                    let rot_limit = if VGPR_CAP.with(|c| c.get()).is_some() { cap_1250 } else { cap_1250.saturating_sub(16) };
+                    if i + width <= rot_limit {
+                        let mut min_gap = usize::MAX;
+                        let mut min_va_gap = usize::MAX;
+                        for k in 0..width {
+                            let m0 = my_dw[k].first().map_or(s, |x| x.0);
+                            if let Some(pe) = occ[i + k].iter().filter(|&&(_, oe)| oe < m0).map(|&(_, oe)| oe).max() {
+                                min_gap = min_gap.min(m0 - pe);
+                                min_va_gap = min_va_gap.min(va_gap_between(pe, m0));
+                            }
+                            for &(_, oe) in &occ[i + k] {
+                                if oe > m0 {
+                                    min_va_gap = min_va_gap.min(va_wrap_gap(oe, m0));
+                                }
+                            }
+                        }
+                        let all_mem = (0..width).all(|k| mem_used[i + k]);
+                        let any_mem = (0..width).any(|k| mem_used[i + k]);
+                        if is_mem {
+                            let va_cold = min_va_gap >= 36;
+                            if va_cold && all_mem {
+                                found = Some(i);
+                                break;
+                            }
+                            let tier = if va_cold && all_mem {
+                                4u8
+                            } else if va_cold && !any_mem {
+                                3u8
+                            } else if va_cold {
+                                2u8
+                            } else {
+                                1u8
+                            };
+                            let score = (tier, if va_cold { usize::MAX - i } else { min_va_gap });
+                            if warm_fb.map_or(true, |(bs, _)| score > bs) {
+                                warm_fb = Some((score, i));
+                            }
+                        } else {
+                            let no_mem_clash = !any_mem;
+                            if no_mem_clash && min_gap >= 8 {
+                                found = Some(i);
+                                break;
+                            }
+                            let tier = if no_mem_clash { 2u8 } else { 1u8 };
+                            let score = (tier, min_gap.min(64));
+                            if warm_fb.map_or(true, |(bs, _)| score > bs) {
+                                warm_fb = Some((score, i));
+                            }
+                        }
+                    }
                 }
                 i += 1;
+            }
+            if found.is_none() {
+                found = warm_fb.map(|(_, s)| s).or(fallback);
             }
             if found.is_none() {
                 if let Some(b) = plan.pin(r) {
@@ -823,12 +1167,22 @@ fn allocate_policy_once(m: &MFunction, policy: Policy) -> Result<Alloc, String> 
                 }
                 format!("out of VGPRs allocating r{r} ({c:?}, live {s}..{e}) in the two-phase packing; peak live dwords {peak} at position {at} (limit {})", vgpr_count())
             })?;
+            let is_mem_r = is_1250_mode2 && lds_defs.contains(&r);
             for k in 0..width {
                 occ[slot + k].extend(my_dw[k].iter().copied());
+                if is_mem_r {
+                    mem_used[slot + k] = true;
+                }
             }
             phys[r as usize] = slot as u32;
             max_v = max_v.max(slot + width);
         }
+        let cap_singles = {
+            let waves_wg = (m.workgroup_size as usize).div_ceil(32).max(1);
+            let wgs_lds = if m.lds_bytes > 0 { (320 * 1024 / m.lds_bytes as usize).max(1) } else { 64 };
+            let occ_lds = (wgs_lds * waves_wg).div_ceil(4).max(1);
+            ((1024 / occ_lds) / 16 * 16).min(vgpr_count())
+        };
         for (s, e, r, _c) in singles {
             let my: Vec<(usize, usize)> = match slot_segs.get(r as usize * 16) {
                 Some(sg) if m.ra_dword && !segs[r as usize].is_empty() => sg.clone(),
@@ -840,17 +1194,46 @@ fn allocate_policy_once(m: &MFunction, policy: Policy) -> Result<Alloc, String> 
                 Some(&g) => ((256 * g as usize).max(V_RESERVED()), (256 * g as usize + 256).min(vgpr_count())),
                 None => (V_RESERVED(), if low_only.contains(&r) { 256.min(vgpr_count()) } else { vgpr_count() }),
             };
+            let is_1250_m2 = crate::target::cur().name == "gfx1250" && (m.ra_lru || m.mode2) && !COLD_OFF.with(|c| c.get()) && plan.pin(r).is_none();
+            let is_mem_s = is_1250_mode2 && lds_defs.contains(&r);
             let mut best: Option<(usize, usize)> = None; // (slack, register)
             for i in s_lo..s_hi {
                 if forbid[i] || !occ[i].iter().all(|(os, oe)| my.iter().all(|(ms, me)| *oe < *ms || *me < *os)) {
                     continue;
                 }
-                // slack: the gap since the register's last occupancy before this value (a never-used register counts as the worst fit, so
-                // used registers are reused first and the file stays compact)
                 let prev = occ[i].iter().filter(|(_, oe)| *oe < s).map(|(_, oe)| *oe).max();
-                let slack = match prev {
-                    Some(pe) => s - pe,
-                    None => usize::MAX / 2 + i,
+                let slack = if is_mem_s {
+                    let over_cap = if i >= cap_singles.saturating_sub(16) { usize::MAX / 2 } else { 0 };
+                    match prev {
+                        Some(pe) => {
+                            let va_gap = va_gap_between(pe, s);
+                            if va_gap >= 32 && mem_used[i] {
+                                over_cap + i
+                            } else if va_gap >= 32 {
+                                over_cap + 50_000 + i
+                            } else {
+                                over_cap + 10_000_000 + (32 - va_gap) * 1024 + i
+                            }
+                        }
+                        None => over_cap + 50_000 + i,
+                    }
+                } else {
+                    let mem_pen = if is_1250_mode2 && mem_used[i] { usize::MAX / 4 } else { 0 };
+                    let over_cap = if is_1250_mode2 && i >= cap_singles { usize::MAX / 4 } else { 0 };
+                    let base = match prev {
+                        Some(pe) => {
+                            let gap = s - pe;
+                            if is_1250_m2 && gap < 6 { 1_000_000 + (6 - gap) } else { gap }
+                        }
+                        None => {
+                            if is_1250_mode2 && i < cap_singles {
+                                2_000_000 + i
+                            } else {
+                                usize::MAX / 2 + i
+                            }
+                        }
+                    };
+                    base.saturating_add(mem_pen).saturating_add(over_cap)
                 };
                 if best.map_or(true, |(bs, _)| slack < bs) {
                     best = Some((slack, i));
@@ -860,6 +1243,9 @@ fn allocate_policy_once(m: &MFunction, policy: Policy) -> Result<Alloc, String> 
                 return Err(format!("out of VGPRs allocating r{r} (V1, live {s}..{e}) in the two-phase packing (best fit)"));
             };
             occ[slot].extend(my.iter().copied());
+            if is_mem_s {
+                mem_used[slot] = true;
+            }
             phys[r as usize] = slot as u32;
             max_v = max_v.max(slot + 1);
         }
@@ -873,7 +1259,9 @@ fn allocate_policy_once(m: &MFunction, policy: Policy) -> Result<Alloc, String> 
     // `ralru` / AMDC_RA_LRU (mode 2): a load destination takes the free register range freed LONGEST ago instead of the lowest one, so a
     // load rarely overwrites a register a matrix op issued just before still reads (each such write-after-read is a `s_wait_alu` that drains
     // the matrix queue in mode 2). Per VGPR: the interval end at which it was last freed (0: never used).
-    let lru = (m.ra_lru || std::env::var("AMDC_RA_LRU").is_ok()) && std::env::var("AMDC_NO_RA_LRU").is_err() && !LRU_OFF.with(|c| c.get());
+    let lru = (m.ra_lru || (crate::target::cur().name == "gfx1250" && m.mode2) || std::env::var("AMDC_RA_LRU").is_ok())
+        && std::env::var("AMDC_NO_RA_LRU").is_err()
+        && !LRU_OFF.with(|c| c.get());
     // the registers the rotation may use: no more than keeps the kernel's occupancy - the waves per SIMD its LDS allows (320 KiB per CU on
     // gfx1250) and those of the plain allocation, whichever is fewer - so the hint never costs a resident wave
     let lru_cap = if lru {
@@ -884,11 +1272,18 @@ fn allocate_policy_once(m: &MFunction, policy: Policy) -> Result<Alloc, String> 
         match plain {
             Ok(pa) => {
                 let waves_wg = (m.workgroup_size as usize).div_ceil(32).max(1);
-                let wgs_lds = if m.lds_bytes > 0 { (320 * 1024 / m.lds_bytes as usize).max(1) } else { 64 };
-                let occ_lds = (wgs_lds * waves_wg).div_ceil(4).max(1);
-                let occ_vgpr = (1024 / (pa.max_v as usize).max(1)).max(1);
-                let occ = occ_lds.min(occ_vgpr).max(1);
-                ((1024 / occ) / 8 * 8).max(pa.max_v as usize).min(used_v.len())
+                let occ = if crate::target::cur().name == "gfx1250" {
+                    let wgs = wgs_per_wgp_1250(m.workgroup_size, m.lds_bytes, pa.max_v).max(1);
+                    (wgs * waves_wg).div_ceil(4).max(1)
+                } else {
+                    let wgs_lds = if m.lds_bytes > 0 { (320 * 1024 / m.lds_bytes as usize).max(1) } else { 64 };
+                    let occ_lds = (wgs_lds * waves_wg).div_ceil(4).max(1);
+                    let occ_vgpr = (1024 / (pa.max_v as usize).max(1)).max(1);
+                    occ_lds.min(occ_vgpr).max(1)
+                };
+                let gran = if crate::target::cur().name == "gfx1250" { 16 } else { 8 };
+                let raw_cap = ((1024 / occ) / gran * gran).max(pa.max_v as usize).min(used_v.len());
+                if pa.max_v <= 256 { raw_cap.min(256) } else { raw_cap }
             }
             Err(_) => used_v.len(),
         }
@@ -909,6 +1304,7 @@ fn allocate_policy_once(m: &MFunction, policy: Policy) -> Result<Alloc, String> 
         HashSet::new()
     };
     let mut freed_at: Vec<usize> = vec![0; used_v.len()];
+    let mut mem_used_scan: Vec<bool> = vec![false; used_v.len()];
     for (s, e, r, c) in vregs {
         active.retain(|(ae, ar, ac)| {
             if *ae < s {
@@ -924,28 +1320,78 @@ fn allocate_policy_once(m: &MFunction, policy: Policy) -> Result<Alloc, String> 
                 true
             }
         });
+        let is_1250 = crate::target::cur().name == "gfx1250";
         let lru_pick = |used: &[bool], c: RClass, base: usize| -> Option<usize> {
             let width = c.dwords() as usize;
             let lo = if width == 1 { V_RESERVED() } else { width };
-            let mut best: Option<(usize, usize)> = None;
+            let mut best: Option<(usize, (bool, bool, usize, usize))> = None;
             let mut i = lo.max(base) - base;
             while i + width <= used.len() {
                 if (i + base) % width == 0 && (0..width).all(|k| !used[i + k]) {
                     let age = (0..width).map(|k| freed_at[base + i + k]).max().unwrap_or(0);
-                    if best.map_or(true, |(_, a)| age < a) {
-                        best = Some((i + base, age));
+                    // On gfx1250, `VA_VDST` holds at most 31 VALU instructions: once >= 32 VALU ops have issued since `age`
+                    // (or `age == 0`), all XDL/VALU hazards on this slot are guaranteed retired. Prefer reusing existing
+                    // load-pool registers first so load destinations stay disjoint from VALU temporaries.
+                    let key = if is_1250 {
+                        let s_clamped = s.min(max_pos);
+                        let a_clamped = age.min(max_pos);
+                        let va_gap = if s_clamped > a_clamped { valu_prefix[s_clamped] - valu_prefix[a_clamped] } else { 0 };
+                        let cold = age == 0 || va_gap >= 32;
+                        let reuses_mem = (0..width).all(|k| mem_used_scan[base + i + k]);
+                        let win = (base + i) >> 8;
+                        (!cold, if cold { !reuses_mem } else { false }, if cold { win } else { 0 }, age)
+                    } else {
+                        (false, false, 0, age)
+                    };
+                    if best.map_or(true, |(_, bk)| key < bk) {
+                        best = Some((i + base, key));
                     }
                 }
                 i += 1;
             }
             best.map(|b| b.0)
         };
-        let slot = if lru && load_defs.contains(&r) && !low_only.contains(&r) && !plan.active && !(wide_high && acc.contains(&r)) {
-            lru_pick(&used_v[..lru_cap], c, 0).or_else(|| find_slot(&used_v, c, singles_from_top))
+        let valu_pick_1250 = |used: &[bool], c: RClass| -> Option<usize> {
+            let width = c.dwords() as usize;
+            let lo = if width == 1 { V_RESERVED() } else { width };
+            let step = if width == 1 { 1 } else { width };
+            let mut best: Option<(usize, (bool, bool, usize))> = None;
+            let mut i = lo.div_ceil(step) * step;
+            while i + width <= used.len() {
+                if (0..width).all(|k| !used[i + k]) {
+                    let touches_mem = (0..width).any(|k| mem_used_scan[i + k]);
+                    let age = (0..width).map(|k| freed_at[i + k]).max().unwrap_or(0);
+                    let hot_v1 = c == RClass::V1 && (age == 0 || s.saturating_sub(age) < 6);
+                    let key = (touches_mem, hot_v1, i);
+                    if best.map_or(true, |(_, bk)| key < bk) {
+                        best = Some((i, key));
+                        if !touches_mem && !hot_v1 {
+                            break;
+                        }
+                    }
+                }
+                i += step;
+            }
+            best.map(|b| b.0)
+        };
+        let plan_unpinned = is_1250 && plan.active && !plan.pins.contains_key(&r) && !plan.share.contains_key(&r);
+        let plan_mask: Option<Vec<bool>> = if lru && plan_unpinned && !low_only.contains(&r) {
+            let forbid = plan.forbidden(r, s, e, &start, &end, &phys, m);
+            Some(used_v.iter().zip(&forbid).map(|(a, b)| *a || *b).collect())
+        } else {
+            None
+        };
+        let is_load_r = lru && load_defs.contains(&r);
+        let slot = if is_load_r && !low_only.contains(&r) && (!plan.active || plan_mask.is_some()) && !(wide_high && acc.contains(&r)) {
+            let uv: &[bool] = plan_mask.as_deref().unwrap_or(&used_v);
+            lru_pick(&uv[..lru_cap.min(uv.len())], c, 0).or_else(|| find_slot(uv, c, singles_from_top))
         } else if low_only.contains(&r) {
             find_slot(&used_v[..256.min(used_v.len())], c, false)
         } else if wide_high && acc.contains(&r) {
             find_slot(&used_v[256..], c, false).map(|x| x + 256).or_else(|| find_slot(&used_v, c, singles_from_top))
+        } else if is_1250 && lru && !low_only.contains(&r) && (!plan.active || plan_mask.is_some()) {
+            let uv: &[bool] = plan_mask.as_deref().unwrap_or(&used_v);
+            valu_pick_1250(&uv[..lru_cap.min(uv.len())], c).or_else(|| find_slot(uv, c, singles_from_top))
         } else if plan.active {
             plan.slot(r, c, s, e, &used_v, &start, &end, &phys, m, singles_from_top)?
         } else {
@@ -990,6 +1436,11 @@ fn allocate_policy_once(m: &MFunction, policy: Policy) -> Result<Alloc, String> 
             )
         })?;
         phys[r as usize] = slot as u32;
+        if is_1250 && is_load_r {
+            for k in slot..(slot + c.dwords() as usize).min(mem_used_scan.len()) {
+                mem_used_scan[k] = true;
+            }
+        }
         mark_used(&mut used_v, slot, c);
         max_v = max_v.max(slot + c.dwords() as usize);
         active.push((e, r, c));
@@ -2099,6 +2550,19 @@ pub fn check_workgroup_budget(m: &crate::mir::MFunction, a: &Alloc) -> Result<()
     Ok(())
 }
 
+/// Resident workgroups per WGP on `gfx1250` (`0` when `mv` or `lds_bytes` exceeds the per-WGP launch budget).
+fn wgs_per_wgp_1250(workgroup_size: u32, lds_bytes: u32, mv: u32) -> usize {
+    let waves_wg = (workgroup_size as usize).div_ceil(32).max(1);
+    let per_simd = waves_wg.div_ceil(4).max(1);
+    let wgs_lds = if lds_bytes > 0 { (320 * 1024) / (lds_bytes as usize) } else { 64 };
+    let blocks16 = (mv as usize).max(1).div_ceil(16);
+    if blocks16 > 64 {
+        return 0;
+    }
+    let waves_simd = (64 / blocks16).min(16);
+    (waves_simd / per_simd).min(wgs_lds)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2176,6 +2640,224 @@ mod tests {
 
             let alloc = allocate(&m).expect("allocation must terminate and succeed");
             assert_ne!(alloc.phys[sa as usize], alloc.phys[sa2 as usize]);
+        });
+    }
+
+    #[test]
+    fn wgs_per_wgp_1250_rejects_unlaunchable_513_vgprs_for_256_threads() {
+        // 256 threads = 8 wave32s = 2 waves/SIMD: 512 VGPRs fits 1 WG/WGP, whereas 513 VGPRs (33 x 16-VGPR blocks) fits 0 WGs/WGP.
+        assert_eq!(wgs_per_wgp_1250(256, 0, 512), 1);
+        assert_eq!(wgs_per_wgp_1250(256, 0, 513), 0);
+        assert_eq!(wgs_per_wgp_1250(128, 264_704, 1024), 1);
+        assert_eq!(wgs_per_wgp_1250(128, 155_648, 512), 2);
+        assert_eq!(wgs_per_wgp_1250(128, 340_000, 256), 0);
+
+        // End-to-end `allocate_any` (`racompact + ralru`) on a 256-thread gfx1250 kernel where `scan` interleaves `(V1, V16)` pairs and
+        // crosses 512 VGPRs (`> 512`, unlaunchable) while `two_phase` packs wide tuples first into `<= 512` VGPRs (launchable): `allocate`
+        // must pick `two_phase` (`max_v <= 512`) and pass `check_workgroup_budget`.
+        crate::target::with_target(crate::target::by_name("gfx1250").unwrap(), || {
+            let mut vregs = vec![RClass::V1]; // vreg 0: base addr
+            let mut b0 = Block::new(0);
+            b0.insts.push(MInst::new(MOp::VMovB32).def(0).src(Src::Imm(0)));
+            // Allocate 33 V4s (`4..136` in `scan`), consume the 16 even V4s so they die (leaving 4-wide holes up to `132..136`), then
+            // allocate 24 live V16s: `scan` places the 24 V16s at `144..528` (`528 > 512`, unlaunchable), whereas `two_phase` places the
+            // 24 V16s at `16..400` and reuses those dead pre-step V16 dwords for the short-lived even V4s (`max_v <= 464 <= 512`).
+            let mut v4s = Vec::new();
+            for k in 0..33 {
+                let r = vregs.len() as u32;
+                vregs.push(RClass::V4);
+                b0.insts.push(MInst::new(MOp::LdsReadB128).def(r).srcreg(0).imm((k * 16) as i64));
+                v4s.push(r);
+            }
+            let mut cur = 0u32;
+            for i in (0..32).step_by(2) {
+                let nx = vregs.len() as u32;
+                vregs.push(RClass::V1);
+                b0.insts.push(MInst::new(MOp::VAddU32).def(nx).srcreg(cur).srcreg(v4s[i]));
+                cur = nx;
+            }
+            let mut v16s = Vec::new();
+            for _ in 0..24 {
+                let r = vregs.len() as u32;
+                vregs.push(RClass::V16);
+                b0.insts.push(MInst::new(MOp::VMovB32).def(r).src(Src::Imm(2)));
+                v16s.push(r);
+            }
+            for i in (1..33).step_by(2).chain(std::iter::once(32)) {
+                let nx = vregs.len() as u32;
+                vregs.push(RClass::V1);
+                b0.insts.push(MInst::new(MOp::VAddU32).def(nx).srcreg(cur).srcreg(v4s[i]));
+                cur = nx;
+            }
+            for &r in &v16s {
+                let nx = vregs.len() as u32;
+                vregs.push(RClass::V1);
+                b0.insts.push(MInst::new(MOp::VAddU32).def(nx).srcreg(cur).srcreg(r));
+                cur = nx;
+            }
+            b0.term = Term::Endpgm;
+            let m = MFunction {
+                name: "t_racompact_512_boundary".into(),
+                args: Vec::new(),
+                kernarg_size: 0,
+                workgroup_size: 256,
+                lds_bytes: 0,
+                fp_mode: None,
+                exact: false,
+                blocks: vec![b0],
+                vregs,
+                loops: Vec::new(),
+                alias: Default::default(),
+                elide_fallthrough: false,
+                edge_pad: false,
+                ra_dword: false,
+                ra_compact: true,
+                vopd: false,
+                vopd_cnd: false,
+                vopd_cnd_regions: Vec::new(),
+                msb_group: false,
+                mode2: false,
+                ra_lru: true,
+                agpr_pin: Default::default(),
+                reg_hints: Default::default(),
+            };
+            let sc = allocate_with(&m, false).expect("scan succeeds");
+            assert!(sc.max_v > 512, "precondition: scan exceeds 512 VGPRs (got {})", sc.max_v);
+            let picked = allocate(&m).expect("racompact picks two-phase");
+            assert!(picked.max_v <= 512, "picked max_v {} must fit 512-VGPR 256-thread budget", picked.max_v);
+            check_workgroup_budget(&m, &picked).expect("picked allocation must pass launch budget check");
+        });
+    }
+
+    #[test]
+    fn reg_group_honoured_under_racompact_and_rotates_under_mode2() {
+        crate::target::with_target(crate::target::by_name("gfx1250").unwrap(), || {
+            let mut vregs = vec![RClass::V1]; // r0: address
+            let mut b0 = Block::new(0);
+            b0.insts.push(MInst::new(MOp::VMovB32).def(0).src(Src::Imm(0)));
+            let mut windows = Vec::new();
+            let mut loads = Vec::new();
+            let acc = 1u32;
+            vregs.push(RClass::V4); // r1: sink
+            b0.insts.push(MInst::new(MOp::LdsReadB128).def(acc).srcreg(0));
+            windows.push((acc, 2u8));
+            let mut sum = 0u32;
+            // Issue 4 short-lived V4 loads in group 2 (`v[512..767]`), each consumed immediately before the next load.
+            for _ in 0..4 {
+                let ld = vregs.len() as u32;
+                vregs.push(RClass::V4);
+                windows.push((ld, 2u8));
+                loads.push(ld);
+                b0.insts.push(MInst::new(MOp::LdsReadB128).def(ld).srcreg(0));
+                let nx = vregs.len() as u32;
+                vregs.push(RClass::V1);
+                b0.insts.push(MInst::new(MOp::VAddU32).def(nx).srcreg(sum).srcreg(ld));
+                sum = nx;
+            }
+            let fin = vregs.len() as u32;
+            vregs.push(RClass::V1);
+            b0.insts.push(MInst::new(MOp::VAddU32).def(fin).srcreg(sum).srcreg(acc));
+            b0.term = Term::Endpgm;
+            let m = MFunction {
+                name: "t_reg_group_mode2_rotate".into(),
+                args: Vec::new(),
+                kernarg_size: 0,
+                workgroup_size: 128,
+                lds_bytes: 0,
+                fp_mode: None,
+                exact: false,
+                blocks: vec![b0],
+                vregs,
+                loops: Vec::new(),
+                alias: Default::default(),
+                elide_fallthrough: false,
+                edge_pad: false,
+                ra_dword: false,
+                ra_compact: true,
+                vopd: false,
+                vopd_cnd: false,
+                vopd_cnd_regions: Vec::new(),
+                msb_group: false,
+                mode2: true,
+                ra_lru: true,
+                agpr_pin: Default::default(),
+                reg_hints: RegHints { windows, ..Default::default() },
+            };
+            let a = allocate(&m).expect("reg_group + racompact + mode2 succeeds via two-phase");
+            let mut phys_set = std::collections::BTreeSet::new();
+            for &ld in &loads {
+                let p = a.phys[ld as usize];
+                assert!((512..=764).contains(&p), "load r{ld} at v{p} must sit in group 2 (v512..v767)");
+                phys_set.insert(p);
+            }
+            assert_eq!(phys_set.len(), loads.len(), "mode2 cold rotation must avoid immediate slot reuse within group 2: {phys_set:?}");
+        });
+    }
+
+    #[test]
+    fn reg_group_compacts_when_cold_off_retry_crosses_occupancy_cliff() {
+        crate::target::with_target(crate::target::by_name("gfx1250").unwrap(), || {
+            let mut b0 = Block::new(0);
+            let mut vregs = vec![RClass::V1];
+            b0.insts.push(MInst::new(MOp::VMovB32).def(0).src(Src::Imm(0)));
+            let mut windows = Vec::new();
+            let mut prev = 0u32;
+            // 48 sequential short-lived V8 tuples pinned to window 1 (`v256..v511`) on a 128-thread (`1` wave/SIMD) CTA:
+            // cold rotation spreads across `v256..v511` (`max_v = 512` = 32 blocks -> 2 WGs/WGP), whereas `COLD_OFF` compacts window 1
+            // to `v256..v263` (`max_v = 264` = 17 blocks -> 3 WGs/WGP > 2 WGs/WGP)!
+            for _ in 0..48 {
+                let r = vregs.len() as u32;
+                vregs.push(RClass::V8);
+                windows.push((r, 1u8));
+                b0.insts.push(MInst::new(MOp::VWmmaF32_16x16x32Bf16Z).def(r).srcreg(0).srcreg(0));
+                let next = vregs.len() as u32;
+                vregs.push(RClass::V1);
+                b0.insts.push(MInst::new(MOp::VAddU32).def(next).srcreg(prev).srcreg(r));
+                prev = next;
+            }
+            b0.term = Term::Endpgm;
+            let m = MFunction {
+                name: "t_reg_group_cold_off_retry".into(),
+                args: Vec::new(),
+                kernarg_size: 0,
+                workgroup_size: 128,
+                lds_bytes: 0,
+                fp_mode: None,
+                exact: false,
+                blocks: vec![b0],
+                vregs,
+                loops: Vec::new(),
+                alias: Default::default(),
+                elide_fallthrough: false,
+                edge_pad: false,
+                ra_dword: false,
+                ra_compact: true,
+                vopd: false,
+                vopd_cnd: false,
+                vopd_cnd_regions: Vec::new(),
+                msb_group: false,
+                mode2: true,
+                ra_lru: true,
+                agpr_pin: Default::default(),
+                reg_hints: RegHints { windows, ..Default::default() },
+            };
+            let a = allocate(&m).expect("COLD_OFF retry must compact hard-window allocations across occupancy cliff");
+            assert_eq!(
+                wgs_per_wgp_1250(128, 0, a.max_v),
+                3,
+                "expected 3 WGs/WGP (`<= 336` VGPRs vs 512 = 2 WGs/WGP), got max_v={}",
+                a.max_v
+            );
+            // Also verify `is_mem` (`LdsReadB128`, `va_gap >= 36` spreads across window 1 -> 2 WGs/WGP) compacts via `COLD_OFF` to `<= 272`:
+            let mut m_mem = m;
+            for inst in &mut m_mem.blocks[0].insts {
+                if inst.op == MOp::VWmmaF32_16x16x32Bf16Z {
+                    inst.op = MOp::LdsReadB128;
+                    inst.srcs.truncate(1);
+                }
+            }
+            let am = allocate(&m_mem).expect("COLD_OFF retry on memory defs");
+            assert!(am.max_v <= 272, "expected COLD_OFF compact reuse in window 1 (`<= 272` VGPRs = 3 WGs/WGP), got {}", am.max_v);
         });
     }
 }

@@ -175,17 +175,25 @@ pub struct MegaCoef {
 
 /// `mega_coef_stage` (M): `post_mix [T, 4]`, `comb_mix [T, 4, 4]` (`[h][j]`), `pre_mix [T, 4]` f32 of the lane's rows (row `16 tile + lane / lr + rpp p`); rows past `T` read zero.
 pub fn mega_coef_stage(b: &mut FnBuilder, cx: &WmmaCtx, cfg: &MegaCfg, r_post: ValueId, r_comb: ValueId, r_pre: ValueId) -> (StageInst<'static>, MegaCoef) {
-    let (cx, cfg) = (*cx, *cfg);
+    mega_coef_stage_kc(b, cx, cfg, cfg.kc(), r_post, r_comb, r_pre)
+}
+
+/// [`mega_coef_stage`] with an explicit column chunk width `kc` (`32` or `64`).
+pub fn mega_coef_stage_kc(b: &mut FnBuilder, cx: &WmmaCtx, cfg: &MegaCfg, kc: u32, r_post: ValueId, r_comb: ValueId, r_pre: ValueId) -> (StageInst<'static>, MegaCoef) {
+    let (cx, _cfg) = (*cx, *cfg);
+    let lr = kc / 8;
+    let rpp = 32 / lr;
+    let passes = (16 / rpp) as u32;
     let mut u = Units::new();
     let (_, frags) = u.capture(b, "mgcoef", |b| {
-        let lrl = cfg.lr().trailing_zeros() as i32;
+        let lrl = lr.trailing_zeros() as i32;
         let arow = b.bind_i32(ev(cx.lane.lane).lshr(lrl));
         let row0 = b.bind_i32(ev(cx.tile) * 16 + ev(arow));
         let op = b.bind_i32(ev(row0) * 16);
         let oc = b.bind_i32(ev(row0) * 64);
         let mut v = Vec::new();
-        for p in 0..cfg.passes() as u32 {
-            let rp = p * cfg.rpp();
+        for p in 0..passes {
+            let rp = p * rpp;
             let (v1, i1) = split_off(b, op, (rp * 16) as i64);
             v.push(b.buffer_load_c(r_post, Some(v1), 0i32, i1, MemTy::B128, CachePolicy::NONE));
             for h in 0..4u32 {
@@ -225,19 +233,80 @@ fn dpp_add(b: &mut FnBuilder, ctrl: DppCtrl, x: ValueId) -> ValueId {
 /// `mega_main_stage` (A + E + M): the column loop of one wave (see the module comment). `nt`: non-temporal `h_out` stores (the streaming form).
 #[allow(clippy::too_many_arguments)]
 pub fn mega_main_stage(b: &mut FnBuilder, cx: &WmmaCtx, cfg: &MegaCfg, coef: &MegaCoef, p_h: ValueId, p_sub: ValueId, r_ho: ValueId, r_fn: ValueId, ins: [&Shared; 2], slot: &Shared, xb: &Shared, nt: bool) -> (StageInst<'static>, MegaAcc) {
+    mega_main_stage_ex(b, cx, cfg, cfg.kc(), coef, p_h, p_sub, r_ho, r_fn, Some(ins), None, slot, xb, false, nt)
+}
+
+/// [`mega_main_stage`] with optional `TH_LOAD_NT` TDM input streaming (`nt_in`).
+#[allow(clippy::too_many_arguments)]
+pub fn mega_main_stage_nt(b: &mut FnBuilder, cx: &WmmaCtx, cfg: &MegaCfg, coef: &MegaCoef, p_h: ValueId, p_sub: ValueId, r_ho: ValueId, r_fn: ValueId, ins: [&Shared; 2], slot: &Shared, xb: &Shared, nt_in: bool, nt_out: bool) -> (StageInst<'static>, MegaAcc) {
+    mega_main_stage_ex(b, cx, cfg, cfg.kc(), coef, p_h, p_sub, r_ho, r_fn, Some(ins), None, slot, xb, nt_in, nt_out)
+}
+
+/// Direct vector `buffer_load_b128` input-streaming form (`_bf`, `grp = 1`): eliminates `16` `64 B`-row TDM ops/step, `10` `ds_load_b128`s/step,
+/// `102 KiB` of `INA`/`INB` LDS, and partial-line write overhead (waves `0..7` coalesce into two contiguous `256 B` writes every step).
+#[allow(clippy::too_many_arguments)]
+pub fn mega_main_buf_stage(b: &mut FnBuilder, cx: &WmmaCtx, cfg: &MegaCfg, coef: &MegaCoef, r_hi: ValueId, r_sub: ValueId, r_ho: ValueId, r_fn: ValueId, slot: &Shared, xb: &Shared, nt: bool) -> (StageInst<'static>, MegaAcc) {
+    mega_main_stage_ex(b, cx, cfg, cfg.kc(), coef, r_hi, r_sub, r_ho, r_fn, None, Some((r_hi, r_sub)), slot, xb, nt, nt)
+}
+
+/// [`mega_main_buf_stage`] with an explicit column chunk width `kc` (`32` or `64`) and independent input/output non-temporal streaming policies.
+#[allow(clippy::too_many_arguments)]
+pub fn mega_main_buf_stage_kc(
+    b: &mut FnBuilder,
+    cx: &WmmaCtx,
+    cfg: &MegaCfg,
+    kc_u: u32,
+    coef: &MegaCoef,
+    r_hi: ValueId,
+    r_sub: ValueId,
+    r_ho: ValueId,
+    r_fn: ValueId,
+    slot: &Shared,
+    xb: &Shared,
+    nt_in: bool,
+    nt_out: bool,
+) -> (StageInst<'static>, MegaAcc) {
+    mega_main_stage_ex(b, cx, cfg, kc_u, coef, r_hi, r_sub, r_ho, r_fn, None, Some((r_hi, r_sub)), slot, xb, nt_in, nt_out)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn mega_main_stage_ex(
+    b: &mut FnBuilder,
+    cx: &WmmaCtx,
+    cfg: &MegaCfg,
+    kc_u: u32,
+    coef: &MegaCoef,
+    p_h: ValueId,
+    p_sub: ValueId,
+    r_ho: ValueId,
+    r_fn: ValueId,
+    ins_opt: Option<[&Shared; 2]>,
+    buf_in: Option<(ValueId, ValueId)>,
+    slot: &Shared,
+    xb: &Shared,
+    nt_in: bool,
+    nt: bool,
+) -> (StageInst<'static>, MegaAcc) {
     let (cx, cfg) = (*cx, *cfg);
-    let ins = [ins[0].clone(), ins[1].clone()];
+    let ins = ins_opt.map(|s| [s[0].clone(), s[1].clone()]);
     let coef_frags = coef.frags.clone();
     let slot = slot.clone();
     let xb = xb.clone();
     let xb_base = xb.base as i32;
     let cache = if nt { CachePolicy::NT } else { CachePolicy::NONE };
+    let ld_pol = if nt_in { CachePolicy::NT } else { CachePolicy::NONE };
     let mut u = Units::new();
     let (_, acc) = u.capture(b, "mgmain", |b| {
-        let (kc, lr, rpp, np) = (cfg.kc() as i32, cfg.lr() as i32, cfg.rpp() as i32, cfg.passes());
+        let kc = kc_u as i32;
+        let lr = kc / 8;
+        let rpp = 32 / lr;
+        let np = (16 / rpp) as usize;
+        let npairs = np / 2;
         let lrl = lr.trailing_zeros() as i32;
-        let (d, hp, nch, iters) = (cfg.d as i32, cfg.hp() as i32, cfg.nchunks() as i32, cfg.iters());
-        let pitch = cfg.pitch() as i32;
+        let (d, hp) = (cfg.d as i32, cfg.hp() as i32);
+        let nch = hp / kc;
+        let iters = (nch as usize).div_ceil(8);
+        let pitch = 2 * (kc + 8);
         let xs = cfg.xb_stride() as i32;
         let lane = cx.lane.lane;
         let arow = b.bind_i32(ev(lane).lshr(lrl));
@@ -269,15 +338,11 @@ pub fn mega_main_stage(b: &mut FnBuilder, cx: &WmmaCtx, cfg: &MegaCfg, coef: &Me
                 v
             })
             .collect();
-        // the coefficient pairs `(row of pass 0, row of pass 1)`: [post 0..4 | comb 4..20 (h * 4 + j) | pre 20..24]
-        let cpair: Vec<ValueId> = (0..24).map(|i| b.pack2(cf[0][i], cf[1][i])).collect();
+        // the coefficient pairs `(row of pass 2*pp, row of pass 2*pp + 1)`: [post 0..4 | comb 4..20 (h * 4 + j) | pre 20..24]
+        let cpairs: Vec<Vec<ValueId>> = (0..npairs).map(|pp| (0..24).map(|i| b.pack2(cf[2 * pp][i], cf[2 * pp + 1][i])).collect()).collect();
+        let mask_hi = b.c_i32(0xffff_0000u32 as i32);
         let slot_idx = SlotIdx::new(0, 0);
         let kcb = kc / 32;
-        // the inputs of chunk `cg` of this wave go to the LDS ring slot `ins[k]` by async copies (no data registers, no loop-carried fragments; ASYNCcnt only): per pass the 4 streams and the sublayer row segment, the
-        // lane's own 16 bytes at the lane's own LDS address. Rows past `T` and chunks past the slice are clamped to valid data (their outputs are dropped / their contributions masked).
-        let in_lane: Vec<ValueId> = (0..2).map(|k| b.bind_i32(ins[k].mine(cx.wave).base() + ev(arow) * 320 + ev(acol) * 2)).collect();
-        let in_sub: Vec<ValueId> = (0..2).map(|k| b.bind_i32(ins[k].mine(cx.wave).base() + ev(arow) * 80 + ev(acol) * 2)).collect();
-        let in_wave: Vec<ValueId> = (0..2).map(|k| b.bind_i32(ins[k].mine(cx.wave).base())).collect();
         // rows of the tile that exist (the tensor data mover zero-fills the rest)
         let rows_rem = {
             let v = b.bind_i32(ev(cx.m) - ev(cx.tile) * 16);
@@ -287,49 +352,26 @@ pub fn mega_main_stage(b: &mut FnBuilder, cx: &WmmaCtx, cfg: &MegaCfg, coef: &Me
             let v = b.bind_i32((ev(cx.m) - ev(cx.tile) * 16) * 4);
             b.read_first_lane(v)
         };
-        let async_issue = |b: &mut FnBuilder, cg: ValueId, k: usize| {
-            // (a chunk past the slice is clamped to the last one: its sums are masked)
-            let cgc = b.bind_i32(ev(cg).min(nch - 1));
-            let cols = {
-                let v = b.bind_i32(ev(cx.split_id) * hp + ev(cgc) * kc);
-                b.read_first_lane(v)
-            };
-            let cols_rem = {
-                let v = b.bind_i32(hp - ev(cgc) * kc);
-                b.read_first_lane(v)
-            };
-            ins[k].mine(cx.wave).write(b, 0, |b| {
-                // `h_in [T, 4, D]` is the matrix `[4 T rows (token * 4 + stream), D columns]`: ONE 2-D tile of 64 rows (the 4 streams of the 16 tokens) per chunk, then the sublayer rows
-                for st in 0..2i32 {
-                    let (base, offv, stride, rows, rem, lds_off) = if st == 0 {
-                        (p_h, b.bind_i32((ev(cx.tile) * (16 * 4 * d) + ev(cols)) * 2), d, 64u16, rows4_rem, 0)
+        let load_in_buf = |b: &mut FnBuilder, r_hi: ValueId, r_sb: ValueId, cg: ValueId| -> Vec<Opnd> {
+            let valid = b.cmp(CmpPred::Lt, CmpTy::I32, cg, nch);
+            let ho = b.bind_i32(ev(hbase) + ev(cg) * (kc * 2));
+            let ho = sel_i32(b, valid, ho, OOB_BIG);
+            let so = b.bind_i32(ev(sbase) + ev(cg) * (kc * 2));
+            let so = sel_i32(b, valid, so, OOB_BIG);
+            let mut v = Vec::with_capacity(5 * np);
+            for p in 0..np as i32 {
+                for st in 0..5i32 {
+                    let w = if st < 4 {
+                        let (vo, im) = split_off(b, ho, (p * rpp * 8 * d + st * 2 * d) as i64);
+                        b.buffer_load_c(r_hi, Some(vo), 0i32, im, MemTy::B128, ld_pol)
                     } else {
-                        (p_sub, b.bind_i32((ev(cx.tile) * (16 * d) + ev(cols)) * 2), d, 16u16, rows_rem, 64 * 80)
+                        let (vo, im) = split_off(b, so, (p * rpp * 2 * d) as i64);
+                        b.buffer_load_c(r_sb, Some(vo), 0i32, im, MemTy::B128, ld_pol)
                     };
-                    let off = b.read_first_lane(offv);
-                    let tt = TensorTile { data_size: 2, tensor_dim: [Opnd::Val(cols_rem), Opnd::Val(rem)], stride0: Opnd::I32(stride), tile: [kc as u16, rows], pad: Some((kc as u16 / 2, 4)), wg_mask: 0 };
-                    let ldsv = b.bind_i32(ev(in_wave[k]) + lds_off);
-                    let lds = b.read_first_lane(ldsv);
-                    let (g0, g1) = b.tensor_desc_2d(&tt, Opnd::Val(base), Opnd::Val(off), Opnd::Val(lds));
-                    b.tensor_load_to_lds(Opnd::Val(g0), Opnd::Val(g1), None, TdmCpol::default());
+                    v.push(Opnd::Val(w));
                 }
-            });
-        };
-        // the lane's inputs of the ring slot `ins[k]` (landed: the caller waited for the ASYNCcnt), in the order `[pass * 5 + stream]`
-        let read_in = |b: &mut FnBuilder, k: usize| -> Vec<Opnd> {
-            let v: Vec<ValueId> = ins[k].mine(cx.wave).read_back(b, 0, |b| {
-                let mut v = Vec::with_capacity(5 * np);
-                for p in 0..np as i32 {
-                    for st in 0..5i32 {
-                        // (the stream rows are interleaved with the tokens, row = token * 4 + stream; the sublayer rows follow the 64 stream rows)
-                        let a = if st < 4 { b.bind_i32(ev(in_lane[k]) + (p * rpp * 4 + st) * 80) } else { b.bind_i32(ev(in_sub[k]) + (64 + p * rpp) * 80) };
-                        v.push(b.load_lds(a, MemTy::B128));
-                    }
-                }
-                b.wait_lds(0);
-                v
-            });
-            v.into_iter().map(Opnd::Val).collect()
+            }
+            v
         };
         // the `fn` fragments of the groups `j0 .. j1` (3 fragments of 8 VGPRs each) of K slice `c` of chunk `cg`
         let fn_issue_r = |b: &mut FnBuilder, cg: ValueId, c: i32, j0: u32, j1: u32| -> Vec<ValueId> {
@@ -349,7 +391,15 @@ pub fn mega_main_stage(b: &mut FnBuilder, cx: &WmmaCtx, cfg: &MegaCfg, coef: &Me
         };
         let fn_issue = |b: &mut FnBuilder, cg: ValueId, c: i32| -> Vec<ValueId> { fn_issue_r(b, cg, c, 0, 4) };
         // one chunk: the mix, the stores, the collapse, the sums of squares, then the WMMAs of the chunk's `kc` columns
-        let step = |b: &mut FnBuilder, cg: ValueId, ld: &[Opnd], acc0: Opnd, acc1: Opnd, sq: &[Opnd]| -> (Opnd, Opnd, Vec<Opnd>) {
+        // (`next_in` issues the next chunk's `buffer_load_b128`s AFTER `fa` so `fa` never waits behind `ld_next` in the FIFO `LOADcnt` counter!)
+        let step_ex = |b: &mut FnBuilder,
+                       cg: ValueId,
+                       ld: &[Opnd],
+                       acc0: Opnd,
+                       acc1: Opnd,
+                       sq: &[Opnd],
+                       next_in: Option<(ValueId, ValueId, ValueId)>|
+         -> (Opnd, Opnd, Vec<Opnd>, Option<Vec<Opnd>>) {
             let valid = b.cmp(CmpPred::Lt, CmpTy::I32, cg, nch);
             let ho = b.bind_i32(ev(hbase) + ev(cg) * (kc * 2));
             let ho = sel_i32(b, valid, ho, OOB_BIG);
@@ -359,15 +409,14 @@ pub fn mega_main_stage(b: &mut FnBuilder, cx: &WmmaCtx, cfg: &MegaCfg, coef: &Me
             let mut sqn: Vec<Opnd> = sq.to_vec();
             let mut slot_w: Vec<(ValueId, i32)> = Vec::new();
             let mut xb_w: Vec<(ValueId, ValueId)> = Vec::new();
-            // the two passes (rows `arow` and `arow + rpp` of the lane) run as the two halves of the packed f32 ops: the coefficient pairs are `(row 0, row 1)`, no duplicated scalars
-            assert_eq!(np, 2, "the pair form takes two passes");
+            assert_eq!(np, 2 * npairs, "the pair form takes an even number of passes");
             let unpack = |b: &mut FnBuilder, fa: Opnd, fb: Opnd| -> [ValueId; 8] {
                 let mut out = [0; 8];
                 for d4 in 0..4u8 {
                     let (la, lb) = (b.frag4_lane(fa, d4), b.frag4_lane(fb, d4));
                     let (wa, wb) = (b.bitcast_i32(la), b.bitcast_i32(lb));
                     let (loa, lob) = (b.bind_i32(ev(wa) << 16), b.bind_i32(ev(wb) << 16));
-                    let (hia, hib) = (b.bind_i32(ev(wa) & (0xffff_0000u32 as i32)), b.bind_i32(ev(wb) & (0xffff_0000u32 as i32)));
+                    let (hia, hib) = (b.let_(Op::AndI32(Opnd::Val(wa), Opnd::Val(mask_hi))), b.let_(Op::AndI32(Opnd::Val(wb), Opnd::Val(mask_hi))));
                     let (fl_a, fl_b, fh_a, fh_b) = (b.bitcast_f32(loa), b.bitcast_f32(lob), b.bitcast_f32(hia), b.bitcast_f32(hib));
                     out[2 * d4 as usize] = b.pack2(fl_a, fl_b);
                     out[2 * d4 as usize + 1] = b.pack2(fh_a, fh_b);
@@ -389,124 +438,126 @@ pub fn mega_main_stage(b: &mut FnBuilder, cx: &WmmaCtx, cfg: &MegaCfg, coef: &Me
                 }
                 res
             };
-            let (mut sr, mut sx, coll): (ValueId, ValueId, [ValueId; 8]) = if cfg.lo {
-                // the low-register form: the mix of each output stream accumulates over the input streams one at a time (4 x 16 accumulator VGPRs + the stream being unpacked), then every output row is packed, stored,
-                // unpacked and folded into the collapse and the sum of squares before the next one starts; the per-element operation order of the mix and of the collapse is the shipped form's
-                let xf = unpack(b, ld[4], ld[9]);
-                let mut vals: Vec<[ValueId; 8]> = (0..4usize)
-                    .map(|j| {
-                        let mut v = [0; 8];
-                        for e in 0..8usize {
-                            v[e] = b.pk_mul_f32(xf[e], cpair[j]);
-                        }
-                        v
-                    })
-                    .collect();
-                for h in 0..4usize {
-                    let hfh = unpack(b, ld[h], ld[5 + h]);
-                    for j in 0..4usize {
-                        for e in 0..8usize {
-                            vals[j][e] = b.pk_fma_f32(hfh[e], cpair[4 + 4 * h + j], vals[j][e]);
-                        }
-                    }
+            let keep = |b: &mut FnBuilder, new: ValueId, old: ValueId| -> ValueId {
+                let mut l = [0; 2];
+                for h in 0..2u8 {
+                    let (n, o) = (b.frag2_lane(Opnd::Val(new), h), b.frag2_lane(Opnd::Val(old), h));
+                    let (nf, of) = (b.bitcast_f32(n), b.bitcast_f32(o));
+                    l[h as usize] = fsel(b, valid, nf, of);
                 }
-                let (mut sr, sx) = match (sqn[0], sqn[1]) {
-                    (Opnd::Val(a), Opnd::Val(c)) => (a, c),
-                    _ => unreachable!("values"),
-                };
-                let mut coll: [Option<ValueId>; 8] = [None; 8];
-                for j in 0..4usize {
-                    let packed = pack_rows(b, &vals[j]);
-                    for p in 0..np {
-                        let (vo, im) = split_off(b, ho, (p as i32 * rpp * 8 * d + j as i32 * 2 * d) as i64);
-                        b.buffer_store_c(r_ho, Some(vo), 0i32, im, packed[p], MemTy::B128, false, cache);
-                    }
-                    // the operand rows of the WMMAs go to the wave's LDS slot now (no packed row is kept live to the end of the mix)
-                    slot.mine(cx.wave).write(b, 0, |b| {
-                        for p in 0..np {
-                            let a = b.bind_i32(ev(sw) + (j as i32 * 16 + p as i32 * rpp) * pitch);
-                            b.store_lds_b128(a, packed[p]);
-                        }
-                    });
-                    let rfj = unpack(b, Opnd::Val(packed[0]), Opnd::Val(packed[1]));
-                    for e in 0..8usize {
-                        coll[e] = Some(match coll[e] {
-                            None => b.pk_mul_f32(rfj[e], cpair[20]),
-                            Some(t) => b.pk_fma_f32(rfj[e], cpair[20 + j], t),
-                        });
-                        sr = b.pk_fma_f32(rfj[e], rfj[e], sr);
-                    }
-                    // the `fn` fragments of group `j` (the WMMAs of the chunk need all four groups): issued as the stream's registers die, their latency hides behind the remaining streams, the collapse and the LDS staging
-                    fa.extend(fn_issue_r(b, cg, 0, j as u32, j as u32 + 1));
-                }
-                (sr, sx, coll.map(|c| c.expect("four output streams")))
-            } else {
-                let hf: Vec<[ValueId; 8]> = (0..4).map(|h| unpack(b, ld[h], ld[5 + h])).collect();
-                let xf = unpack(b, ld[4], ld[9]);
-                let mut rf: Vec<[ValueId; 8]> = Vec::with_capacity(4);
-                for j in 0..4usize {
-                    let mut vals = [0; 8];
-                    for e in 0..8usize {
-                        let mut t = b.pk_mul_f32(xf[e], cpair[j]);
-                        for h in 0..4usize {
-                            t = b.pk_fma_f32(hf[h][e], cpair[4 + 4 * h + j], t);
-                        }
-                        vals[e] = t;
-                    }
-                    let packed = pack_rows(b, &vals);
-                    for p in 0..np {
-                        let (vo, im) = split_off(b, ho, (p as i32 * rpp * 8 * d + j as i32 * 2 * d) as i64);
-                        b.buffer_store_c(r_ho, Some(vo), 0i32, im, packed[p], MemTy::B128, false, cache);
-                        slot_w.push((packed[p], (j as i32 * 16 + p as i32 * rpp) * pitch));
-                    }
-                    rf.push(unpack(b, Opnd::Val(packed[0]), Opnd::Val(packed[1])));
-                }
-                // the collapse and the sums of squares (of the bf16-rounded values)
-                let (mut sr, mut sx) = match (sqn[0], sqn[1]) {
-                    (Opnd::Val(a), Opnd::Val(c)) => (a, c),
-                    _ => unreachable!("values"),
-                };
-                let mut coll = [0; 8];
-                for e in 0..8usize {
-                    let mut t = b.pk_mul_f32(rf[0][e], cpair[20]);
-                    for j in 1..4usize {
-                        t = b.pk_fma_f32(rf[j][e], cpair[20 + j], t);
-                    }
-                    coll[e] = t;
-                    for j in 0..4usize {
-                        sr = b.pk_fma_f32(rf[j][e], rf[j][e], sr);
-                    }
-                }
-                (sr, sx, coll)
+                b.pack2(l[0], l[1])
             };
-            let cpack = pack_rows(b, &coll);
-            let yf = unpack(b, Opnd::Val(cpack[0]), Opnd::Val(cpack[1]));
-            for &y in &yf {
-                sx = b.pk_fma_f32(y, y, sx);
-            }
-            // (a chunk past the slice was clamped to valid data: its sums must not count)
-        let (sr0, sx0) = match (sqn[0], sqn[1]) {
-            (Opnd::Val(a), Opnd::Val(c)) => (a, c),
-            _ => unreachable!("values"),
-        };
-        let keep = |b: &mut FnBuilder, new: ValueId, old: ValueId| -> ValueId {
-            let mut l = [0; 2];
-            for h in 0..2u8 {
-                let (n, o) = (b.frag2_lane(Opnd::Val(new), h), b.frag2_lane(Opnd::Val(old), h));
-                let (nf, of) = (b.bitcast_f32(n), b.bitcast_f32(o));
-                l[h as usize] = fsel(b, valid, nf, of);
-            }
-            b.pack2(l[0], l[1])
-        };
-        let (sr, sx) = (keep(b, sr, sr0), keep(b, sx, sx0));
-        sqn = vec![Opnd::Val(sr), Opnd::Val(sx)];
-            for p in 0..np {
-                let xa = b.bind_i32(ev(xlane) + p as i32 * rpp * xs + ev(cg) * (kc * 2));
-                let xp = b.bind_i32(ev(xpad) + p as i32 * rpp * xs);
-                let xa = sel_i32(b, valid, xa, xp);
-                // (a clamp the verifier proves: the address of a valid chunk / the row's padding is inside the tile whatever the wave and the trip count)
-                let xa = b.bind_i32(ev(xa).max(xb_base).min(xb_base + cfg.xb_bytes() as i32 - 16));
-                xb_w.push((cpack[p], xa));
+            for pp in 0..npairs {
+                let p0 = 2 * pp;
+                let ld_p = &ld[10 * pp..10 * pp + 10];
+                let cpair = &cpairs[pp];
+                let (sr0, sx0) = match (sqn[pp], sqn[npairs + pp]) {
+                    (Opnd::Val(a), Opnd::Val(c)) => (a, c),
+                    _ => unreachable!("values"),
+                };
+                let (sr, mut sx, coll): (ValueId, ValueId, [ValueId; 8]) = if cfg.lo {
+                    let xf = unpack(b, ld_p[4], ld_p[9]);
+                    let mut vals: Vec<[ValueId; 8]> = (0..4usize)
+                        .map(|j| {
+                            let mut v = [0; 8];
+                            for e in 0..8usize {
+                                v[e] = b.pk_mul_f32(xf[e], cpair[j]);
+                            }
+                            v
+                        })
+                        .collect();
+                    for h in 0..4usize {
+                        let hfh = unpack(b, ld_p[h], ld_p[5 + h]);
+                        for j in 0..4usize {
+                            for e in 0..8usize {
+                                vals[j][e] = b.pk_fma_f32(hfh[e], cpair[4 + 4 * h + j], vals[j][e]);
+                            }
+                        }
+                    }
+                    let mut sr = sr0;
+                    let mut coll: [Option<ValueId>; 8] = [None; 8];
+                    for j in 0..4usize {
+                        let packed = pack_rows(b, &vals[j]);
+                        for p in 0..2usize {
+                            let (vo, im) = split_off(b, ho, ((p0 + p) as i32 * rpp * 8 * d + j as i32 * 2 * d) as i64);
+                            b.buffer_store_c(r_ho, Some(vo), 0i32, im, packed[p], MemTy::B128, false, cache);
+                        }
+                        slot.mine(cx.wave).write(b, 0, |b| {
+                            for p in 0..2usize {
+                                let a = b.bind_i32(ev(sw) + (j as i32 * 16 + (p0 + p) as i32 * rpp) * pitch);
+                                b.store_lds_b128(a, packed[p]);
+                            }
+                        });
+                        let rfj = unpack(b, Opnd::Val(packed[0]), Opnd::Val(packed[1]));
+                        for e in 0..8usize {
+                            coll[e] = Some(match coll[e] {
+                                None => b.pk_mul_f32(rfj[e], cpair[20]),
+                                Some(t) => b.pk_fma_f32(rfj[e], cpair[20 + j], t),
+                            });
+                            sr = b.pk_fma_f32(rfj[e], rfj[e], sr);
+                        }
+                        if pp == 0 {
+                            fa.extend(fn_issue_r(b, cg, 0, j as u32, j as u32 + 1));
+                        }
+                    }
+                    (sr, sx0, coll.map(|c| c.expect("four output streams")))
+                } else {
+                    let hf: Vec<[ValueId; 8]> = (0..4).map(|h| unpack(b, ld_p[h], ld_p[5 + h])).collect();
+                    let xf = unpack(b, ld_p[4], ld_p[9]);
+                    let mut rf: Vec<[ValueId; 8]> = Vec::with_capacity(4);
+                    for j in 0..4usize {
+                        let mut vals = [0; 8];
+                        for e in 0..8usize {
+                            let mut t = b.pk_mul_f32(xf[e], cpair[j]);
+                            for h in 0..4usize {
+                                t = b.pk_fma_f32(hf[h][e], cpair[4 + 4 * h + j], t);
+                            }
+                            vals[e] = t;
+                        }
+                        let packed = pack_rows(b, &vals);
+                        for p in 0..2usize {
+                            let (vo, im) = split_off(b, ho, ((p0 + p) as i32 * rpp * 8 * d + j as i32 * 2 * d) as i64);
+                            let vo_out = if buf_in.is_some() && cfg.split > 1 && (p0 + p) > 0 {
+                                let has_rows = b.cmp(CmpPred::Gt, CmpTy::I32, rows_rem, Opnd::I32(((p0 + p) as i32) * rpp));
+                                let v_val = match vo { Opnd::Val(vv) => vv, _ => unreachable!() };
+                                Opnd::Val(sel_i32(b, has_rows, v_val, OOB_BIG))
+                            } else {
+                                vo
+                            };
+                            b.buffer_store_c(r_ho, Some(vo_out), 0i32, im, packed[p], MemTy::B128, false, cache);
+                            slot_w.push((packed[p], (j as i32 * 16 + (p0 + p) as i32 * rpp) * pitch));
+                        }
+                        rf.push(unpack(b, Opnd::Val(packed[0]), Opnd::Val(packed[1])));
+                    }
+                    let mut sr = sr0;
+                    let mut coll = [0; 8];
+                    for e in 0..8usize {
+                        let mut t = b.pk_mul_f32(rf[0][e], cpair[20]);
+                        for j in 1..4usize {
+                            t = b.pk_fma_f32(rf[j][e], cpair[20 + j], t);
+                        }
+                        coll[e] = t;
+                        for j in 0..4usize {
+                            sr = b.pk_fma_f32(rf[j][e], rf[j][e], sr);
+                        }
+                    }
+                    (sr, sx0, coll)
+                };
+                let cpack = pack_rows(b, &coll);
+                let yf = unpack(b, Opnd::Val(cpack[0]), Opnd::Val(cpack[1]));
+                for &y in &yf {
+                    sx = b.pk_fma_f32(y, y, sx);
+                }
+                let (sr, sx) = (keep(b, sr, sr0), keep(b, sx, sx0));
+                sqn[pp] = Opnd::Val(sr);
+                sqn[npairs + pp] = Opnd::Val(sx);
+                for p in 0..2usize {
+                    let xa = b.bind_i32(ev(xlane) + (p0 + p) as i32 * rpp * xs + ev(cg) * (kc * 2));
+                    let xp = b.bind_i32(ev(xpad) + (p0 + p) as i32 * rpp * xs);
+                    let xa = sel_i32(b, valid, xa, xp);
+                    let xa = b.bind_i32(ev(xa).max(xb_base).min(xb_base + cfg.xb_bytes() as i32 - 16));
+                    xb_w.push((cpack[p], xa));
+                }
             }
             slot.mine(cx.wave).write(b, 0, |b| {
                 for (f, off) in &slot_w {
@@ -521,35 +572,44 @@ pub fn mega_main_stage(b: &mut FnBuilder, cx: &WmmaCtx, cfg: &MegaCfg, coef: &Me
             });
             b.wait_lds(0);
             let (mut a0, mut a1) = (acc0, acc1);
+            let mut ld_nxt = None;
             if cfg.lo {
-                // the operand fragments of the output streams one at a time (the next stream's `ds_load`s run under this stream's WMMAs: 16 VGPRs instead of 32 live)
-                assert_eq!(kcb, 1, "the low-register form takes one K slice per chunk");
-                let rd = |b: &mut FnBuilder, j: i32| -> ValueId {
-                    slot.mine(cx.wave).read_back(b, 0, |b| {
-                        let a = b.bind_i32(ev(bw) + j * 16 * pitch);
-                        let a2 = b.bind_i32(ev(a) + 32);
-                        let lo = b.load_lds(a, MemTy::B128);
-                        let hi = b.load_lds(a2, MemTy::B128);
-                        b.frag_cat(&[Opnd::Val(lo), Opnd::Val(hi)])
-                    })
-                };
-                let mut cur = rd(b, 0);
-                for j in 0..4usize {
-                    let nxt = (j < 3).then(|| rd(b, j as i32 + 1));
-                    let t0 = b.wmma(WmmaKind::Bf16_16x16x32, fa[3 * j], cur, Some(a0));
-                    a0 = Opnd::Val(b.wmma(WmmaKind::Bf16_16x16x32, fa[3 * j + 1], cur, Some(Opnd::Val(t0))));
-                    a1 = Opnd::Val(b.wmma(WmmaKind::Bf16_16x16x32, fa[3 * j + 2], cur, Some(a1)));
-                    if let Some(n) = nxt {
-                        cur = n;
+                for c in 0..kcb {
+                    if c > 0 {
+                        fa = fn_issue(b, cg, c);
+                    }
+                    if c == kcb - 1 {
+                        ld_nxt = next_in.map(|(r_hi, r_sb, cg_next)| load_in_buf(b, r_hi, r_sb, cg_next));
+                    }
+                    let rd = |b: &mut FnBuilder, j: i32| -> ValueId {
+                        slot.mine(cx.wave).read_back(b, 0, |b| {
+                            let a = b.bind_i32(ev(bw) + j * 16 * pitch + c * 64);
+                            let a2 = b.bind_i32(ev(a) + 32);
+                            let lo = b.load_lds(a, MemTy::B128);
+                            let hi = b.load_lds(a2, MemTy::B128);
+                            b.frag_cat(&[Opnd::Val(lo), Opnd::Val(hi)])
+                        })
+                    };
+                    let mut cur = rd(b, 0);
+                    for j in 0..4usize {
+                        let nxt = (j < 3).then(|| rd(b, j as i32 + 1));
+                        let t0 = b.wmma(WmmaKind::Bf16_16x16x32, fa[3 * j], cur, Some(a0));
+                        a0 = Opnd::Val(b.wmma(WmmaKind::Bf16_16x16x32, fa[3 * j + 1], cur, Some(Opnd::Val(t0))));
+                        a1 = Opnd::Val(b.wmma(WmmaKind::Bf16_16x16x32, fa[3 * j + 2], cur, Some(a1)));
+                        if let Some(n) = nxt {
+                            cur = n;
+                        }
                     }
                 }
-                // (every read of the slot is complete before the exchange stage overlays it: the verifier's rule, the data are long consumed)
                 b.wait_lds(0);
-                return (a0, a1, sqn);
+                return (a0, a1, sqn, ld_nxt);
             }
             for c in 0..kcb {
                 if c > 0 {
                     fa = fn_issue(b, cg, c);
+                }
+                if c == kcb - 1 {
+                    ld_nxt = next_in.map(|(r_hi, r_sb, cg_next)| load_in_buf(b, r_hi, r_sb, cg_next));
                 }
                 let bs: Vec<ValueId> = slot.mine(cx.wave).read_back(b, 0, |b| {
                     let mut v = Vec::with_capacity(4);
@@ -569,17 +629,26 @@ pub fn mega_main_stage(b: &mut FnBuilder, cx: &WmmaCtx, cfg: &MegaCfg, coef: &Me
                     a1 = Opnd::Val(b.wmma(WmmaKind::Bf16_16x16x32, fa[3 * j + 2], bs[j], Some(a1)));
                 }
             }
+            (a0, a1, sqn, ld_nxt)
+        };
+        let step = |b: &mut FnBuilder, cg: ValueId, ld: &[Opnd], acc0: Opnd, acc1: Opnd, sq: &[Opnd]| -> (Opnd, Opnd, Vec<Opnd>) {
+            let (a0, a1, sqn, _) = step_ex(b, cg, ld, acc0, acc1, sq, None);
             (a0, a1, sqn)
         };
         let zero = b.c_f32(0.0);
         let zacc = b.frag_cat(&[Opnd::I32(0); 8]);
-        let grp = cfg.grp() as i32;
+        let grp = if buf_in.is_some() {
+            if cfg.split == 1 && (nch % 16 == 0) { 2 } else { 1 }
+        } else {
+            cfg.grp() as i32
+        };
+        let gsh = grp.trailing_zeros() as i32;
         // chunk of iteration `it` of this wave: `grp` consecutive chunks per wave, the waves interleaved by groups
         let cg_of = |b: &mut FnBuilder, it: ValueId| -> ValueId {
             if grp == 1 {
                 b.bind_i32(ev(cx.wave) + ev(it) * 8)
             } else {
-                b.bind_i32(ev(cx.wave) * grp + (ev(it).lshr(2)) * (8 * grp) + (ev(it) & (grp - 1)))
+                b.bind_i32(ev(cx.wave) * grp + (ev(it).lshr(gsh)) * (8 * grp) + (ev(it) & (grp - 1)))
             }
         };
         let cg_const = |b: &mut FnBuilder, i: i32| -> ValueId {
@@ -587,47 +656,199 @@ pub fn mega_main_stage(b: &mut FnBuilder, cx: &WmmaCtx, cfg: &MegaCfg, coef: &Me
             cg_of(b, c)
         };
         let zp = b.frag2_dup(zero);
-        // the ring: slot 0 / 1 hold the chunks `i` / `i + 1`; a slot is read into registers, refilled with the chunk two ahead, then computed on
-        let nslots = cfg.ring_slots() as usize;
-        let c0 = cg_const(b, 0);
-        async_issue(b, c0, 0);
-        if iters > 1 && nslots == 2 {
-            let c1 = cg_const(b, 1);
-            async_issue(b, c1, 1);
-        }
-        let unrolled_tail = |b: &mut FnBuilder, first_it: i32, mut a0: Opnd, mut a1: Opnd, mut sq: Vec<Opnd>, it_val: Option<ValueId>| -> (Opnd, Opnd, Vec<Opnd>) {
-            // the last two chunks of the slice (iterations `first_it`, `first_it + 1`): no refill
-            let n = iters as i32 - first_it;
-            for u in 0..n {
-                let cg = match it_val {
-                    Some(mi) => {
-                        let it = b.bind_i32(ev(mi) * 2 + u);
-                        cg_of(b, it)
+        let (acc0, acc1, sq): (ValueId, ValueId, Vec<ValueId>) = if let Some((r_hi, r_sb)) = buf_in {
+            let v = |o: Opnd| match o {
+                Opnd::Val(v) => v,
+                _ => unreachable!("a value"),
+            };
+            let c0 = cg_const(b, 0);
+            if iters <= 1 {
+                let has_hi4 = b.cmp(CmpPred::Gt, CmpTy::I32, rows_rem, Opnd::I32(4));
+                let has_hi8 = b.cmp(CmpPred::Gt, CmpTy::I32, rows_rem, Opnd::I32(8));
+                let sq0 = vec![Opnd::Val(zp); 2 * npairs];
+                if cfg.split > 1 && np == 4 && !cfg.lo {
+                    // `S` (`T <= 8`, `split = 32`, `iters == 1`): guard `p = 1` (`rows 4..7`) and `p = 2, 3` (`rows 8..15`) HBM loads!
+                    let z4 = b.frag_cat(&[Opnd::I32(0); 4]);
+                    let v_vars = b.declare_vars(&vec![(DType::Frag4, Opnd::Val(z4)); 20]);
+                    let valid = b.cmp(CmpPred::Lt, CmpTy::I32, c0, nch);
+                    let ho_raw = b.bind_i32(ev(hbase) + ev(c0) * (kc * 2));
+                    let so_raw = b.bind_i32(ev(sbase) + ev(c0) * (kc * 2));
+                    let ho0 = sel_i32(b, valid, ho_raw, OOB_BIG);
+                    let so0 = sel_i32(b, valid, so_raw, OOB_BIG);
+                    for st in 0..5i32 {
+                        let w = if st < 4 {
+                            let (vo, im) = split_off(b, ho0, (st * 2 * d) as i64);
+                            b.buffer_load_c(r_hi, Some(vo), 0i32, im, MemTy::B128, ld_pol)
+                        } else {
+                            let (vo, im) = split_off(b, so0, 0);
+                            b.buffer_load_c(r_sb, Some(vo), 0i32, im, MemTy::B128, ld_pol)
+                        };
+                        b.set_var(v_vars[st as usize], Opnd::Val(w));
                     }
-                    None => cg_const(b, first_it + u),
-                };
-                // two slots: one slot still in flight after this one, unless it is the last; one slot: the chunk's own copies only
-                b.wait_tensor(if nslots == 2 && u + 1 < n { 2 } else { 0 });
-                let ld = read_in(b, (u as usize) % nslots);
-                if nslots == 1 && u + 1 < n {
-                    // the single slot is free again: the next chunk's loads run under this chunk's compute
-                    let cn = match it_val {
-                        Some(mi) => {
-                            let itn = b.bind_i32(ev(mi) * 2 + u + 1);
-                            cg_of(b, itn)
+                    b.begin_if(has_hi4);
+                    for st in 0..5i32 {
+                        let w = if st < 4 {
+                            let (vo, im) = split_off(b, ho0, (rpp * 8 * d + st * 2 * d) as i64);
+                            b.buffer_load_c(r_hi, Some(vo), 0i32, im, MemTy::B128, ld_pol)
+                        } else {
+                            let (vo, im) = split_off(b, so0, (rpp * 2 * d) as i64);
+                            b.buffer_load_c(r_sb, Some(vo), 0i32, im, MemTy::B128, ld_pol)
+                        };
+                        b.set_var(v_vars[(5 + st) as usize], Opnd::Val(w));
+                    }
+                    b.end_if();
+                    b.begin_if(has_hi8);
+                    for p in 2..4i32 {
+                        for st in 0..5i32 {
+                            let w = if st < 4 {
+                                let (vo, im) = split_off(b, ho0, (p * rpp * 8 * d + st * 2 * d) as i64);
+                                b.buffer_load_c(r_hi, Some(vo), 0i32, im, MemTy::B128, ld_pol)
+                            } else {
+                                let (vo, im) = split_off(b, so0, (p * rpp * 2 * d) as i64);
+                                b.buffer_load_c(r_sb, Some(vo), 0i32, im, MemTy::B128, ld_pol)
+                            };
+                            b.set_var(v_vars[(p * 5 + st) as usize], Opnd::Val(w));
                         }
-                        None => cg_const(b, first_it + u + 1),
-                    };
-                    async_issue(b, cn, 0);
+                    }
+                    b.end_if();
+                    let ld_fast: Vec<Opnd> = (0..20).map(|k| Opnd::Val(b.let_(Op::FragCat { parts: vec![Opnd::Var(v_vars[k])], dwords: 4 }))).collect();
+                    let (a0, a1, sq) = step(b, c0, &ld_fast, Opnd::Val(zacc), Opnd::Val(zacc), &sq0);
+                    (v(a0), v(a1), sq.into_iter().map(v).collect())
+                } else {
+                    let ld0 = load_in_buf(b, r_hi, r_sb, c0);
+                    let (a0, a1, sq) = step(b, c0, &ld0, Opnd::Val(zacc), Opnd::Val(zacc), &sq0);
+                    (v(a0), v(a1), sq.into_iter().map(v).collect())
                 }
-                let (n0, n1, ns) = step(b, cg, &ld, a0, a1, &sq);
-                a0 = n0;
-                a1 = n1;
-                sq = ns;
+            } else {
+                let ld0 = load_in_buf(b, r_hi, r_sb, c0);
+                let ns_vars = 2 * npairs;
+                let ld_base = 3 + ns_vars;
+                let mut inits: Vec<(DType, Opnd)> = vec![(DType::I32, Opnd::I32(0))];
+                inits.push((WmmaKind::Bf16_16x16x32.acc_ty(), Opnd::Val(zacc)));
+                inits.push((WmmaKind::Bf16_16x16x32.acc_ty(), Opnd::Val(zacc)));
+                inits.extend((0..ns_vars).map(|_| (DType::Frag2, Opnd::Val(zp))));
+                for &x in &ld0 {
+                    inits.push((DType::Frag4, x));
+                }
+                let vars = b.loop_(&inits, |b, vv| {
+                    let done = b.let_(Op::CmpGeI32(Opnd::Var(vv[0]), Opnd::I32((iters - 1) as i32)));
+                    b.break_if(done);
+                    b.assume_trusted(Opnd::Var(vv[0]), Ext::c(0), Ext::c((iters - 1) as i64), "the chunk counter runs 0 .. iters - 2 inside the prefetched loop");
+                    let it = b.let_(Op::AddI32(Opnd::Var(vv[0]), Opnd::I32(0)));
+                    let it_next = b.let_(Op::AddI32(Opnd::Val(it), Opnd::I32(1)));
+                    let cg = cg_of(b, it);
+                    let cg_next = cg_of(b, it_next);
+                    let ld_cur: Vec<Opnd> = (0..5 * np).map(|k| Opnd::Val(b.let_(Op::FragCat { parts: vec![Opnd::Var(vv[ld_base + k])], dwords: 4 }))).collect();
+                    let a0 = Opnd::Var(vv[1]);
+                    let a1 = Opnd::Var(vv[2]);
+                    let sq_in: Vec<Opnd> = (0..ns_vars).map(|k| Opnd::Val(b.let_(Op::FragCat { parts: vec![Opnd::Var(vv[3 + k])], dwords: 2 }))).collect();
+                    let (n0, n1, ns, ld_next) = step_ex(b, cg, &ld_cur, a0, a1, &sq_in, Some((r_hi, r_sb, cg_next)));
+                    let ld_next = ld_next.expect("prefetched next chunk");
+                    b.set_var(vv[1], n0);
+                    b.set_var(vv[2], n1);
+                    for (k, o) in ns.into_iter().enumerate() {
+                        b.set_var(vv[3 + k], o);
+                    }
+                    for (k, o) in ld_next.into_iter().enumerate() {
+                        b.set_var(vv[ld_base + k], o);
+                    }
+                    b.set_var(vv[0], Opnd::Val(it_next));
+                    vv.to_vec()
+                });
+                let c_last = cg_const(b, (iters - 1) as i32);
+                let ld_last: Vec<Opnd> = (0..5 * np).map(|k| Opnd::Val(b.let_(Op::FragCat { parts: vec![Opnd::Var(vars[ld_base + k])], dwords: 4 }))).collect();
+                let a0 = b.let_(Op::FragCat { parts: vec![Opnd::Var(vars[1])], dwords: 8 });
+                let a1 = b.let_(Op::FragCat { parts: vec![Opnd::Var(vars[2])], dwords: 8 });
+                let sq_in: Vec<Opnd> = (0..ns_vars).map(|k| Opnd::Val(b.let_(Op::FragCat { parts: vec![Opnd::Var(vars[3 + k])], dwords: 2 }))).collect();
+                let (a0, a1, sq) = step(b, c_last, &ld_last, Opnd::Val(a0), Opnd::Val(a1), &sq_in);
+                (v(a0), v(a1), sq.into_iter().map(v).collect())
             }
-            (a0, a1, sq)
-        };
-        let (acc0, acc1, sq): (ValueId, ValueId, Vec<ValueId>) = {
+        } else {
+            let ins = ins.as_ref().expect("TDM ring slots");
+            let in_lane: Vec<ValueId> = (0..2).map(|k| b.bind_i32(ins[k].mine(cx.wave).base() + ev(arow) * 320 + ev(acol) * 2)).collect();
+            let in_sub: Vec<ValueId> = (0..2).map(|k| b.bind_i32(ins[k].mine(cx.wave).base() + ev(arow) * 80 + ev(acol) * 2)).collect();
+            let in_wave: Vec<ValueId> = (0..2).map(|k| b.bind_i32(ins[k].mine(cx.wave).base())).collect();
+            let async_issue = |b: &mut FnBuilder, cg: ValueId, k: usize| {
+                let cgc = b.bind_i32(ev(cg).min(nch - 1));
+                let cols = {
+                    let v = b.bind_i32(ev(cx.split_id) * hp + ev(cgc) * kc);
+                    b.read_first_lane(v)
+                };
+                let cols_rem = {
+                    let v = b.bind_i32(hp - ev(cgc) * kc);
+                    b.read_first_lane(v)
+                };
+                ins[k].mine(cx.wave).write(b, 0, |b| {
+                    for st in 0..2i32 {
+                        let (base, offv, stride, rows, rem, lds_off) = if st == 0 {
+                            (p_h, b.bind_i32((ev(cx.tile) * (16 * 4 * d) + ev(cols)) * 2), d, 64u16, rows4_rem, 0)
+                        } else {
+                            (p_sub, b.bind_i32((ev(cx.tile) * (16 * d) + ev(cols)) * 2), d, 16u16, rows_rem, 64 * 80)
+                        };
+                        let off = b.read_first_lane(offv);
+                        let tt = TensorTile { data_size: 2, tensor_dim: [Opnd::Val(cols_rem), Opnd::Val(rem)], stride0: Opnd::I32(stride), tile: [kc as u16, rows], pad: Some((kc as u16 / 2, 4)), wg_mask: 0 };
+                        let ldsv = b.bind_i32(ev(in_wave[k]) + lds_off);
+                        let lds = b.read_first_lane(ldsv);
+                        let (g0, g1) = b.tensor_desc_2d(&tt, Opnd::Val(base), Opnd::Val(off), Opnd::Val(lds));
+                        let mut tcp = TdmCpol::default();
+                        if nt_in {
+                            tcp.th = 1;
+                        }
+                        b.tensor_load_to_lds(Opnd::Val(g0), Opnd::Val(g1), None, tcp);
+                    }
+                });
+            };
+            let read_in = |b: &mut FnBuilder, k: usize| -> Vec<Opnd> {
+                let v: Vec<ValueId> = ins[k].mine(cx.wave).read_back(b, 0, |b| {
+                    let mut v = Vec::with_capacity(5 * np);
+                    for p in 0..np as i32 {
+                        for st in 0..5i32 {
+                            let a = if st < 4 { b.bind_i32(ev(in_lane[k]) + (p * rpp * 4 + st) * 80) } else { b.bind_i32(ev(in_sub[k]) + (64 + p * rpp) * 80) };
+                            v.push(b.load_lds(a, MemTy::B128));
+                        }
+                    }
+                    b.wait_lds(0);
+                    v
+                });
+                v.into_iter().map(Opnd::Val).collect()
+            };
+            // the ring: slot 0 / 1 hold the chunks `i` / `i + 1`; a slot is read into registers, refilled with the chunk two ahead, then computed on
+            let nslots = cfg.ring_slots() as usize;
+            let c0 = cg_const(b, 0);
+            async_issue(b, c0, 0);
+            if iters > 1 && nslots == 2 {
+                let c1 = cg_const(b, 1);
+                async_issue(b, c1, 1);
+            }
+            let unrolled_tail = |b: &mut FnBuilder, first_it: i32, mut a0: Opnd, mut a1: Opnd, mut sq: Vec<Opnd>, it_val: Option<ValueId>| -> (Opnd, Opnd, Vec<Opnd>) {
+                let n = iters as i32 - first_it;
+                for u in 0..n {
+                    let cg = match it_val {
+                        Some(mi) => {
+                            let it = b.bind_i32(ev(mi) * 2 + u);
+                            cg_of(b, it)
+                        }
+                        None => cg_const(b, first_it + u),
+                    };
+                    b.wait_tensor(if nslots == 2 && u + 1 < n { 2 } else { 0 });
+                    let ld = read_in(b, (u as usize) % nslots);
+                    if nslots == 1 && u + 1 < n {
+                        let cn = match it_val {
+                            Some(mi) => {
+                                let itn = b.bind_i32(ev(mi) * 2 + u + 1);
+                                cg_of(b, itn)
+                            }
+                            None => cg_const(b, first_it + u + 1),
+                        };
+                        async_issue(b, cn, 0);
+                    }
+                    let (n0, n1, ns) = step(b, cg, &ld, a0, a1, &sq);
+                    a0 = n0;
+                    a1 = n1;
+                    sq = ns;
+                }
+                (a0, a1, sq)
+            };
             let v = |o: Opnd| match o {
                 Opnd::Val(v) => v,
                 _ => unreachable!("a value"),
@@ -654,7 +875,6 @@ pub fn mega_main_stage(b: &mut FnBuilder, cx: &WmmaCtx, cfg: &MegaCfg, coef: &Me
                         let cg = cg_of(b, it);
                         let itn = b.bind_i32(ev(it) + nslots as i32);
                         let cn = cg_of(b, itn);
-                        // two slots: the other slot's copies may stay in flight; one slot: wait for this chunk's own
                         b.wait_tensor(if nslots == 2 { 2 } else { 0 });
                         let ld = read_in(b, u % nslots);
                         async_issue(b, cn, u % nslots);
@@ -707,13 +927,18 @@ pub fn mega_main_stage(b: &mut FnBuilder, cx: &WmmaCtx, cfg: &MegaCfg, coef: &Me
     vals.extend(acc.sq.iter().copied());
     let sv = wm_sv("mega_acc", vals, 256);
     let live_in = vec![wm_sv("mega_coef", coef.frags.clone(), 128)];
-    let inst = StageInst::new("reduce.mega_main_g1250", Prim::A, "mega.main", contract(live_in, Vec::new()), u).param("d", cfg.d).param("split", cfg.split).param("kc", cfg.kc()).handover(move |_b| (vec![sv.clone()], Vec::new()));
+    let inst = StageInst::new("reduce.mega_main_g1250", Prim::A, "mega.main", contract(live_in, Vec::new()), u).param("d", cfg.d).param("split", cfg.split).param("kc", kc_u).handover(move |_b| (vec![sv.clone()], Vec::new()));
     (inst, acc)
 }
 
 /// `mega_reduce_stage` (R): the accumulators and sums of squares of the 8 waves through `red`, summed per `(token, slot)` into `dst` (`[16][32]` f32: the 24 projections, `sum h_out^2` at 24, `sum x^2` at 25, zeros).
 pub fn mega_reduce_stage(b: &mut FnBuilder, cx: &WmmaCtx, cfg: &MegaCfg, acc: &MegaAcc, red: &Shared, dst: &Shared) -> StageInst<'static> {
-    let (cx, cfg) = (*cx, *cfg);
+    mega_reduce_stage_kc(b, cx, cfg, cfg.kc(), acc, red, dst)
+}
+
+/// [`mega_reduce_stage`] with an explicit column chunk width `kc` (`32` or `64`).
+pub fn mega_reduce_stage_kc(b: &mut FnBuilder, cx: &WmmaCtx, cfg: &MegaCfg, kc: u32, acc: &MegaAcc, red: &Shared, dst: &Shared) -> StageInst<'static> {
+    let (cx, _cfg) = (*cx, *cfg);
     let acc = acc.clone();
     let (red_base, dst_base) = (red.base as i32, dst.base as i32);
     let mut vals = vec![acc.acc0, acc.acc1];
@@ -724,7 +949,9 @@ pub fn mega_reduce_stage(b: &mut FnBuilder, cx: &WmmaCtx, cfg: &MegaCfg, acc: &M
         // (`RED` overlays the waves' operand slots: every wave is done with its slot before any wave writes)
         b.barrier();
         let slot = SlotIdx::new(0, 0);
-        let (lr, rpp, np) = (cfg.lr() as i32, cfg.rpp() as i32, cfg.passes());
+        let lr = (kc / 8) as i32;
+        let rpp = 32 / lr;
+        let np = (16 / rpp) as usize;
         let lrl = lr.trailing_zeros() as i32;
         let arow = b.bind_i32(ev(cx.lane.lane).lshr(lrl));
         let wa = b.bind_i32(ev(cx.wave) * (16 * MG_RED_ROW) + ev(cx.tok) * MG_RED_ROW + red_base);
@@ -815,6 +1042,11 @@ fn dpp_op(b: &mut FnBuilder, op: DppAluOp, ctrl: DppCtrl, x: ValueId) -> ValueId
 /// (stored by the CTA whose split id is `token % split`). All cross-lane work is DPP.
 #[allow(clippy::too_many_arguments)]
 pub fn mega_gates_stage(b: &mut FnBuilder, cx: &WmmaCtx, cfg: &MegaCfg, tot: &Shared, gc: &MegaGateConst, r_np: ValueId, r_po: ValueId, r_co: ValueId, rms_eps: ValueId, pre_eps: ValueId, sink_eps: ValueId, post_mult: ValueId) -> StageInst<'static> {
+    mega_gates_stage_ex(b, cx, cfg, tot, gc, r_np, r_po, r_co, rms_eps, pre_eps, sink_eps, post_mult, false)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn mega_gates_stage_ex(b: &mut FnBuilder, cx: &WmmaCtx, cfg: &MegaCfg, tot: &Shared, gc: &MegaGateConst, r_np: ValueId, r_po: ValueId, r_co: ValueId, rms_eps: ValueId, pre_eps: ValueId, sink_eps: ValueId, post_mult: ValueId, skip_dead_gates: bool) -> StageInst<'static> {
     let (cx, cfg) = (*cx, *cfg);
     let tot_base = tot.base as i32;
     let gcv = gc.vals.clone();
@@ -838,6 +1070,17 @@ pub fn mega_gates_stage(b: &mut FnBuilder, cx: &WmmaCtx, cfg: &MegaCfg, tot: &Sh
             b.wait_lds(0);
             v
         });
+        let tg = b.bind_i32(ev(cx.tile) * 16 + ev(t));
+        let tmod = b.bind_i32(ev(t) & (cfg.split as i32 - 1));
+        let owned = b.cmp(CmpPred::Eq, CmpTy::I32, tmod, cx.split_id);
+        let guard_gates = skip_dead_gates && cfg.split > 1;
+        if guard_gates {
+            let m_i = b.bind_i32(ev(cx.m));
+            let tg_eff = sel_i32(b, owned, tg, m_i);
+            let lane_ok = b.cmp(CmpPred::Lt, CmpTy::I32, tg_eff, m_i);
+            let wave_ok = b.any_lane(lane_ok);
+            b.begin_if(wave_ok);
+        }
         for (i, x) in ld.into_iter().enumerate() {
             let f = b.bitcast_f32(x);
             sums[i % 4] = Some(match sums[i % 4] {
@@ -902,9 +1145,6 @@ pub fn mega_gates_stage(b: &mut FnBuilder, cx: &WmmaCtx, cfg: &MegaCfg, tot: &Sh
             c = b.mul_f32(c, r);
             c = col_norm(b, c);
         }
-        let tg = b.bind_i32(ev(cx.tile) * 16 + ev(t));
-        let tmod = b.bind_i32(ev(t) & (cfg.split as i32 - 1));
-        let owned = b.cmp(CmpPred::Eq, CmpTy::I32, tmod, cx.split_id);
         let lt4 = b.cmp(CmpPred::Lt, CmpTy::I32, e, 4);
         let oc = b.bind_i32((ev(tg) * 16 + ev(e)) * 4);
         let oc = sel_i32(b, owned, oc, OOB);
@@ -914,6 +1154,9 @@ pub fn mega_gates_stage(b: &mut FnBuilder, cx: &WmmaCtx, cfg: &MegaCfg, tot: &Sh
         let op = sel_i32(b, lt4, op, OOB);
         b.buffer_store_f32(r_np, op, 0i32, 0, pre);
         b.buffer_store_f32(r_po, op, 0i32, 0, post);
+        if guard_gates {
+            b.end_if();
+        }
     });
     StageInst::new("map.mega_gates_g1250", Prim::E, "mega.gates", contract(vec![wm_sv("mega_gate_const", gc.vals.clone(), 32)], Vec::new()), u).param("sinkhorn_repeat", MG_SINKHORN_REPEAT).param("cross_lane", "dpp")
 }
@@ -922,9 +1165,27 @@ pub fn mega_gates_stage(b: &mut FnBuilder, cx: &WmmaCtx, cfg: &MegaCfg, tot: &Sh
 /// `quant` the group32 E8M0 / FP8 codes of the rounded values.
 #[allow(clippy::too_many_arguments)]
 pub fn mega_norm_stage(b: &mut FnBuilder, cx: &WmmaCtx, cfg: &MegaCfg, xb: &Shared, tot: &Shared, r_g: ValueId, r_norm: ValueId, quant: Option<(ValueId, ValueId)>, norm_eps: ValueId) -> StageInst<'static> {
+    mega_norm_stage_ex(b, cx, cfg, xb, tot, r_g, r_norm, quant, norm_eps, false)
+}
+
+/// [`mega_norm_stage`] with optional coalesced `16 B` `quant_out` + `4 B` natural `quant_scale` + streaming `r_norm` writes (`fast_out`).
+#[allow(clippy::too_many_arguments)]
+pub fn mega_norm_stage_ex(
+    b: &mut FnBuilder,
+    cx: &WmmaCtx,
+    cfg: &MegaCfg,
+    xb: &Shared,
+    tot: &Shared,
+    r_g: ValueId,
+    r_norm: ValueId,
+    quant: Option<(ValueId, ValueId)>,
+    norm_eps: ValueId,
+    fast_out: bool,
+) -> StageInst<'static> {
     let (cx, cfg) = (*cx, *cfg);
     let (xb_base, tot_base) = (xb.base as i32, tot.base as i32);
     let (xb, tot) = (xb.clone(), tot.clone());
+    let norm_pol = if fast_out && cfg.split == 1 { CachePolicy::NT } else { CachePolicy::NONE };
     let mut u = Units::new();
     u.capture(b, "mgnorm", |b| {
         let slot = SlotIdx::new(0, 0);
@@ -959,17 +1220,21 @@ pub fn mega_norm_stage(b: &mut FnBuilder, cx: &WmmaCtx, cfg: &MegaCfg, xb: &Shar
             })
             .collect();
         let lane = cx.lane.lane;
+        let lane2 = b.bind_i32(ev(lane) & 1);
+        let even_lane = b.cmp(CmpPred::Eq, CmpTy::I32, lane2, 0);
+        let lane_even = b.bind_i32((ev(lane).lshr(1)) << 1);
         let lane4 = b.bind_i32(ev(lane) & 3);
         let l4z = b.cmp(CmpPred::Eq, CmpTy::I32, lane4, 0);
+        let lane16 = b.bind_i32(ev(lane) & 15);
+        let l16z = b.cmp(CmpPred::Eq, CmpTy::I32, lane16, 0);
+        let lane_h16 = b.bind_i32((ev(lane).lshr(4)) << 4);
         let qmx = mx::MxDtype::Fp8E4m3;
         let gmin = b.c_f32(1e-10);
-        // batches of `BATCH` vector steps: all the gamma loads and LDS reads of a batch are issued before the first use (one wait), the stores follow
-        const BATCH: usize = 4;
-        for batch in (0..nvi).step_by(BATCH) {
-            let steps: Vec<i32> = (batch..(batch + BATCH).min(nvi)).map(|i| i as i32).collect();
+        // batches of `batch_sz` vector steps: all the gamma loads and LDS reads of a batch are issued before the first use (one wait), the stores follow
+        let emit_batch = |b: &mut FnBuilder, steps: &[ValueId]| {
             let mut st = Vec::new();
-            for &i in &steps {
-                let v = b.bind_i32(ev(lane) + 32 * i);
+            for &iv in steps {
+                let v = b.bind_i32(ev(lane) + ev(iv) * 32);
                 let vvalid = b.cmp(CmpPred::Lt, CmpTy::I32, v, vecs);
                 let goff = b.bind_i32(ev(cx.split_id) * hp + ev(v) * 8);
                 let go = b.bind_i32(ev(goff) * 2);
@@ -982,13 +1247,19 @@ pub fn mega_norm_stage(b: &mut FnBuilder, cx: &WmmaCtx, cfg: &MegaCfg, xb: &Shar
                     let at = b.bind_i32(ev(at).max(xb_base).min(xb_base + cfg.xb_bytes() as i32 - 16));
                     xs_v.push(xb.at(&slot).read(b, |b| b.load_lds(at, MemTy::B128)));
                 }
-                st.push((v, vvalid, goff, w, xs_v));
+                st.push((iv, v, vvalid, goff, w, xs_v));
             }
             b.wait_lds(0);
-            for (v, vvalid, goff, w, xs_v) in st {
+            for (iv, v, vvalid, goff, w, xs_v) in st {
                 let wf = bf16x8_to_f32(b, w);
                 for rk in 0..2usize {
                     let r = b.bind_i32(ev(cx.wave) + 8 * rk as i32);
+                    let tg = b.bind_i32(ev(cx.tile) * 16 + ev(r));
+                    let skip_dead_rk = fast_out && cfg.split > 1;
+                    if skip_dead_rk {
+                        let row_ok = b.cmp(CmpPred::Lt, CmpTy::I32, tg, cx.m);
+                        b.begin_if(row_ok);
+                    }
                     let xf = bf16x8_to_f32(b, xs_v[rk]);
                     let mut y = [0; 8];
                     for e in 0..8usize {
@@ -996,29 +1267,106 @@ pub fn mega_norm_stage(b: &mut FnBuilder, cx: &WmmaCtx, cfg: &MegaCfg, xb: &Shar
                         y[e] = b.mul_f32(t, wf[e]);
                     }
                     let packed = pack_bf16x8(b, &y);
-                    let tg = b.bind_i32(ev(cx.tile) * 16 + ev(r));
                     let nb = b.bind_i32((ev(tg) * d + ev(goff)) * 2);
                     let nb = sel_i32(b, vvalid, nb, OOB_BIG);
-                    b.buffer_store_c(r_norm, Some(Opnd::Val(nb)), 0i32, 0, packed, MemTy::B128, false, CachePolicy::NONE);
+                    b.buffer_store_c(r_norm, Some(Opnd::Val(nb)), 0i32, 0, packed, MemTy::B128, false, norm_pol);
                     if let Some((r_q, r_qs)) = quant {
-                        let yb = bf16x8_to_f32(b, packed);
-                        let amax = mx::amax_tree_f32(b, &yb);
+                        let amax_raw = mx::amax_tree_f32(b, &y);
+                        let amax_pk = b.cvt_pk_bf16_f32(amax_raw, amax_raw);
+                        let amax_hi = b.let_(Op::ShlI32(Opnd::Val(amax_pk), Opnd::I32(16)));
+                        let amax = b.bitcast_f32(amax_hi);
                         let a1 = dpp_op(b, DppAluOp::MaxF32, DppCtrl::QuadPerm([1, 0, 3, 2]), amax);
                         let a2 = dpp_op(b, DppAluOp::MaxF32, DppCtrl::QuadPerm([2, 3, 0, 1]), a1);
                         let a3 = b.max_f32(a2, gmin);
                         let (fwd, e8) = mx::e8m0_from_amax(b, a3, qmx, mx::MxRoundMode::RoundUp);
                         let dw: Vec<ValueId> = (0..4u8).map(|k| b.frag4_lane(Opnd::Val(packed), k)).collect();
                         let codes = b.cvt_scale_pk8_fp8_bf16(&dw, fwd);
-                        let qb = b.bind_i32(ev(tg) * d + ev(goff));
-                        let qb = sel_i32(b, vvalid, qb, OOB_BIG);
-                        b.buffer_store_c(r_q, Some(Opnd::Val(qb)), 0i32, 0, codes, MemTy::B64, false, CachePolicy::NONE);
-                        let ks = b.bind_i32(ev(cx.split_id) * (hp / 32) + ev(v).lshr(2));
-                        let so = mx::scale_offset(b, if cfg.preshuf { mx::ScaleLayout::AiterPreshuffle } else { mx::ScaleLayout::Natural }, tg, ks, (cfg.d / 32) as u32);
-                        let so = sel_i32(b, vvalid, so, OOB);
-                        let so = sel_i32(b, l4z, so, OOB);
-                        b.buffer_store_c(r_qs, Some(Opnd::Val(so)), 0i32, 0, e8, MemTy::U8, false, CachePolicy::NONE);
+                        if fast_out {
+                            let f0 = b.frag2_lane(Opnd::Val(codes), 0);
+                            let f1 = b.frag2_lane(Opnd::Val(codes), 1);
+                            let c0 = b.bitcast_i32(f0);
+                            let c1 = b.bitcast_i32(f1);
+                            let n0 = b.let_(Op::Dpp {
+                                x: Opnd::Val(c0),
+                                old: Opnd::I32(0),
+                                dpp: Dpp { ctrl: DppCtrl::QuadPerm([1, 0, 3, 2]), row_mask: 0xf, bank_mask: 0xf, bound_zero: true },
+                            });
+                            let n1 = b.let_(Op::Dpp {
+                                x: Opnd::Val(c1),
+                                old: Opnd::I32(0),
+                                dpp: Dpp { ctrl: DppCtrl::QuadPerm([1, 0, 3, 2]), row_mask: 0xf, bank_mask: 0xf, bound_zero: true },
+                            });
+                            let qpair = b.frag4(c0, c1, n0, n1);
+                            let ve = b.bind_i32(ev(lane_even) + ev(iv) * 32);
+                            let ve_clamped = b.bind_i32(ev(ve).min(vecs - 2));
+                            let goff_e = b.bind_i32(ev(cx.split_id) * hp + ev(ve_clamped) * 8);
+                            let qb = b.bind_i32(ev(tg) * d + ev(goff_e));
+                            let qb = sel_i32(b, vvalid, qb, OOB_BIG);
+                            let qb = sel_i32(b, even_lane, qb, OOB_BIG);
+                            b.buffer_store_c(r_q, Some(Opnd::Val(qb)), 0i32, 0, qpair, MemTy::B128, false, norm_pol);
+                        } else {
+                            let qb = b.bind_i32(ev(tg) * d + ev(goff));
+                            let qb = sel_i32(b, vvalid, qb, OOB_BIG);
+                            b.buffer_store_c(r_q, Some(Opnd::Val(qb)), 0i32, 0, codes, MemTy::B64, false, CachePolicy::NONE);
+                        }
+                        if fast_out && !cfg.preshuf && hp % 128 == 0 {
+                            let b1 = b.let_(Op::Dpp {
+                                x: Opnd::Val(e8),
+                                old: Opnd::I32(0),
+                                dpp: Dpp { ctrl: DppCtrl::RowShl(4), row_mask: 0xf, bank_mask: 0xf, bound_zero: true },
+                            });
+                            let b2 = b.let_(Op::Dpp {
+                                x: Opnd::Val(e8),
+                                old: Opnd::I32(0),
+                                dpp: Dpp { ctrl: DppCtrl::RowShl(8), row_mask: 0xf, bank_mask: 0xf, bound_zero: true },
+                            });
+                            let b3 = b.let_(Op::Dpp {
+                                x: Opnd::Val(e8),
+                                old: Opnd::I32(0),
+                                dpp: Dpp { ctrl: DppCtrl::RowShl(12), row_mask: 0xf, bank_mask: 0xf, bound_zero: true },
+                            });
+                            let p01 = b.let_(Op::PermB32(Opnd::Val(b1), Opnd::Val(e8), Opnd::I32(0x0504_0400)));
+                            let p23 = b.let_(Op::PermB32(Opnd::Val(b3), Opnd::Val(b2), Opnd::I32(0x0504_0400)));
+                            let e8_4 = b.let_(Op::PermB32(Opnd::Val(p23), Opnd::Val(p01), Opnd::I32(0x0504_0100)));
+                            let e8_f = b.bitcast_f32(e8_4);
+                            let vh = b.bind_i32((ev(lane_h16) + ev(iv) * 32).min(vecs - 16));
+                            let ks4 = b.bind_i32(ev(cx.split_id) * (hp / 32) + ev(vh).lshr(2));
+                            let so = mx::scale_offset(b, mx::ScaleLayout::Natural, tg, ks4, (cfg.d / 32) as u32);
+                            let so = sel_i32(b, vvalid, so, OOB);
+                            let so = sel_i32(b, l16z, so, OOB);
+                            b.buffer_store_f32(r_qs, so, 0i32, 0, e8_f);
+                        } else {
+                            let ks = b.bind_i32(ev(cx.split_id) * (hp / 32) + ev(v).lshr(2));
+                            let so = mx::scale_offset(b, if cfg.preshuf { mx::ScaleLayout::AiterPreshuffle } else { mx::ScaleLayout::Natural }, tg, ks, (cfg.d / 32) as u32);
+                            let so = sel_i32(b, vvalid, so, OOB);
+                            let so = sel_i32(b, l4z, so, OOB);
+                            b.buffer_store_c(r_qs, Some(Opnd::Val(so)), 0i32, 0, e8, MemTy::U8, false, CachePolicy::NONE);
+                        }
+                    }
+                    if skip_dead_rk {
+                        b.end_if();
                     }
                 }
+            }
+        };
+        if fast_out && nvi > 4 && nvi % 4 == 0 {
+            let nbatches = (nvi / 4) as i32;
+            let _ = b.loop_(&[(DType::I32, Opnd::I32(0))], |b, vv| {
+                let done = b.let_(Op::CmpGeI32(Opnd::Var(vv[0]), Opnd::I32(nbatches)));
+                b.break_if(done);
+                b.assume_trusted(Opnd::Var(vv[0]), Ext::c(0), Ext::c((nbatches - 1) as i64), "the norm batch index runs 0 .. nbatches - 1");
+                let bi = b.let_(Op::AddI32(Opnd::Var(vv[0]), Opnd::I32(0)));
+                let steps: Vec<ValueId> = (0..4i32).map(|k| b.bind_i32(ev(bi) * 4 + k)).collect();
+                emit_batch(b, &steps);
+                let bi_next = b.let_(Op::AddI32(Opnd::Val(bi), Opnd::I32(1)));
+                b.set_var(vv[0], Opnd::Val(bi_next));
+                vv.to_vec()
+            });
+        } else {
+            let batch_sz: usize = if cfg.lo && !fast_out { 1 } else { 4 };
+            for batch in (0..nvi).step_by(batch_sz) {
+                let steps: Vec<ValueId> = (batch..(batch + batch_sz).min(nvi)).map(|i| b.c_i32(i as i32)).collect();
+                emit_batch(b, &steps);
             }
         }
     });

@@ -72,6 +72,22 @@ impl RowGeom {
         assert!(p >= 1, "RowGeom: {p} steps per tile");
         RowGeom { n, w: 1, tile: p, lb: false, solo: false }
     }
+    /// Tile + Lane-block mode (`_s_lb` / `_sn_lb`): 2-D grid where each wave owns `1,024` columns (`32` lanes x `32`-element MX block = `4` contiguous `b128` chunks/lane),
+    /// eliminating DPP quad-exchange and writing contiguous `16 B/lane` `buffer_store_b128` (`mxfp4` & `mxfp8`) + `32`-lane contiguous `scale` bytes!
+    pub fn tile_lb(n: u32) -> RowGeom {
+        assert!(n >= 256 && n % 256 == 0, "RowGeom::tile_lb: n = {n} (a multiple of 256)");
+        let tiles = n.div_ceil(1024);
+        let w = if tiles % 8 == 0 {
+            8
+        } else if tiles % 4 == 0 {
+            4
+        } else if tiles % 2 == 0 {
+            2
+        } else {
+            4
+        };
+        RowGeom { n, w, tile: 4, lb: true, solo: true }
+    }
     /// Lane-block form: a lane owns one whole MX block of 32 elements (4 consecutive 16-byte chunks, steps `i = 0..4` are the chunks `4 b + i` of block `b = 32 wave + lane`), so the block amax is a pure
     /// in-lane reduction (no quad exchange), the E8M0 scale is one byte per lane and the quantized block is 32 contiguous bytes per lane; a row of `n` elements (`n` a multiple of 1024) takes `n / 1024`
     /// waves of a `32 n / 1024`-thread CTA (one row per CTA). The layout of the vendor Triton row kernel (`_fused_rms_mxfp8_kernel`).
@@ -89,7 +105,7 @@ impl RowGeom {
     }
     /// Threads of the CTA of this geometry: 256 (8 wave32), or `32 w` for the wide-row forms (`w` = 16 / 32: one row per CTA).
     pub fn threads(&self) -> u32 {
-        if !self.tile_mode() && (self.w > 8 || self.lb || self.solo) {
+        if self.w > 8 || self.lb || self.solo {
             32 * self.w
         } else {
             ROW_THREADS
@@ -109,10 +125,10 @@ impl RowGeom {
     }
     /// Chunks between consecutive steps of a lane.
     pub fn lane_stride(&self) -> u32 {
-        if self.tile_mode() {
-            32
-        } else if self.lb {
+        if self.lb {
             1
+        } else if self.tile_mode() {
+            32
         } else {
             32 * self.w
         }
@@ -130,7 +146,11 @@ impl RowGeom {
     /// Column tiles (waves) per row of the tile form.
     pub fn tiles_per_row(&self) -> u32 {
         assert!(self.tile_mode());
-        self.row_steps().div_ceil(self.tile)
+        if self.lb {
+            self.n.div_ceil(1024)
+        } else {
+            self.row_steps().div_ceil(self.tile)
+        }
     }
     /// Step `i` of every lane is inside the row for every wave of the geometry (no mask needed).
     pub fn step_full(&self, i: usize) -> bool {
@@ -150,7 +170,9 @@ impl RowGeom {
             let (i, k) = ((v / vals) as i64, (v % vals) as i64);
             for th in 0..threads {
                 let (wave, lane) = (th / 32, th % 32);
-                let chunk0 = if self.tile_mode() {
+                let chunk0 = if self.tile_mode() && self.lb {
+                    4 * (wave * 32 + lane)
+                } else if self.tile_mode() {
                     wave * self.tile as i64 * 32 + lane
                 } else if self.lb {
                     4 * ((wave % self.w as i64) * 32 + lane)
@@ -228,8 +250,13 @@ impl RowCtx {
         let lane = Lane::new_w(b, 32);
         let bx = b.let_(Op::WorkgroupIdX);
         let row = b.let_(Op::WorkgroupIdY);
-        let tile = b.bind_i32((ev(bx) << 3) + lane.wave());
-        let chunk0 = b.bind_i32(ev(tile) * (32 * geom.tile as i32) + lane.lane());
+        let w_cta = (geom.threads() / 32) as i32;
+        let tile = b.bind_i32(ev(bx) * w_cta + lane.wave());
+        let chunk0 = if geom.lb {
+            b.bind_i32((ev(tile) << 7) + (lane.lane() << 2))
+        } else {
+            b.bind_i32(ev(tile) * (32 * geom.tile as i32) + lane.lane())
+        };
         RowCtx { geom, lane, row, row_in_cta: b.c_i32(0), wave_in_row: tile, chunk0, m, token: row, head: tile, row_ok: None }
     }
     /// Head mode: grid x = head groups of 8 heads (one per wave), grid y = the token; row = `token * heads + head` of the `[T, H, D]` tensor, `m` = `T * H`.

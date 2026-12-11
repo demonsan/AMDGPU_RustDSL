@@ -300,6 +300,13 @@ fn vm_keep() -> u32 {
 fn lg_max() -> u32 {
     crate::target::cur().counters.of(amdgpu_target::MemClass::Lds).max
 }
+fn lg_keep() -> u32 {
+    if crate::target::cur().name == "gfx1250" {
+        u32::MAX
+    } else {
+        lg_max()
+    }
+}
 
 #[derive(Clone, PartialEq, Eq, Debug)]
 struct Ent {
@@ -388,7 +395,7 @@ fn step(st: &mut State, e: &Effects, inst: &MInst, id: u64, out: &mut Option<&mu
     // (out of order) forces 0
     if inst.op == MOp::SWaitLdsWrites {
         if let Some(n) = st.lg.e.values().filter(|v| v.wr).map(|v| v.after).min() {
-            let n = if st.lg.e.values().any(|v| v.smem) { 0 } else { n };
+            let n = if st.lg.e.values().any(|v| v.smem) { 0 } else { n.min(lg_max()) };
             if let Some(o) = out {
                 o.push(MInst::new(MOp::SWaitLgkm).imm(n as i64).auto());
             }
@@ -421,7 +428,7 @@ fn step(st: &mut State, e: &Effects, inst: &MInst, id: u64, out: &mut Option<&mu
             inserted += 1;
         }
         if let Some(n) = st.lg.need(&ring_lg) {
-            let n = if st.lg.e.values().any(|v| v.smem) { 0 } else { n };
+            let n = if st.lg.e.values().any(|v| v.smem) { 0 } else { n.min(lg_max()) };
             if let Some(o) = out {
                 o.push(MInst::new(MOp::SWaitLgkm).imm(n as i64).auto());
             }
@@ -439,7 +446,7 @@ fn step(st: &mut State, e: &Effects, inst: &MInst, id: u64, out: &mut Option<&mu
                 inserted += 1;
             }
             if let Some(n) = st.lg.need(&touched) {
-                let n = if st.lg.e.values().any(|v| v.smem) { 0 } else { n };
+                let n = if st.lg.e.values().any(|v| v.smem) { 0 } else { n.min(lg_max()) };
                 if let Some(o) = out {
                     o.push(MInst::new(MOp::SWaitLgkm).imm(n as i64).auto());
                 }
@@ -527,7 +534,7 @@ fn step(st: &mut State, e: &Effects, inst: &MInst, id: u64, out: &mut Option<&mu
     }
     if let Some(n) = st.lg.need(&touched) {
         let any_smem = st.lg.e.values().any(|v| v.smem);
-        let n = if any_smem { 0 } else { n };
+        let n = if any_smem { 0 } else { n.min(lg_max()) };
         if let Some(o) = out {
             o.push(MInst::new(MOp::SWaitLgkm).imm(n as i64).auto());
         }
@@ -537,7 +544,7 @@ fn step(st: &mut State, e: &Effects, inst: &MInst, id: u64, out: &mut Option<&mu
     if e.fence != Fence::None {
         // (not tracked in the queues: a DMA writes no register, and counting it would only loosen the partial waits of the shipped kernels)
         if e.smem {
-            st.lg.issue(id, e.writes.clone(), true, lg_max()); // the s_memtime stamp: an SMEM result that the next reader waits for
+            st.lg.issue(id, e.writes.clone(), true, lg_keep()); // the s_memtime stamp: an SMEM result that the next reader waits for
         }
         if let Some(o) = out {
             o.push(inst.clone());
@@ -550,11 +557,11 @@ fn step(st: &mut State, e: &Effects, inst: &MInst, id: u64, out: &mut Option<&mu
         slots.extend(ring_issue);
         match a.space {
             Space::Global => st.vm.issue(key, slots, false, vm_keep()),
-            Space::Lds if a.write => st.lg.issue_write(key, slots, lg_max()),
-            Space::Lds => st.lg.issue(key, slots, false, lg_max()),
+            Space::Lds if a.write => st.lg.issue_write(key, slots, lg_keep()),
+            Space::Lds => st.lg.issue(key, slots, false, lg_keep()),
         }
     } else if e.smem {
-        st.lg.issue(id, e.writes.clone(), true, lg_max());
+        st.lg.issue(id, e.writes.clone(), true, lg_keep());
     }
     if let Some(o) = out {
         o.push(inst.clone());

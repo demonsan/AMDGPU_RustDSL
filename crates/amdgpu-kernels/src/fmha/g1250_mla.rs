@@ -173,12 +173,26 @@ pub fn decode_cfg(name: &str) -> Option<DecodeCfg> {
 /// `mla_decode_g1250_qh<H>_ih[_p2][_kvsplit]` (`H` in 16, 32, 64, 128; `_p2` two pages per window, `H` <= 64; `mla_decode_g1250_qh128_ih_hg[_kvsplit]`: two 64-head CTAs, grid x = 2) and
 /// `mla_decode_sparse_g1250_qh<H>_ih[_2src][_kvsplit]` (`H` in 32, 64, 128): independent 16-head waves, permlane softmax, `Fp8_16x16x128` (docs/g1250-mla-v4.md section 9).
 pub fn fast_decode_cfg(name: &str) -> Option<FastDecodeCfg> {
-    let (rest, split) = match name.strip_suffix("_kvsplit") {
+    let (rest, cluster) = match name.strip_suffix("_c") {
         Some(r) => (r, true),
         None => (name, false),
     };
+    let (rest, fused) = match rest.strip_suffix("_kvsplitf") {
+        Some(r) if !cluster => (r, true),
+        Some(_) => return None,
+        None => (rest, false),
+    };
+    let (rest, split) = match rest.strip_suffix("_kvsplit") {
+        Some(r) if !cluster && !fused => (r, true),
+        Some(_) => return None,
+        None => (rest, false),
+    };
     if let Some(h) = rest.strip_prefix("mla_decode_g1250_qh") {
         let (h, xb) = match h.strip_suffix("_xb") {
+            Some(h) => (h, true),
+            None => (h, false),
+        };
+        let (h, shuf) = match h.strip_suffix("_shuf") {
             Some(h) => (h, true),
             None => (h, false),
         };
@@ -186,26 +200,58 @@ pub fn fast_decode_cfg(name: &str) -> Option<FastDecodeCfg> {
             Some((h, n)) if !n.is_empty() && n.chars().all(|c| c.is_ascii_digit()) => (h, n.parse::<u8>().ok().filter(|n| (2..=8).contains(n))?),
             _ => (h, 0u8),
         };
-        let (h, pages) = match h.strip_suffix("_p2") {
-            Some(h) => (h, 2u8),
-            None => (h, 1u8),
+        let (h, p2_a) = match h.strip_suffix("_p2") {
+            Some(h) => (h, true),
+            None => (h, false),
         };
+        let (h, shuf2) = match h.strip_suffix("_shuf") {
+            Some(h) => (h, true),
+            None => (h, false),
+        };
+        let (h, p2_b) = match h.strip_suffix("_p2") {
+            Some(h) => (h, true),
+            None => (h, false),
+        };
+        let pages = if p2_a || p2_b { 2u8 } else { 1u8 };
+        let shuf = shuf || shuf2;
         let (h, hg) = match h.strip_suffix("_hg") {
             Some(h) => (h, true),
             None => (h, false),
         };
-        let qh: u32 = h.strip_suffix("_ih")?.parse().ok()?;
-        let ok = [16, 32, 64, 128].contains(&qh) && (pages == 1 || qh <= 64) && (!hg || (qh == 128 && pages == 1));
+        if (cluster || fused) && hg {
+            return None;
+        }
+        let (qh, m32x4): (u32, bool) = if let Some(h) = h.strip_suffix("_m32x4") {
+            (h.parse().ok()?, true)
+        } else {
+            (h.strip_suffix("_ih")?.parse().ok()?, false)
+        };
+        let ok = [16, 32, 64, 128].contains(&qh)
+            && (pages == 1 || qh <= 64 || (m32x4 && shuf))
+            && (!hg || (qh == 128 && pages == 1))
+            && (!m32x4 || (qh == 128 && !hg));
         return ok.then(|| {
             let mut c = FastDecodeCfg::new(qh, KvSrc::Dense, split, pages);
             if hg {
                 c = c.with_hg();
+            }
+            if m32x4 {
+                c = c.with_m32x4();
+            }
+            if shuf {
+                c = c.with_shuf();
             }
             if slots != 0 {
                 c = c.with_slots(slots);
             }
             if xb {
                 c = c.with_xb();
+            }
+            if cluster {
+                c = c.with_cluster();
+            }
+            if fused {
+                c = c.with_fused();
             }
             c
         });
@@ -217,19 +263,55 @@ pub fn fast_decode_cfg(name: &str) -> Option<FastDecodeCfg> {
         };
         if let Some(h) = h.strip_suffix("_ih_tdm") {
             let qh: u32 = h.parse().ok()?;
-            return [16, 32, 64, 128].contains(&qh).then(|| FastDecodeCfg::new_sparse_tdm(qh, two_src, split));
+            return [16, 32, 64, 128].contains(&qh).then(|| {
+                let mut c = FastDecodeCfg::new_sparse_tdm(qh, two_src, split);
+                if cluster {
+                    c = c.with_cluster();
+                }
+                if fused {
+                    c = c.with_fused();
+                }
+                c
+            });
         }
         let qh: u32 = h.strip_suffix("_ih")?.parse().ok()?;
-        return [32, 64, 128].contains(&qh).then(|| FastDecodeCfg::new(qh, KvSrc::Sparse { two_src }, split, 1));
+        return [32, 64, 128].contains(&qh).then(|| {
+            let mut c = FastDecodeCfg::new(qh, KvSrc::Sparse { two_src }, split, 1);
+            if cluster {
+                c = c.with_cluster();
+            }
+            if fused {
+                c = c.with_fused();
+            }
+            c
+        });
     }
     None
 }
 
 /// The MLA v4.1 sparse prefill/decode configuration a name denotes:
-/// `mla_v41_g1250_qh64_{a8w4,a8w8}[_r<2|3>][_nolazy][_p8][_c]` (`_c`: dynamic `cluster = (S, 1, 1)` fused split-K for `S in 2..=16`).
+/// `mla_v41_g1250_qh64_{a8w4,a8w8}[_r<2|3|4>][_nolazy][_p8][_xb][_fast][_c|_kvsplit|_kvsplitf]`.
 pub fn v41_cfg(name: &str) -> Option<V41Cfg> {
     let t = name.strip_prefix("mla_v41_g1250_qh64_")?;
     let (t, cluster) = match t.strip_suffix("_c") {
+        Some(r) => (r, true),
+        None => (t, false),
+    };
+    let (t, fused) = match t.strip_suffix("_kvsplitf") {
+        Some(r) if !cluster => (r, true),
+        Some(_) => return None,
+        None => (t, false),
+    };
+    let (t, kvsplit) = match t.strip_suffix("_kvsplit") {
+        Some(r) if !cluster && !fused => (r, true),
+        Some(_) => return None,
+        None => (t, false),
+    };
+    let (t, fast) = match t.strip_suffix("_fast") {
+        Some(r) => (r, true),
+        None => (t, false),
+    };
+    let (t, xb) = match t.strip_suffix("_xb") {
         Some(r) => (r, true),
         None => (t, false),
     };
@@ -242,7 +324,7 @@ pub fn v41_cfg(name: &str) -> Option<V41Cfg> {
         None => (t, true),
     };
     let (t, slots_opt) = match t.rsplit_once("_r") {
-        Some((h, n)) if n.len() == 1 && matches!(n.as_bytes()[0], b'2'..=b'3') => (h, Some(n.as_bytes()[0] - b'0')),
+        Some((h, n)) if n.len() == 1 && matches!(n.as_bytes()[0], b'2'..=b'4') => (h, Some(n.as_bytes()[0] - b'0')),
         _ => (t, None),
     };
     let a8w4 = match t {
@@ -250,18 +332,24 @@ pub fn v41_cfg(name: &str) -> Option<V41Cfg> {
         "a8w8" => false,
         _ => return None,
     };
-    let slots = slots_opt.unwrap_or(2);
-    Some(V41Cfg { a8w4, cluster, slots, p14, lazy })
+    let slots = slots_opt.unwrap_or(4);
+    Some(V41Cfg { a8w4, cluster, kvsplit, fused, slots, p14, lazy, xb, fast })
 }
 
-/// The fast prefill configuration a name denotes: `mla_prefill_g1250_{a8w8,bf16}_{bm128,m32x8}[_causal][_sparse]` (`bm128`: 8 waves x 16 queries, `m32x8`: 8 waves x 32 queries = 256 per CTA).
+/// The fast prefill configuration a name denotes: `mla_prefill_g1250_{a8w8,bf16}_{bm64,bm128,m32x4,m32x8}[_causal][_sparse]`.
 pub fn fast_prefill_cfg(name: &str) -> Option<FastPrefillCfg> {
     let t = name.strip_prefix("mla_prefill_g1250_")?;
     let (t, fp8) = if let Some(r) = t.strip_prefix("a8w8_") { (r, true) } else { (t.strip_prefix("bf16_")?, false) };
-    let (t, qt) = if let Some(r) = t.strip_prefix("bm128") {
-        (r, 1u8)
+    let (t, qt, nw) = if let Some(r) = t.strip_prefix("bm64") {
+        (r, 1u8, 4u8)
+    } else if let Some(r) = t.strip_prefix("bm128") {
+        (r, 1u8, 8u8)
+    } else if let Some(r) = t.strip_prefix("m32x4") {
+        (r, 2u8, 4u8)
+    } else if let Some(r) = t.strip_prefix("m64x4") {
+        (r, 4u8, 4u8)
     } else {
-        (t.strip_prefix("m32x8")?, 2u8)
+        (t.strip_prefix("m32x8")?, 2u8, 8u8)
     };
     let (t, causal) = match t.strip_prefix("_causal") {
         Some(r) => (r, true),
@@ -271,5 +359,5 @@ pub fn fast_prefill_cfg(name: &str) -> Option<FastPrefillCfg> {
         Some(r) => (r, true),
         None => (t, false),
     };
-    t.is_empty().then_some(FastPrefillCfg { fp8, causal, sparse, qt })
+    t.is_empty().then_some(FastPrefillCfg { fp8, causal, sparse, qt, nw })
 }

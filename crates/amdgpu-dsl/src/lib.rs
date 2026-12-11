@@ -1868,6 +1868,7 @@ pub const SCHED_VMEM_WRITE: u32 = 0x40;
 pub const SCHED_DS: u32 = 0x80;
 pub const SCHED_DS_READ: u32 = 0x100;
 pub const SCHED_DS_WRITE: u32 = 0x200;
+pub const SCHED_TRANS: u32 = 0x400;
 
 /// What an AGPR request applies to (see FnBuilder::pin_agpr / FnBuilder::agpr).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -3291,7 +3292,7 @@ impl FnBuilder {
     }
     /// [`Self::buffer_atomic_add_ret`] at device scope (gfx1250 `scope:SCOPE_DEV`): the cross-CTA arrival counters of the last-arriver / rendezvous protocols
     /// (`mega_mhc_gfx1250.cu`'s `DEV = 2 << 3`): the ticket and every poll of the counter are performed at device scope, so counter increments / returns of CTAs on other WGPs are never
-    /// observed through a stale WGP$ (`SCOPE_CU`) state.
+    /// observed through a stale CU-scope (`SCOPE_CU`) cache state.
     #[track_caller]
     pub fn buffer_atomic_add_ret_dev(&mut self, rsrc: ValueId, voff: impl Into<Opnd>, soff: impl Into<Opnd>, imm: u32, value: impl Into<Opnd>) -> ValueId {
         self.let_(Op::BufferAtomicRet { op: AtomicOp::AddU32, rsrc: Opnd::Val(rsrc), voff: Some(voff.into()), soff: soff.into(), imm, value: value.into(), cache: CachePolicy { sc0: false, sc1: true, nt: false } })
@@ -4484,7 +4485,8 @@ impl FnBuilder {
     /// everything a selected instruction depends on is pulled in just before it, every register / memory / barrier dependence is respected, and the instructions
     /// no group selects follow in program order. Honoured by the scheduler of ``CompileProfile::Gemm`` (or explicit ``sched_opts``); otherwise ignored.
     /// Mask bits as in LLVM: ``SCHED_ALU`` 0x1 (any ALU incl. MFMA), ``SCHED_VALU`` 0x2, ``SCHED_SALU`` 0x4, ``SCHED_MFMA`` 0x8, ``SCHED_VMEM`` 0x10,
-    /// ``SCHED_VMEM_READ`` 0x20 (buffer/global loads, LDS-DMA included), ``SCHED_VMEM_WRITE`` 0x40, ``SCHED_DS`` 0x80, ``SCHED_DS_READ`` 0x100, ``SCHED_DS_WRITE`` 0x200.
+    /// ``SCHED_VMEM_READ`` 0x20 (buffer/global loads, LDS-DMA included), ``SCHED_VMEM_WRITE`` 0x40, ``SCHED_DS`` 0x80, ``SCHED_DS_READ`` 0x100, ``SCHED_DS_WRITE`` 0x200,
+    /// ``SCHED_TRANS`` 0x400 (transcendental VALU ops: ``v_exp``, ``v_rcp``, ``v_rsq``, ``v_log``, ``v_sqrt``).
     #[track_caller]
     pub fn sched_group_barrier(&mut self, mask: u32, size: u32, sync: u32) {
         self.push_stmt(Stmt::SchedGroup { mask, size, sync });

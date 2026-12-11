@@ -94,8 +94,10 @@ pub struct GemmSpec {
     pub u4: bool,
     /// `_fcp` (before `_u4` / `_a14`): flat 16-cluster persistent launch (`256` workgroups = 100 % of MI450 WGPs)
     pub fcp: bool,
-    /// `_xcd` (before `_u4` / `_a14`): AID-pinned column-major cluster swizzle on balanced persistent cluster grids
+    /// `_xcd` (before `_u4` / `_a14`): XCD-aware column-major cluster swizzle on balanced persistent cluster grids
     pub xcd: bool,
+    /// `_ph`: declarative `sched_pattern` hint on Quadrant 3 of `window_q4`
+    pub phase_q4: bool,
     /// `_a14` (trailing): `.p2align 14` (`16 KiB` `.text` / kernel-entry alignment)
     pub a14: bool,
 }
@@ -112,11 +114,15 @@ fn tile_of(s: &str) -> Option<MxTile> {
         "64x64" => MxTile::T64X64,
         "64x128w4" => MxTile::T64X128W4,
         "64x256w4" => MxTile::T64X256W4,
+        "128x128w4_c4x4" => MxTile::T128X128W4_C4X4,
         "128x128w4" => MxTile::T128X128W4,
         "128x256w4" => MxTile::T128X256W4,
+        "128x256w4_c4x4" => MxTile::T128X256W4_C4X4,
         "256x128w4" => MxTile::T256X128W4,
+        "256x128w4_c4x4" => MxTile::T256X128W4_C4X4,
         "256x256w4" => MxTile::T256X256W4,
         "256x256w4_c4x4" => MxTile::T256X256W4_C4X4,
+        "256x256w4_c4x2" => MxTile::T256X256W4_C4X2,
         _ => return None,
     })
 }
@@ -135,7 +141,7 @@ pub fn gemm_spec_of(name: &str) -> Option<GemmSpec> {
     };
     // the tile is `<bm>x<bn>[_c<cx>x<cy>]`, the epilogue suffix follows
     let mut best: Option<(MxTile, &str)> = None;
-    for t in ["256x256w8_c4x4", "256x256w8", "256x256w4_c4x4", "256x256w4", "256x256_c4x4", "256x128w4", "256x128", "128x256w4", "128x128w4", "128x128", "64x256w4", "64x128w4", "64x128", "64x64", "32x128"] {
+    for t in ["256x256w8_c4x4", "256x256w8", "256x256w4_c4x4", "256x256w4_c4x2", "256x256w4", "256x256_c4x4", "256x128w4_c4x4", "256x128w4", "256x128", "128x256w4_c4x4", "128x256w4", "128x128w4_c4x4", "128x128w4", "128x128", "64x256w4", "64x128w4", "64x128", "64x64", "32x128"] {
         if let Some(rest) = tail.strip_prefix(t) {
             best = Some((tile_of(t)?, rest));
             break;
@@ -143,6 +149,10 @@ pub fn gemm_spec_of(name: &str) -> Option<GemmSpec> {
     }
     let (tile, sfx) = best?;
     let (sfx, a14) = match sfx.strip_suffix("_a14") {
+        Some(s) => (s, true),
+        None => (sfx, false),
+    };
+    let (sfx, phase_q4) = match sfx.strip_suffix("_ph") {
         Some(s) => (s, true),
         None => (sfx, false),
     };
@@ -287,7 +297,10 @@ pub fn gemm_spec_of(name: &str) -> Option<GemmSpec> {
         return None;
     }
     // `_carry`: the persistent 4-quadrant `256x256w4` tensor-store kernel with the 4-slot ring and pre-shuffled B
-    if carry && !(etdm && persist && q4 && bpre && ring == 4 && tile.bm == 256 && tile.bn == 256 && tile.waves() == 4 && !batch && !k256 && !k512) {
+    if carry && !(etdm && persist && q4 && bpre && ring == 4 && tile.bm == 256 && tile.bn >= 128 && tile.waves() == 4 && !batch && !k256 && !k512) {
+        return None;
+    }
+    if phase_q4 && !q4 {
         return None;
     }
     if q4 && (ring < 3 || batch || epi.is_split() || k256 || k512 || matches!(family, Family::A16w16 | Family::A4w4) || tile.tm() % 2 != 0 || tile.tn() % 2 != 0) {
@@ -299,13 +312,13 @@ pub fn gemm_spec_of(name: &str) -> Option<GemmSpec> {
     if u4 && !(q4 && ring == 4) {
         return None;
     }
-    if fcp && !(persist && tile == MxTile::T256X256W4_C4X4 && !batch && !epi.is_split()) {
+    if fcp && !(persist && matches!(tile, MxTile::T256X256W4_C4X4 | MxTile::T256X256W4_C4X2 | MxTile::T128X256W4_C4X4 | MxTile::T256X128W4_C4X4 | MxTile::T128X128W4_C4X4) && !batch && !epi.is_split()) {
         return None;
     }
-    if xcd && !(persist && tile.clustered() && !fcp && !batch && !epi.is_split()) {
+    if xcd && !((persist && tile.clustered() && !fcp && !batch && !epi.is_split()) || (batch && !persist && !tile.clustered())) {
         return None;
     }
-    let spec = GemmSpec { family, tile, epi, batch, ring, ldahead, split, mode2, xdl_nostall, coop, k256, k512, sshuf, q4, etdm, carry, seg, bpre, persist, fused, opt, u4, fcp, xcd, a14 };
+    let spec = GemmSpec { family, tile, epi, batch, ring, ldahead, split, mode2, xdl_nostall, coop, k256, k512, sshuf, q4, etdm, carry, seg, bpre, persist, fused, opt, u4, fcp, xcd, phase_q4, a14 };
     if batch && !small {
         // the larger batched tiles: the ring (2 slots of the slot's K) and the epilogue scratch must fit the 320 KiB of LDS
         let mut cfg = MxGemmCfg::new(gemm_kind(&spec), tile);
@@ -316,10 +329,10 @@ pub fn gemm_spec_of(name: &str) -> Option<GemmSpec> {
         }
     }
     if sshuf {
-        // 128-byte scale slices per 32 rows of every wave: one atom per slot (no `_k2` / `_k4`), no cluster / cooperative loads, the wave's row slices whole 32-row chunks or at most one chunk per wave
+        // 128-byte (or 256-byte on `_k2`) scale slices per 32 rows of every wave: no `_k4`, no cluster / cooperative loads unless `q4`, the wave's row slices whole 32-row chunks or at most one chunk per wave
         let waves = tile.waves();
         let chunks_ok = |r: i32| (r / waves) % 32 == 0 || (r / 32 <= waves && ((r / 32) as u32).is_power_of_two());
-        if k256 || k512 || (tile.clustered() && !q4) || (coop && !q4) || family == Family::A16w16 || !chunks_ok(tile.bm) || !chunks_ok(tile.bn) {
+        if k512 || (tile.clustered() && !q4) || (coop && !q4) || family == Family::A16w16 || !chunks_ok(tile.bm) || !chunks_ok(tile.bn) {
             return None;
         }
     }
@@ -404,6 +417,7 @@ pub fn build_gemm(name: &str, s: GemmSpec) -> Function {
     cfg.u4 = s.u4;
     cfg.fcp = s.fcp;
     cfg.xcd = s.xcd;
+    cfg.phase_q4 = s.phase_q4;
     cfg.fused_splits = s.fused;
     let mut f = finish(build_mx_gemm(name, cfg, s.epi));
     if s.persist {
@@ -411,13 +425,25 @@ pub fn build_gemm(name: &str, s: GemmSpec) -> Function {
     }
     if s.mode2 {
         f.lower_opts.push("mode2".to_string());
+        if s.batch && s.xdl_nostall {
+            for o in ["msbgroup", "phicoalesce", "ifskip", "cfclean"] {
+                if !f.lower_opts.iter().any(|x| x == o) {
+                    f.lower_opts.push(o.to_string());
+                }
+            }
+            let lim = if s.tile.bm <= 128 && s.tile.bn <= 128 && !s.k256 { 256 } else { 1000 };
+            f.sched_opts = Some(format!("reorder,ldshoist,limit={lim},wmmawar=32,msbtie"));
+            f.kd.push(("wmma_reuse".into(), 2));
+            f.kd.push(("text_align".into(), 14));
+            f.kd.push(("inst_pref_size".into(), -1));
+        }
     }
     if s.xdl_nostall {
         f.kd.push(("sched_xdl_nostall".into(), 1));
     }
     if s.opt {
-        // the pipeline of the vendor-parity `tdm_f4` loops (probes::g1250_gemm: `_mode2_msbg_vsch_msbtie_xb2_zc_rwide`)
-        for o in ["mode2", "zeroc", "msbgroup", "phicoalesce"] {
+        // the pipeline of the vendor-parity `tdm_f4` loops (probes::g1250_gemm: `_mode2_msbg_vsch_msbtie_xb2_zc_rwide_tdmsel_mulshl`)
+        for o in ["mode2", "zeroc", "msbgroup", "phicoalesce", "tdmsel", "mulshl"] {
             if !f.lower_opts.iter().any(|x| x == o) {
                 f.lower_opts.push(o.to_string());
             }
@@ -425,6 +451,14 @@ pub fn build_gemm(name: &str, s: GemmSpec) -> Function {
         f.sched_opts = Some("reorder,ldshoist,limit=1000,wmmawar=32,msbtie".into());
         f.kd.push(("sched_xdl_nostall".into(), 1));
         f.kd.push(("wmma_reuse".into(), 2));
+        if s.u4 || s.fcp {
+            f.kd.push(("inst_pref_size".into(), -1));
+            for o in ["ifskip", "cfclean"] {
+                if !f.lower_opts.iter().any(|x| x == o) {
+                    f.lower_opts.push(o.to_string());
+                }
+            }
+        }
     }
     if s.a14 {
         f.kd.push(("text_align".into(), 14));

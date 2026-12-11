@@ -145,9 +145,13 @@ impl SlotRef<'_> {
         }
         self.idx.off_v(b, self.sh.slot_stride)
     }
-    /// Absolute LDS byte address of the slot.
+    /// Absolute LDS byte address of the slot (`slot * stride` unbound).
     pub fn base(&self) -> I32 {
         self.off() + self.sh.base as i32
+    }
+    /// Absolute LDS byte address of the slot with `slot * stride` bound once on `self.idx`.
+    pub fn base_v(&self, b: &mut FnBuilder) -> I32 {
+        self.off_v(b) + self.sh.base as i32
     }
     /// The accesses issued by `f` WRITE this tile instance (`tile_produce .. tile_end`).
     pub fn write<R>(&self, b: &mut FnBuilder, f: impl FnOnce(&mut FnBuilder) -> R) -> R {
@@ -242,6 +246,30 @@ impl LdsPlan {
     /// A single tile.
     pub fn tile(&mut self, name: &str, bytes: i64, layout: Layout) -> Shared {
         self.ring(name, bytes, 1, layout)
+    }
+    /// A multi-slot shared ring reusing the storage of `overlays` (placed at the first overlay's base; `[base, base + bytes * slots)` must be
+    /// contiguously covered by `overlays`' footprints, and `overlays` must be dead while this ring is used).
+    pub fn ring_over(&mut self, name: &str, bytes: i64, slots: u32, overlays: &[&Shared]) -> Shared {
+        let first = overlays.first().expect("ring_over: at least one overlay");
+        let base = first.base;
+        let total_bytes = bytes * slots as i64;
+        let mut spans: Vec<(i64, i64)> = overlays.iter().flat_map(|o| o.footprint()).collect();
+        spans.sort_unstable();
+        let mut covered = base;
+        for (lo, hi) in &spans {
+            if *lo <= covered && *hi > covered {
+                covered = *hi;
+            }
+        }
+        assert!(
+            covered >= base + total_bytes,
+            "ring_over `{name}`: [{base}, {}) is not contiguously covered by `overlays` (covered up to {covered})",
+            base + total_bytes
+        );
+        for o in overlays {
+            self.overlays.push((name.to_string(), o.name.clone()));
+        }
+        self.push(Shared { name: name.to_string(), base, slot_stride: bytes, bytes, slots, layout: Layout::Linear, private: false })
     }
     /// A single shared tile reusing the storage of `overlays` (placed at the first one's base; they must be dead while the tile is used - e.g. a
     /// cross-wave epilogue staging over the per-wave K / V regions after a barrier).
@@ -357,5 +385,27 @@ impl LdsPlan {
             }
         }
         aliases
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ring_over_checks_contiguous_coverage() {
+        let mut lds = LdsPlan::new();
+        let a = lds.ring("A", 1024, 2, Layout::Linear);
+        let b_ring = lds.ring_over("B", 1024, 2, &[&a]);
+        assert_eq!((b_ring.base, b_ring.slot_stride, b_ring.slots), (a.base, 1024, 2));
+    }
+
+    #[test]
+    #[should_panic(expected = "not contiguously covered")]
+    fn ring_over_rejects_strided_ring_group_gap() {
+        let mut lds = LdsPlan::new();
+        let grp = lds.ring_group(2, [("G0", 16, Layout::Linear), ("G1", 16, Layout::Linear)]);
+        // `grp[0]` has footprints `[0..16, 32..48]`, leaving `[16..32)` uncovered: a contiguous 2 x 16 B ring must fail immediately.
+        let _ = lds.ring_over("BAD", 16, 2, &[&grp[0]]);
     }
 }

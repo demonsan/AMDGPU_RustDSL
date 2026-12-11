@@ -309,12 +309,12 @@ fn the_fast_families_have_their_signature_instructions() {
     assert!(asm("mla_decode_sparse_g1250_qh64_ih_2src").contains("s_cselect_b64"));
     assert!(amdgpu_kernels::kernel_by_name("mla_decode_sparse_g1250_qh16_ih").is_none() && amdgpu_kernels::kernel_by_name("mla_decode_g1250_qh8_ih").is_none());
     assert!(amdgpu_kernels::kernel_by_name("mla_decode_g1250_qh128_ih_p2").is_none());
-    // prefill: no private exchange tiles (the ring only), 8 waves, the Q tiles share the fragment reads
-    let (b1, b2) = (asm("mla_prefill_g1250_bf16_bm128_causal"), asm("mla_prefill_g1250_bf16_m32x8_causal"));
+    // prefill: 3-slot 128-key super-tile ring on bf16 (`6 * 45,056 = 270,336` B), 8 waves, the Q tiles share the fragment reads
+    let (b1, b2) = (asm("mla_prefill_g1250_bf16_bm128"), asm("mla_prefill_g1250_bf16_m32x8"));
     assert!(b1.contains("v_wmma_f32_16x16x32_bf16") && b1.contains("ds_load_tr16_b128") && b1.contains("v_permlane_xor_b32"), "{b1}");
     assert!(b2.matches("ds_load_tr16_b128").count() <= b1.matches("ds_load_tr16_b128").count() + 8 && b2.matches("v_wmma_f32_16x16x32_bf16").count() >= 2 * b1.matches("v_wmma_f32_16x16x32_bf16").count() - 8);
     let ring = |n: &str| amdgpu_kernels::kernel_by_name(n).unwrap().lds_bytes;
-    assert_eq!(ring("mla_prefill_g1250_bf16_m32x8"), 2 * (64 * 432 + 64 * 272));
+    assert_eq!(ring("mla_prefill_g1250_bf16_m32x8"), 6 * (64 * 432 + 64 * 272));
     assert_eq!(amdgpu_kernels::kernel_by_name("mla_prefill_g1250_bf16_m32x8").unwrap().workgroup_size, 256);
     let a = asm("mla_prefill_g1250_a8w8_m32x8_causal_sparse");
     assert!(a.contains("v_wmma_f32_16x16x64_fp8_fp8") && a.contains("ds_load_tr8_b64") && a.contains("v_cvt_pk_fp8_f32"), "{a}");
@@ -862,23 +862,27 @@ fn the_v41_and_tdm_sparse_kernels_compile_verify_and_assemble_for_gfx1250() {
     // Dispatch & compose rules for `mla_v41`
     use amdgpu_graph::compose::g1250_mla_v41;
     use amdgpu_graph::dispatch::{g1250_mla_v41_plan, g1250_mla_v41_splits};
-    assert_eq!(g1250_mla_v41_splits(1, 512, 256), 4);
-    assert_eq!(g1250_mla_v41_splits(16, 16 * 512, 256), 8);
-    assert_eq!(g1250_mla_v41_splits(64, 64 * 512, 256), 1);
+    assert_eq!(g1250_mla_v41_splits(1, 512, 256), 16);
+    assert_eq!(g1250_mla_v41_splits(16, 16 * 512, 256), 16);
+    assert_eq!(g1250_mla_v41_splits(64, 64 * 512, 256), 4);
     assert_eq!(g1250_mla_v41_splits(96, 96 * 512, 256), 1);
-    assert_eq!(g1250_mla_v41_splits(16, 16 * 1024, 256), 4);
-    assert_eq!(g1250_mla_v41_splits(64, 64 * 1024, 256), 2);
+    assert_eq!(g1250_mla_v41_splits(16, 16 * 1024, 256), 16);
+    assert_eq!(g1250_mla_v41_splits(64, 64 * 1024, 256), 4);
     let p1 = g1250_mla_v41_plan(96, 64, 512, true, 96 * 512, None, 256).unwrap();
     assert_eq!((p1.kernel.as_str(), p1.splits, p1.grid, p1.cluster), ("mla_v41_g1250_qh64_a8w4", 1, (1, 96, 1), (0, 0, 0)));
-    let p4 = g1250_mla_v41_plan(16, 64, 512, true, 16 * 1024, None, 256).unwrap();
-    assert_eq!((p4.kernel.as_str(), p4.splits, p4.grid, p4.cluster), ("mla_v41_g1250_qh64_a8w4_c", 4, (4, 16, 1), (4, 1, 1)));
+    let p8 = g1250_mla_v41_plan(16, 64, 512, true, 16 * 1024, None, 256).unwrap();
+    assert_eq!((p8.kernel.as_str(), p8.splits, p8.grid, p8.cluster), ("mla_v41_g1250_qh64_a8w4_c", 16, (16, 16, 1), (16, 1, 1)));
     assert_eq!(g1250_mla_v41(16, false, 16 * 1024, None, 256).unwrap().kernels, vec!["mla_v41_g1250_qh64_a8w8_c".to_string()]);
     assert!(g1250_mla_v41_plan(1001, 64, 512, true, 1001 * 512, Some(2), 256).is_none());
     assert!(g1250_mla_v41_plan(16385, 64, 512, true, 16385 * 512, Some(1), 256).is_none());
 
-    for bad_name in ["mla_v41_g1250_qh32_a8w4", "mla_v41_g1250_qh64_a4w4", "mla_v41_g1250_qh64_a8w4_r4", "mla_v41_g1250_qh64_a8w8_r4", "mla_decode_sparse_g1250_qh8_ih_tdm"] {
+    for bad_name in ["mla_v41_g1250_qh32_a8w4", "mla_v41_g1250_qh64_a4w4", "mla_v41_g1250_qh64_a8w4_r5", "mla_v41_g1250_qh64_a8w8_r5", "mla_decode_sparse_g1250_qh8_ih_tdm"] {
         assert!(amdgpu_kernels::kernel_by_name(bad_name).is_none(), "{bad_name} must be rejected");
     }
+    assert!(
+        a4.contains("v_max3_num_f32") && a4.contains("v_pk_mul_f32") && a4.contains("v_pk_add_f32") && !a4.contains("v_pk_fma_f32") && a4.contains(".amdhsa_group_segment_fixed_size 231936") && !a4.contains("lds-spill"),
+        "mla_v41_g1250_qh64_a8w4 must use straight-line rounded v_pk_mul_f32 + v_pk_add_f32 + v_max3_num_f32 with zero LDS spills (231936 B)"
+    );
 }
 
 #[test]
@@ -886,7 +890,7 @@ fn v41_representative_kernels_pass_lean() {
     use amdgpu_codegen::lean_export::{check_lean_with_env, export_kernel_lean};
     let Some(env) = lean_env() else { return };
     let mut shards: Vec<(String, String)> = Vec::new();
-    for n in ["mla_v41_g1250_qh64_a8w4", "mla_v41_g1250_qh64_a8w4_c", "mla_decode_sparse_g1250_qh64_ih_tdm_2src"] {
+    for n in ["mla_v41_g1250_qh64_a8w4", "mla_v41_g1250_qh64_a8w4_c", "mla_decode_sparse_g1250_qh64_ih_tdm_2src", "mla_decode_sparse_g1250_qh64_ih_tdm_kvsplit"] {
         let f = amdgpu_kernels::kernel_by_name(n).unwrap_or_else(|| panic!("missing kernel {n}"));
         let b = export_kernel_lean(&f, "gfx1250").unwrap_or_else(|e| panic!("export_kernel_lean({n}) failed: {e}"));
         if b.verify_shards.is_empty() {

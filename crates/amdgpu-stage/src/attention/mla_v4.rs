@@ -332,12 +332,15 @@ impl PipeBody for MlaV4Body {
                 s[i].push(sv[i]);
             }
         }
-        // sparse: the table entries of the lane's tokens (tokens 16 w + 8 g + r of each page; absolute position = page_lo * 64 + local)
+        // sparse: the table entries of the lane's tokens (each page clamped to `last_start <= (npages - 1) * 64` so odd/empty 2-page windows never read past initialized `TAB`)
         let mut valid: Vec<Vec<ValueId>> = Vec::new();
         if sparse {
             let tab0 = SlotIdx::new(Opnd::I32(0), Opnd::I32(0));
+            let last_start = self.last_start.unwrap();
             for pg in 0..PAGES {
-                let a0 = b.bind_i32(((ev(self.page_lo) * 64 + t.key0() + (64 * pg) + ev(w) * 16 + ev(g) * 8).max(0).min(MAX_POS + 256 - 8) << 2) + self.tab.base as i32);
+                let abs_pg = b.bind_i32(ev(self.page_lo) * 64 + t.key0() + (64 * pg));
+                let page_start = b.let_(Op::MinI32(Opnd::Val(abs_pg), Opnd::Val(last_start)));
+                let a0 = b.bind_i32(((ev(page_start) + ev(w) * 16 + ev(g) * 8).max(0).min(MAX_POS + 256 - 8) << 2) + self.tab.base as i32);
                 let ents: Vec<ValueId> = self.tab.at(&tab0).read(b, |b| {
                     let mut v = Vec::new();
                     for q in 0..2 {
@@ -767,17 +770,18 @@ pub fn build_decode(name: &str, cfg: DecodeCfg) -> Function {
                 Some(c) => b.let_(Op::MinI32(Opnd::Val(plo), Opnd::Val(c))),
                 None => plo,
             };
-            let n_raw = b.bind_i32(ev(phi) - ev(lo_c));
+            let n_raw = b.bind_i32(ev(phi) - ev(plo));
             let npl = b.bind_i32(ev(n_raw).max(1));
             let pend = b.bind_i32(ev(phi) * 64);
             let te = b.let_(Op::MinI32(Opnd::Val(tok_end), Opnd::Val(pend)));
-            let ctx = b.bind_i32((ev(te) - ev(lo_c) * 64).max(0));
+            let ctx = b.bind_i32((ev(te) - ev(plo) * 64).max(0));
             let page_last = b.bind_i32(ev(lo_c) + ev(npl) - 1);
             let last_start = b.bind_i32(ev(page_last) * 64);
             parts.push(PartVals { page_lo: lo_c, ctx, npl, page_last, last_start, ptr, rows });
         };
         {
-            mk(&mut b, lo, hi, ctx_tot, None, pkv, ntok_v);
+            let np_m1 = b.bind_i32(ev(npages) - 1);
+            mk(&mut b, lo, hi, ctx_tot, Some(np_m1), pkv, ntok_v);
         }
     }
     // ---- the Q stage: the fragments of every Q tile ----
@@ -1089,10 +1093,12 @@ pub fn build_decode(name: &str, cfg: DecodeCfg) -> Function {
             let w0 = b.cmp(CmpPred::Eq, CmpTy::I32, w, Opnd::I32(0));
             let ninf = b.c_f32(f32::NEG_INFINITY);
             let mut targets: Vec<(ValueId, ValueId)> = Vec::new();
+            let tid16 = b.bind_i32(ev(tid) * 16);
             for i in 0..nt as i32 {
                 let head0 = b.bind_i32(ev(hg) * heads_cta + i * rows);
-                let rb = b.bind_i32((ev(brow) * qh + ev(head0)) * (512 * out_elem) + ev(tid) * 16);
-                targets.push((head0, b.let_(Op::PtrAdd { base: Opnd::Val(pr), byte_off: Opnd::Val(rb) })));
+                let row_i = b.bind_i32(ev(brow) * qh + ev(head0));
+                let row_p = b.ptr_mad(pr, row_i, Opnd::I32(512 * out_elem));
+                targets.push((head0, b.let_(Op::PtrAdd { base: Opnd::Val(row_p), byte_off: Opnd::Val(tid16) })));
             }
             out.at(&SlotIdx::new(Opnd::I32(0), Opnd::I32(0))).read(b, |b| {
                 for i in 0..nt as i32 {
@@ -1215,6 +1221,7 @@ pub fn build_reduce_cfg(name: &str, fixed: Option<u32>, ahead: usize, nt: bool) 
     b.arg("L", DType::Ptr, 24, 8);
     b.arg("splits", DType::I32, 32, 4);
     b.arg("heads", DType::I32, 36, 4);
+    b.ka_range(36, 1, 128);
     b.ka_is(36, Ext::grid_x());
     let s_ext = match fixed {
         Some(s) => Ext::c(s as i64),
@@ -1257,28 +1264,31 @@ pub fn build_reduce_cfg(name: &str, fixed: Option<u32>, ahead: usize, nt: bool) 
             _ => unreachable!(),
         };
         let row = b.bind_i32((ev(bi) * ev(splits_v) + sv) * ev(nh) + ev(h));
-        let lo = b.bind_i32(ev(row) * 4);
-        let lp = b.let_(Op::PtrAdd { base: Opnd::Val(plp), byte_off: Opnd::Val(lo) });
+        let lp = b.ptr_mad(plp, row, Opnd::I32(4));
         let lse_u = b.let_(Op::LoadScalar { base: Opnd::Val(lp), byte_off: 0 });
         let lse = b.let_(Op::BitcastF32(Opnd::Val(lse_u)));
-        let oo = b.bind_i32(ev(row) * 2048 + ev(doff));
-        let op = b.let_(Op::PtrAdd { base: Opnd::Val(pop), byte_off: Opnd::Val(oo) });
+        let row_p = b.ptr_mad(pop, row, Opnd::I32(2048));
+        let op = b.let_(Op::PtrAdd { base: Opnd::Val(row_p), byte_off: Opnd::Val(doff) });
         let o4 = b.load_global_c(op, 0, MemTy::B128, cache);
         (lse, o4)
     };
     // one split's combine: (m, l, acc) -> (m', l', acc')
     let combine = |b: &mut FnBuilder, lse: ValueId, o4: ValueId, m: Opnd, l: Opnd, acc: [Opnd; 4]| -> (ValueId, ValueId, [ValueId; 4]) {
+        let s_ok = b.cmp(CmpPred::Gt, CmpTy::F32, lse, Opnd::F32(-1.0e37));
+        let mask_i = b.let_(Op::Select { ty: DType::I32, cond: Opnd::Val(s_ok), a: Opnd::I32(-1), b: Opnd::I32(0) });
         let t = b.mul_f32(lse, log2e);
         let mn = b.max_f32(m, t);
         let dm = b.sub_f32(m, mn);
         let a = b.exp2_f32(dm);
         let dt = b.sub_f32(t, mn);
-        let wg = b.exp2_f32(dt);
+        let wg0 = b.exp2_f32(dt);
+        let wg = b.let_(Op::Select { ty: DType::F32, cond: Opnd::Val(s_ok), a: Opnd::Val(wg0), b: Opnd::Val(zf) });
         let lsum0 = b.mul_f32(l, a);
         let lsum = b.add_f32(lsum0, wg);
         let mut out = [mn; 4];
         for i in 0..4usize {
-            let x = b.frag_slice(Opnd::Val(o4), i as u8, 1);
+            let x_raw = b.frag_slice(Opnd::Val(o4), i as u8, 1);
+            let x = b.let_(Op::AndI32(Opnd::Val(x_raw), Opnd::Val(mask_i)));
             let xf = f32_of(b, x);
             let sc = b.mul_f32(acc[i], a);
             let wx = b.mul_f32(xf, wg);
@@ -1286,14 +1296,82 @@ pub fn build_reduce_cfg(name: &str, fixed: Option<u32>, ahead: usize, nt: bool) 
         }
         (mn, lsum, out)
     };
-    let step = |b: &mut FnBuilder, s: Opnd, m: Opnd, l: Opnd, acc: [Opnd; 4]| -> (ValueId, ValueId, [ValueId; 4]) {
-        let (lse, o4) = load_split(b, s);
-        combine(b, lse, o4, m, l, acc)
-    };
     let (m_f, l_f, acc_f): (Opnd, Opnd, [Opnd; 4]) = match fixed {
+        Some(sn) if sn <= 32 => {
+            // Issue ONE vector `load_global_c(B32)` for all `sn <= 32` LSEs + `ahead` `OP` `load_global_c(B128)`s on `LOADcnt`
+            // (zero `Op::LoadScalar` SMEM <-> VMEM `XCNT == 0` transitions!), and combine via `v_pk_mul_f32` + `v_pk_add_f32`!
+            let sn_i = sn as i32;
+            let sl_lane = b.bind_i32(ev(lane).max(0).min(sn_i - 1));
+            let row_l = b.bind_i32((ev(bi) * sn_i + ev(sl_lane)) * ev(nh) + ev(h));
+            let lo_v = b.bind_i32(ev(row_l) * 4);
+            let lp_v = b.let_(Op::PtrAdd { base: Opnd::Val(plp), byte_off: Opnd::Val(lo_v) });
+            let lse_vec = b.load_global_c(lp_v, 0, MemTy::B32, cache);
+
+            let load_op = |b: &mut FnBuilder, si: i32| -> ValueId {
+                let row = b.bind_i32((ev(bi) * sn_i + si) * ev(nh) + ev(h));
+                let row_p = b.ptr_mad(pop, row, Opnd::I32(2048));
+                let op = b.let_(Op::PtrAdd { base: Opnd::Val(row_p), byte_off: Opnd::Val(doff) });
+                b.load_global_c(op, 0, MemTy::B128, cache)
+            };
+            let ahead = (sn as usize).min(ahead);
+            let mut op_q: Vec<ValueId> = (0..ahead as i32).map(|si| load_op(&mut b, si)).collect();
+
+            let z2 = b.let_(Op::Frag2Dup(Opnd::Val(zf)));
+            let mut m = neg;
+            let mut l = zf;
+            let mut acc01 = z2;
+            let mut acc23 = z2;
+            for si in 0..sn as usize {
+                if si + ahead < sn as usize {
+                    op_q.push(load_op(&mut b, (si + ahead) as i32));
+                }
+                let lse_u = b.read_lane(lse_vec, si as u8);
+                let lse = f32_of(&mut b, lse_u);
+                let o4 = op_q[si];
+                let s_ok = b.cmp(CmpPred::Gt, CmpTy::F32, lse, Opnd::F32(-1.0e37));
+                let mask_i = b.let_(Op::Select { ty: DType::I32, cond: Opnd::Val(s_ok), a: Opnd::I32(-1), b: Opnd::I32(0) });
+                let t = b.mul_f32(lse, log2e);
+                let mn = b.max_f32(m, t);
+                let dm = b.sub_f32(m, mn);
+                let a = b.exp2_f32(dm);
+                let dt = b.sub_f32(t, mn);
+                let wg0 = b.exp2_f32(dt);
+                let wg = b.let_(Op::Select { ty: DType::F32, cond: Opnd::Val(s_ok), a: Opnd::Val(wg0), b: Opnd::Val(zf) });
+                let a2 = b.let_(Op::Frag2Dup(Opnd::Val(a)));
+                let wg2 = b.let_(Op::Frag2Dup(Opnd::Val(wg)));
+                let ls0 = b.mul_f32(l, a);
+                l = b.add_f32(ls0, wg);
+                m = mn;
+
+                let w0 = b.frag_slice(Opnd::Val(o4), 0, 1);
+                let w1 = b.frag_slice(Opnd::Val(o4), 1, 1);
+                let w2 = b.frag_slice(Opnd::Val(o4), 2, 1);
+                let w3 = b.frag_slice(Opnd::Val(o4), 3, 1);
+                let m0 = b.let_(Op::AndI32(Opnd::Val(w0), Opnd::Val(mask_i)));
+                let m1 = b.let_(Op::AndI32(Opnd::Val(w1), Opnd::Val(mask_i)));
+                let m2_i = b.let_(Op::AndI32(Opnd::Val(w2), Opnd::Val(mask_i)));
+                let m3_i = b.let_(Op::AndI32(Opnd::Val(w3), Opnd::Val(mask_i)));
+                let x01 = b.frag2(m0, m1);
+                let x23 = b.frag2(m2_i, m3_i);
+                let s01 = b.pk_mul_f32(acc01, a2);
+                let g01 = b.pk_mul_f32(x01, wg2);
+                acc01 = b.pk_add_f32(s01, g01);
+                let s23 = b.pk_mul_f32(acc23, a2);
+                let g23 = b.pk_mul_f32(x23, wg2);
+                acc23 = b.pk_add_f32(s23, g23);
+            }
+            let u0 = b.frag_slice(Opnd::Val(acc01), 0, 1);
+            let u1 = b.frag_slice(Opnd::Val(acc01), 1, 1);
+            let u2 = b.frag_slice(Opnd::Val(acc23), 0, 1);
+            let u3 = b.frag_slice(Opnd::Val(acc23), 1, 1);
+            let f0 = f32_of(&mut b, u0);
+            let f1 = f32_of(&mut b, u1);
+            let f2 = f32_of(&mut b, u2);
+            let f3 = f32_of(&mut b, u3);
+            (Opnd::Val(m), Opnd::Val(l), [Opnd::Val(f0), Opnd::Val(f1), Opnd::Val(f2), Opnd::Val(f3)])
+        }
         Some(sn) => {
             let (mut m, mut l, mut acc) = (Opnd::Val(neg), Opnd::Val(zf), [Opnd::Val(zf); 4]);
-            // the loads run RED_AHEAD splits ahead of the combine (a window of in-flight loads: not one memory round trip per split, and not all 32 splits' registers at once)
             let ahead = (sn as usize).min(ahead);
             let mut loaded: Vec<(ValueId, ValueId)> = (0..ahead as i32).map(|si| load_split(&mut b, Opnd::I32(si))).collect();
             for si in 0..sn as usize {
@@ -1308,21 +1386,98 @@ pub fn build_reduce_cfg(name: &str, fixed: Option<u32>, ahead: usize, nt: bool) 
             (m, l, acc)
         }
         None => {
-            let init: Vec<(DType, Opnd)> = vec![(DType::I32, Opnd::Val(zero)), (DType::F32, Opnd::Val(neg)), (DType::F32, Opnd::Val(zf)), (DType::F32, Opnd::Val(zf)), (DType::F32, Opnd::Val(zf)), (DType::F32, Opnd::Val(zf)), (DType::F32, Opnd::Val(zf))];
+            // Unroll 4 splits per loop iteration with ONE vector `load_global_c(B32)` for the 4 LSEs (`lane 0..3` -> `read_lane`)
+            // + 4 concurrent `load_global_c(B128)` `OP` loads on `LOADcnt` (zero `Op::LoadScalar` SMEM<->VMEM `XCNT` stalls!) + `pk_mul_f32`/`pk_add_f32`!
+            let z2 = b.let_(Op::Frag2Dup(Opnd::Val(zf)));
+            let one = b.c_f32(1.0);
+            let init: Vec<(DType, Opnd)> = vec![
+                (DType::I32, Opnd::Val(zero)),
+                (DType::F32, Opnd::Val(neg)),
+                (DType::F32, Opnd::Val(zf)),
+                (DType::Frag2, Opnd::Val(z2)),
+                (DType::Frag2, Opnd::Val(z2)),
+            ];
             let v = b.begin_loop(&init);
             b.assume_trusted(v[0], Ext::c(0), Ext::sym("SPLITS") - Ext::c(1), "the loop exits at s >= splits");
-            let (m2, l2, a2) = step(&mut b, Opnd::Var(v[0]), Opnd::Var(v[1]), Opnd::Var(v[2]), [Opnd::Var(v[3]), Opnd::Var(v[4]), Opnd::Var(v[5]), Opnd::Var(v[6])]);
-            let s1 = b.bind_i32(amdgpu_dsl::varx(v[0]) + 1);
-            b.set_var(v[0], Opnd::Val(s1));
-            b.set_var(v[1], Opnd::Val(m2));
-            b.set_var(v[2], Opnd::Val(l2));
-            for i in 0..4 {
-                b.set_var(v[3 + i], Opnd::Val(a2[i]));
+            let s_base = b.add_i32(Opnd::Var(v[0]), Opnd::I32(0));
+
+            let sl_lane = b.bind_i32((ev(s_base) + ev(lane).min(3)).max(0).min(ev(splits_v) - 1));
+            let row_l = b.bind_i32((ev(bi) * ev(splits_v) + ev(sl_lane)) * ev(nh) + ev(h));
+            let lo_v = b.bind_i32(ev(row_l) * 4);
+            let lp_v = b.let_(Op::PtrAdd { base: Opnd::Val(plp), byte_off: Opnd::Val(lo_v) });
+            let lse_vec = b.load_global_c(lp_v, 0, MemTy::B32, cache);
+
+            let op_vecs: [ValueId; 4] = std::array::from_fn(|k| {
+                let sk = b.bind_i32((ev(s_base) + (k as i32)).max(0).min(ev(splits_v) - 1));
+                let row = b.bind_i32((ev(bi) * ev(splits_v) + ev(sk)) * ev(nh) + ev(h));
+                let row_p = b.ptr_mad(pop, row, Opnd::I32(2048));
+                let op = b.let_(Op::PtrAdd { base: Opnd::Val(row_p), byte_off: Opnd::Val(doff) });
+                b.load_global_c(op, 0, MemTy::B128, cache)
+            });
+
+            let mut m = b.add_f32(Opnd::Var(v[1]), Opnd::F32(0.0));
+            let mut l = b.add_f32(Opnd::Var(v[2]), Opnd::F32(0.0));
+            let mut acc01 = b.frag_slice(Opnd::Var(v[3]), 0, 2);
+            let mut acc23 = b.frag_slice(Opnd::Var(v[4]), 0, 2);
+            for k in 0..4usize {
+                let sk_raw = b.add_i32(s_base, Opnd::I32(k as i32));
+                let in_k = b.cmp(CmpPred::Lt, CmpTy::I32, sk_raw, splits_v);
+                let lse_u = b.read_lane(lse_vec, k as u8);
+                let lse = f32_of(&mut b, lse_u);
+                let lse_eff = b.let_(Op::Select { ty: DType::F32, cond: Opnd::Val(in_k), a: Opnd::Val(lse), b: Opnd::F32(-1.0e38) });
+                let s_ok = b.cmp(CmpPred::Gt, CmpTy::F32, lse_eff, Opnd::F32(-1.0e37));
+                let mask_i = b.let_(Op::Select { ty: DType::I32, cond: Opnd::Val(s_ok), a: Opnd::I32(-1), b: Opnd::I32(0) });
+                let t = b.mul_f32(lse_eff, log2e);
+                let mn_raw = b.max_f32(m, t);
+                let mn = b.let_(Op::Select { ty: DType::F32, cond: Opnd::Val(s_ok), a: Opnd::Val(mn_raw), b: Opnd::Val(m) });
+                let dm = b.sub_f32(m, mn);
+                let a_raw = b.exp2_f32(dm);
+                let a = b.let_(Op::Select { ty: DType::F32, cond: Opnd::Val(s_ok), a: Opnd::Val(a_raw), b: Opnd::Val(one) });
+                let dt = b.sub_f32(t, mn);
+                let wg0 = b.exp2_f32(dt);
+                let wg = b.let_(Op::Select { ty: DType::F32, cond: Opnd::Val(s_ok), a: Opnd::Val(wg0), b: Opnd::Val(zf) });
+                let a2 = b.let_(Op::Frag2Dup(Opnd::Val(a)));
+                let wg2 = b.let_(Op::Frag2Dup(Opnd::Val(wg)));
+                let ls0 = b.mul_f32(l, a);
+                l = b.add_f32(ls0, wg);
+                m = mn;
+
+                let o4 = op_vecs[k];
+                let w0 = b.frag_slice(Opnd::Val(o4), 0, 1);
+                let w1 = b.frag_slice(Opnd::Val(o4), 1, 1);
+                let w2 = b.frag_slice(Opnd::Val(o4), 2, 1);
+                let w3 = b.frag_slice(Opnd::Val(o4), 3, 1);
+                let m0 = b.let_(Op::AndI32(Opnd::Val(w0), Opnd::Val(mask_i)));
+                let m1 = b.let_(Op::AndI32(Opnd::Val(w1), Opnd::Val(mask_i)));
+                let m2_i = b.let_(Op::AndI32(Opnd::Val(w2), Opnd::Val(mask_i)));
+                let m3_i = b.let_(Op::AndI32(Opnd::Val(w3), Opnd::Val(mask_i)));
+                let x01 = b.frag2(m0, m1);
+                let x23 = b.frag2(m2_i, m3_i);
+                let s01 = b.pk_mul_f32(acc01, a2);
+                let g01 = b.pk_mul_f32(x01, wg2);
+                acc01 = b.pk_add_f32(s01, g01);
+                let s23 = b.pk_mul_f32(acc23, a2);
+                let g23 = b.pk_mul_f32(x23, wg2);
+                acc23 = b.pk_add_f32(s23, g23);
             }
-            let done = b.cmp(CmpPred::Ge, CmpTy::I32, s1, splits_v);
+            let s_nx = b.add_i32(s_base, Opnd::I32(4));
+            b.set_var(v[0], Opnd::Val(s_nx));
+            b.set_var(v[1], Opnd::Val(m));
+            b.set_var(v[2], Opnd::Val(l));
+            b.set_var(v[3], Opnd::Val(acc01));
+            b.set_var(v[4], Opnd::Val(acc23));
+            let done = b.cmp(CmpPred::Ge, CmpTy::I32, s_nx, splits_v);
             b.break_if(done);
             b.end_loop();
-            (Opnd::Var(v[1]), Opnd::Var(v[2]), [Opnd::Var(v[3]), Opnd::Var(v[4]), Opnd::Var(v[5]), Opnd::Var(v[6])])
+            let u0 = b.frag_slice(Opnd::Var(v[3]), 0, 1);
+            let u1 = b.frag_slice(Opnd::Var(v[3]), 1, 1);
+            let u2 = b.frag_slice(Opnd::Var(v[4]), 0, 1);
+            let u3 = b.frag_slice(Opnd::Var(v[4]), 1, 1);
+            let f0 = f32_of(&mut b, u0);
+            let f1 = f32_of(&mut b, u1);
+            let f2 = f32_of(&mut b, u2);
+            let f3 = f32_of(&mut b, u3);
+            (Opnd::Var(v[1]), Opnd::Var(v[2]), [Opnd::Val(f0), Opnd::Val(f1), Opnd::Val(f2), Opnd::Val(f3)])
         }
     };
     // O = acc / l (bf16), LSE = (m + log2 l) ln 2
@@ -1333,20 +1488,24 @@ pub fn build_reduce_cfg(name: &str, fixed: Option<u32>, ahead: usize, nt: bool) 
     let p0 = b.cvt_pk_bf16_f32(y[0], y[1]);
     let p1 = b.cvt_pk_bf16_f32(y[2], y[3]);
     let pk = b.frag_cat(&[Opnd::Val(p0), Opnd::Val(p1)]);
-    let orow = b.bind_i32((ev(bi) * ev(nh) + ev(h)) * 1024 + (ev(w) * 128 + ev(lane) * 4) * 2);
-    let pq = b.let_(Op::PtrAdd { base: Opnd::Val(po), byte_off: Opnd::Val(orow) });
-    b.store_global(pq, 0, pk, MemTy::B64, false);
+    let oh_row = b.bind_i32(ev(bi) * ev(nh) + ev(h));
+    let po_row = b.ptr_mad(po, oh_row, Opnd::I32(1024));
+    let col_b = b.bind_i32((ev(w) * 128 + ev(lane) * 4) * 2);
+    let pq = b.let_(Op::PtrAdd { base: Opnd::Val(po_row), byte_off: Opnd::Val(col_b) });
+    b.store_global_c(pq, 0, pk, MemTy::B64, false, CachePolicy::NT);
     let w0 = b.cmp(CmpPred::Eq, CmpTy::I32, w, Opnd::I32(0));
     b.begin_if(w0);
     let lg = b.log2_f32(lc);
     let s2 = b.add_f32(m_f, lg);
     let ln2 = b.c_f32(std::f32::consts::LN_2);
     let lse = b.mul_f32(s2, ln2);
-    let lo = b.bind_i32((ev(bi) * ev(nh) + ev(h)) * 4);
-    let pl2 = b.let_(Op::PtrAdd { base: Opnd::Val(pl), byte_off: Opnd::Val(lo) });
+    let pl2 = b.ptr_mad(pl, oh_row, Opnd::I32(4));
     b.store_global(pl2, 0, lse, MemTy::B32, false);
     b.end_if();
-    b.finish()
+    let mut f = b.finish();
+    f.kd.push(("inst_pref_size".into(), -1));
+    f.lower_opts.extend(["mode2".into(), "zeroc".into(), "mulshl".into()]);
+    f
 }
 
 // ------------------------------------------------------------------------------------------------------------------------------ MLA prefill (non-absorbed, hd192 / v128)

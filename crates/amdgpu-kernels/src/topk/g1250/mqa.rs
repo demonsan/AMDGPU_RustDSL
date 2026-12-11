@@ -155,11 +155,9 @@ pub fn build(name: &str, cfg: MqaCfg) -> Function {
     let w = b.read_first_lane(wv);
     let m = b.let_(Op::AndI32(Opnd::Val(lane), Opnd::I32(15)));
     let g = b.let_(Op::LshrI32(Opnd::Val(lane), Opnd::I32(4)));
-    // (the CTA's first row; `min(.., T - 1)` is a no-op of a launch of ceil(T / 16) CTAs and proves the page table row)
+    // (the CTA's first row: `16 * bx` lies inside `16 * grid.x` for the padded per-row tensors, and `page_id` clamps to `T - 1` for `page_table`)
     let t0 = if cfg.regime == MqaRegime::RowGrp {
-        let r0 = b.bind_i32(ev(bx) * MQA_ROWGRP as i32);
-        let tm1 = b.bind_i32(ev(t_v) - 1);
-        b.let_(Op::MinI32(Opnd::Val(r0), Opnd::Val(tm1)))
+        b.bind_i32(ev(bx) * MQA_ROWGRP as i32)
     } else {
         bx
     };

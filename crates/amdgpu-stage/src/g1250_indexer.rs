@@ -3217,7 +3217,13 @@ impl MqaBody {
         let gl = &self.gl;
         let pc0 = b.let_(Op::MinI32(Opnd::Val(p), Opnd::Val(gl.page_last)));
         let pc = b.bind_i32(ev(pc0).max(0));
-        let ent = b.bind_i32((ev(gl.t0) * ev(gl.mp) + ev(pc)) << 2);
+        let tp = if gl.cfg.regime == MqaRegime::RowGrp {
+            let tm1 = b.bind_i32(ev(gl.t_v) - 1);
+            b.let_(Op::MinI32(Opnd::Val(gl.t0), Opnd::Val(tm1)))
+        } else {
+            gl.t0
+        };
+        let ent = b.bind_i32((ev(tp) * ev(gl.mp) + ev(pc)) << 2);
         let pe = b.ptr_add(gl.ptab, ent);
         let v = b.load_global(pe, 0, MemTy::B32);
         let pid = b.read_first_lane(v);

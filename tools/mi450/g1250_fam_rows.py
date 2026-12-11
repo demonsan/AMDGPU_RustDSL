@@ -311,7 +311,7 @@ def swiglu_case(case, M, D, mx, preshuf, suffix, dotime, limit=10.0):
 
 def fam_swiglu(case, dotime):
     sweep = '--sweep' in sys.argv
-    cfgs = {'S': (4, 2304, ['_s', '']), 'M': (128, 2304, ['_s', '']), 'L': (4096, 18432, ['_s', '_nt', ''])}
+    cfgs = {'S': (4, 2304, ['_s_lb', '_s', '']), 'M': (128, 2304, ['_s_lb', '_s', '']), 'L': (4096, 18432, ['_sn_lb', '_s_lb', '_sn', '_s', '_nt', ''])}
     if sweep:   # the steps-per-wave variants of the 2-D tile, mxfp8 natural layout only
         cfgs = {'S': (4, 2304, ['_s', '_t2', '_t4', '']), 'M': (128, 2304, ['_s', '_t2', '_t4', '']), 'L': (4096, 18432, ['_s', '_sn', '_t2', '_t4', '_nt_t1', '_nt_t2', '_nt', ''])}
     for c, (M, D, sufs) in cfgs.items():

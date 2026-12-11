@@ -217,7 +217,7 @@ fn the_gfx1250_mla_rules_plan_decode_prefill_and_compress() {
         "mla_decode_g1250_qh32_ih_kvsplit",
         "mla_decode_g1250_qh128_ih_kvsplit",
         "mla_decode_sparse_g1250_qh16_kvsplit",
-        "mla_decode_sparse_g1250_qh64_ih_2src_kvsplit",
+        "mla_decode_sparse_g1250_qh64_ih_tdm_2src_kvsplit",
         "mla_prefill_g1250_a8w8_m32x8",
         "mla_prefill_g1250_bf16_m32x8_causal_sparse",
         "fused_compress_kv_g1250_r4_d512_bf16",

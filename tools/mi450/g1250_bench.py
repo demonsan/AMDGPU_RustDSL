@@ -68,6 +68,8 @@ class Kern:
         self.cluster = (0, 0, 0)
         if '_c4x4' in name:
             self.cluster = (4, 4, 1)
+        elif '_c4x2' in name:
+            self.cluster = (4, 2, 1)
         elif '_c4x1' in name:
             self.cluster = (4, 1, 1)
         elif '_c2x1' in name:

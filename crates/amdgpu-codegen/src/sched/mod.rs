@@ -173,7 +173,8 @@ pub(crate) fn schedule_blocks(m: &mut MFunction, o: &Options, stats: &mut Stats)
     if !o.reorder && !o.any_region(|r| r.reorder) {
         return Ok(());
     }
-    depgraph::WMMA_WAR.with(|c| c.set(o.wmma_war));
+    let prev_fn_ww = depgraph::WMMA_WAR.with(|c| c.replace(o.wmma_war));
+    let res = (|| -> Result<(), String> {
         let lv = liveness::compute(m);
         for bi in 0..m.blocks.len() {
             stats.blocks += 1;
@@ -185,7 +186,10 @@ pub(crate) fn schedule_blocks(m: &mut MFunction, o: &Options, stats: &mut Stats)
             if insts.len() < 2 {
                 continue;
             }
-            if regional {
+            if insts.iter().all(|i| i.phased) {
+                continue;
+            }
+            if regional || insts.iter().any(|i| i.phased) {
                 schedule_block_runs(m, bi, o, &lv, stats)?;
                 continue;
             }
@@ -197,7 +201,7 @@ pub(crate) fn schedule_blocks(m: &mut MFunction, o: &Options, stats: &mut Stats)
             let term = m.blocks[bi].term.clone();
             let xb = o.alu_across_barrier;
             let g = depgraph::build(m, &insts, &term, xb);
-            let mut r = list::schedule_best(m, &insts, &g, &lv.live_in[bi], &lv.live_out[bi], o.max_vgprs as i64, false);
+            let mut r = list::with_msb_tie(o.msb_tie, || list::schedule_best(m, &insts, &g, &lv.live_in[bi], &lv.live_out[bi], o.max_vgprs as i64, false));
             // a woven window: its own graph lets ALU (the WMMAs) cross the barriers (memory never does), verified with the same rule
             let mut xb = xb;
             if let (Some(p), true) = (o.sweave, sweave::qualifies(&insts)) {
@@ -219,7 +223,10 @@ pub(crate) fn schedule_blocks(m: &mut MFunction, o: &Options, stats: &mut Stats)
             stats.peak_after = stats.peak_after.max(r.peak_after);
             m.blocks[bi].insts = apply_perm(&insts, &r.perm);
         }
-    Ok(())
+        Ok(())
+    })();
+    depgraph::WMMA_WAR.with(|c| c.set(prev_fn_ww));
+    res
 }
 
 /// A block with weave regions: every maximal run of one region is scheduled by itself with the region's options (an authored / `rewait` run keeps its order); the live sets at the ends of
@@ -244,38 +251,53 @@ fn schedule_block_runs(m: &mut MFunction, bi: usize, o: &Options, lv: &liveness:
     }
     let ro = o.region_options();
     let mut out: Vec<MInst> = Vec::with_capacity(n);
-    for (lo, hi, rid) in region::runs(o, &insts) {
+    for (lo0, hi0, rid) in region::runs(o, &insts) {
         let opt = &ro[region::region_index(o, rid)];
-        let run: Vec<MInst> = insts[lo..hi].to_vec();
-        // explicit partial waits count outstanding operations by program order; markers belong to the phase pass
-        if !opt.reorder || run.len() < 2 || run.iter().any(|i| matches!(i.op, MOp::SWaitLgkm | MOp::SWaitVm) && i.imm != 0) || phase::has_markers(&run) {
-            if opt.reorder {
-                stats.skipped += 1;
+        // Further split any region run around `phased` sub-slices so `sched-phase`-authored runs stay intact while surrounding code schedules freely.
+        let mut sub_lo = lo0;
+        while sub_lo < hi0 {
+            let is_ph = insts[sub_lo].phased;
+            let mut sub_hi = sub_lo + 1;
+            while sub_hi < hi0 && insts[sub_hi].phased == is_ph {
+                sub_hi += 1;
             }
-            out.extend(run);
-            continue;
-        }
-        let t_run = if hi == n { term.clone() } else { Term::Endpgm };
-        let g = depgraph::build(m, &run, &t_run, xb);
-        let mut r = list::with_msb_tie(o.msb_tie, || list::schedule_best(m, &run, &g, &before[lo], &before[hi], opt.max_vgprs as i64, false));
-        let mut xb = xb;
-        if let (Some(p), true) = (o.sweave, sweave::qualifies(&run)) {
-            let gw = depgraph::build(m, &run, &t_run, true);
-            if let Some(perm) = sweave::order(&run, &gw, p) {
-                r.perm = perm;
-                xb = true;
+            let (lo, hi) = (sub_lo, sub_hi);
+            sub_lo = sub_hi;
+            let run: Vec<MInst> = insts[lo..hi].to_vec();
+            if is_ph || !opt.reorder || run.len() < 2 || run.iter().any(|i| matches!(i.op, MOp::SWaitLgkm | MOp::SWaitVm) && i.imm != 0) || phase::has_markers(&run) {
+                if opt.reorder && !is_ph {
+                    stats.skipped += 1;
+                }
+                out.extend(run);
+                continue;
             }
+            let t_run = if hi == n { term.clone() } else { Term::Endpgm };
+            let prev_ww = depgraph::WMMA_WAR.with(|c| c.replace(opt.wmma_war));
+            let g = depgraph::build(m, &run, &t_run, xb);
+            let mut r = list::with_msb_tie(o.msb_tie, || list::schedule_best(m, &run, &g, &before[lo], &before[hi], opt.max_vgprs as i64, false));
+            let mut xb = xb;
+            if let (Some(p), true) = (o.sweave, sweave::qualifies(&run)) {
+                let gw = depgraph::build(m, &run, &t_run, true);
+                if let Some(perm) = sweave::order(&run, &gw, p) {
+                    r.perm = perm;
+                    xb = true;
+                }
+            }
+            let ver = if o.verify {
+                verify::check_perm(m, &run, &r.perm, &t_run, xb).map_err(|e| format!("schedule verification failed in block {bi} (region {rid}): {e}"))
+            } else {
+                Ok(())
+            };
+            depgraph::WMMA_WAR.with(|c| c.set(prev_ww));
+            ver?;
+            stats.scheduled += 1;
+            stats.moved += r.perm.iter().enumerate().filter(|(k, p)| *k != **p).count();
+            stats.est_before += r.est_before as u64;
+            stats.est_after += r.est_after as u64;
+            stats.peak_before = stats.peak_before.max(r.peak_before);
+            stats.peak_after = stats.peak_after.max(r.peak_after);
+            out.extend(apply_perm(&run, &r.perm));
         }
-        if o.verify {
-            verify::check_perm(m, &run, &r.perm, &t_run, xb).map_err(|e| format!("schedule verification failed in block {bi} (region {rid}): {e}"))?;
-        }
-        stats.scheduled += 1;
-        stats.moved += r.perm.iter().enumerate().filter(|(k, p)| *k != **p).count();
-        stats.est_before += r.est_before as u64;
-        stats.est_after += r.est_after as u64;
-        stats.peak_before = stats.peak_before.max(r.peak_before);
-        stats.peak_after = stats.peak_after.max(r.peak_after);
-        out.extend(apply_perm(&run, &r.perm));
     }
     m.blocks[bi].insts = out;
     Ok(())

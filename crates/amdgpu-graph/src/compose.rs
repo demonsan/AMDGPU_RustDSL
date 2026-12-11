@@ -398,8 +398,8 @@ mod tests {
         let c = g1250_mla_decode(256, 64, 4096, 256).unwrap();
         assert_eq!((c.splits, c.tile, c.kernels.len()), (1, Some((64, 64)), 1));
         let c = g1250_mla_sparse(4, 32, 1024, true, 256).unwrap();
-        assert_eq!(c.kernels[0], "mla_decode_sparse_g1250_qh32_2src_kvsplit");
-        assert_eq!(g1250_mla_prefill("bf16", true, false, 2048).unwrap().kernels, vec!["mla_prefill_g1250_bf16_hd192_v128_causal".to_string()]);
+        assert_eq!(c.kernels[0], "mla_decode_sparse_g1250_qh32_ih_tdm_2src_kvsplit");
+        assert_eq!(g1250_mla_prefill("bf16", true, false, 2048).unwrap().kernels, vec!["mla_prefill_g1250_bf16_m32x8_causal".to_string()]);
         assert_eq!(g1250_compress_kv(2, "bf16", 512).unwrap().kernels, vec!["fused_compress_kv_g1250_r2_d512_bf16".to_string()]);
         assert!(g1250_mla_decode(1, 24, 64, 256).is_none() && g1250_mla_prefill("bf16", false, false, 100).is_none());
     }

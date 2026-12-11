@@ -109,17 +109,17 @@ fn gfx1250_cost(op: MOp, c: OpCost) -> OpCost {
     match c.pipe {
         Pipe::Mfma => match op {
             MOp::VWmmaF32_16x16x64Fp8 | MOp::VWmmaF32_16x16x64Fp8Z | MOp::VWmmaScaleF32_16x16x128F4F4 | MOp::VWmmaScaleF32_16x16x128F4F4Z | MOp::VWmmaScale16F32_16x16x128F4F4 | MOp::VWmmaScale16F32_16x16x128F4F4Z => co(Pipe::Mfma, 4, 4, 4, g),
-            MOp::VWmmaF32_16x16x128Fp8 | MOp::VWmmaF32_16x16x128Fp8Z | MOp::VWmmaScaleF32_32x16x128F4 | MOp::VWmmaScaleF32_32x16x128F4Z => co(Pipe::Mfma, 8, 8, 8, g),
-            MOp::VWmmaF32_16x16x32Bf16 | MOp::VWmmaF32_16x16x32Bf16Z | MOp::VWmmaScaleF32_16x16x128F8F8 | MOp::VWmmaScaleF32_16x16x128F8F8Z | MOp::VWmmaScaleF32_16x16x128F8F4 | MOp::VWmmaScaleF32_16x16x128F8F4Z | MOp::VWmmaScaleF32_16x16x128F4F8 | MOp::VWmmaScaleF32_16x16x128F4F8Z | MOp::VWmmaScale16F32_16x16x128F8F8 | MOp::VWmmaScale16F32_16x16x128F8F8Z | MOp::VWmmaScale16F32_16x16x128F8F4 | MOp::VWmmaScale16F32_16x16x128F8F4Z | MOp::VWmmaScale16F32_16x16x128F4F8 | MOp::VWmmaScale16F32_16x16x128F4F8Z => co(Pipe::Mfma, 8, 8, 8, g),
+            MOp::VWmmaF32_16x16x32Bf16 | MOp::VWmmaF32_16x16x32Bf16Z => co(Pipe::Mfma, 5, 8, 8, g),
+            MOp::VWmmaF32_16x16x128Fp8 | MOp::VWmmaF32_16x16x128Fp8Z | MOp::VWmmaScaleF32_32x16x128F4 | MOp::VWmmaScaleF32_32x16x128F4Z | MOp::VWmmaScaleF32_16x16x128F8F8 | MOp::VWmmaScaleF32_16x16x128F8F8Z | MOp::VWmmaScaleF32_16x16x128F8F4 | MOp::VWmmaScaleF32_16x16x128F8F4Z | MOp::VWmmaScaleF32_16x16x128F4F8 | MOp::VWmmaScaleF32_16x16x128F4F8Z | MOp::VWmmaScale16F32_16x16x128F8F8 | MOp::VWmmaScale16F32_16x16x128F8F8Z | MOp::VWmmaScale16F32_16x16x128F8F4 | MOp::VWmmaScale16F32_16x16x128F8F4Z | MOp::VWmmaScale16F32_16x16x128F4F8 | MOp::VWmmaScale16F32_16x16x128F4F8Z => co(Pipe::Mfma, 8, 8, 8, g),
             _ => c,
         },
         Pipe::Valu => match op {
             MOp::VMulLoU32 | MOp::VMulHiU32 => c_(Pipe::Valu, 1, 8, g),
             _ => c_(Pipe::Valu, 1, 5, g),
         },
-        Pipe::Trans => c_(Pipe::Trans, 1, 8, g),
-        Pipe::Lds => c_(Pipe::Lds, c.issue.min(4).max(1), 20, g),
-        Pipe::Smem => c_(Pipe::Smem, 1, 20, g),
+        Pipe::Trans => c_(Pipe::Trans, 2, 8, g),
+        Pipe::Lds => c_(Pipe::Lds, c.issue.min(4).max(1), 52, g),
+        Pipe::Smem => c_(Pipe::Smem, 1, 28, g),
         Pipe::Salu => c_(Pipe::Salu, 1, 2, g),
         Pipe::Vmem => c_(Pipe::Vmem, c.issue.min(4).max(1), 320, g),
         Pipe::Ctrl => c,

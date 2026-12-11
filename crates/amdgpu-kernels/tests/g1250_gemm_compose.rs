@@ -509,7 +509,7 @@ fn the_swapped_fp4_atom_and_the_carry_have_their_signatures() {
         }
         let name = format!("{base}_etdm_carry");
         let c = compile(&name).unwrap_or_else(|e| panic!("{e}"));
-        assert_eq!(loads_before_first_store(&c.asm), 8, "{name}: the next tile's K slots 0 and 1 (4 loads each) before the first tensor store");
+        assert_eq!(loads_before_first_store(&c.asm), 2, "{name}: the next tile's K slots 0 and 1 (1 branchless tensor_load_by_wave per slot = 4 loads across the 4 waves) before the first tensor store");
         let field = |k: &str| -> i64 { c.asm.lines().find_map(|l| l.trim().strip_prefix(k)).and_then(|v| v.trim().parse().ok()).unwrap_or_else(|| panic!("{name}: {k}")) };
         assert!(field(".group_segment_fixed_size:") <= 320 * 1024, "{name}: LDS");
         assert_eq!(field(".private_segment_fixed_size:"), 0, "{name}: scratch (no spill)");

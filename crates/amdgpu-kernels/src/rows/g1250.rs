@@ -148,6 +148,10 @@ pub fn spec_of(name: &str) -> Option<Spec> {
         if out == Out::Bf16 && preshuf {
             return None;
         }
+        let (tail, lb) = match tail.strip_suffix("_lb") {
+            Some(t) => (t, true),
+            None => (tail, false),
+        };
         // an optional `_t<steps>` (1 | 2 | 4): the steps per wave of the 2-D tile (the base form: 8)
         let (tail, tsel) = match tail.rsplit_once("_t") {
             Some((h, t)) if matches!(t, "1" | "2" | "4") => (h, Some(parse_u32(t)?)),
@@ -160,8 +164,8 @@ pub fn spec_of(name: &str) -> Option<Spec> {
         let (r, w, nt, s) = regime(tail.strip_prefix('d')?)?;
         let d = parse_u32(r)?;
         let steps = d / 256;
-        let tile = if s { 1 } else { tsel.unwrap_or(steps.min(8)) };
-        return (rslots == 1 && ok_n(d) && w == 1 && !pk && !one).then_some(Spec { body: Body::Swiglu, out, n: d, nt, tile, snt, ..base });
+        let tile = if lb { 4 } else if s { 1 } else { tsel.unwrap_or(steps.min(8)) };
+        return (rslots == 1 && ok_n(d) && w == 1 && !pk && !one && (!lb || (s && matches!(out, Out::Mx(_)) && tsel.is_none()))).then_some(Spec { body: Body::Swiglu, out, n: d, nt, tile, snt, lb, ..base });
     }
     // dual_rmsnorm_quant_mxfp8[_kbf16]_g1250_[preshuf_]q<Q>_kv<KV>
     if let Some(t) = family.strip_prefix("dual_rmsnorm_quant_") {
@@ -347,7 +351,7 @@ pub(crate) fn q_row_bytes(dtype: MxDtype, n: u32) -> i64 {
 
 pub(crate) fn finish(b: FnBuilder, s: &Spec) -> Function {
     let mut f = b.finish();
-    if s.nt {
+    if s.nt || s.snt {
         f.kd.push(("clause".into(), 1));
     }
     // a kernarg segment past the 16 preloaded dwords (the dual kernel: 8 pointers + M + eps = 18) would make `M` / `eps` a dependent `s_load` that gates every
@@ -645,8 +649,8 @@ fn build_dual(name: &str, s: Spec, n1: u32, kbf16: bool) -> Function {
 
 fn build_swiglu(name: &str, s: Spec) -> Function {
     let d = s.n;
-    let geom = RowGeom::tile(d, s.tile);
-    let mut fb = FnBuilder::new(name, ROW_THREADS);
+    let geom = if s.lb { RowGeom::tile_lb(d) } else { RowGeom::tile(d, s.tile) };
+    let mut fb = FnBuilder::new(name, geom.threads());
     let b = &mut fb;
     let quant = matches!(s.out, Out::Mx(_));
     let a = abi(b, if quant { &["x", "q", "scale"] } else { &["x", "out"] }, quant && s.preshuf, false, true);
@@ -654,7 +658,8 @@ fn build_swiglu(name: &str, s: Spec) -> Function {
     if let Some(ms) = a.ms_off {
         b.ka_range(ms, 1, 65535 + 31);
     }
-    b.grid_is(0, Ext::c(geom.tiles_per_row().div_ceil(8) as i64));
+    let waves_cta = geom.threads() / 32;
+    b.grid_is(0, Ext::c(geom.tiles_per_row().div_ceil(waves_cta) as i64));
     b.grid_is(1, Ext::ka(a.m_off));
     if s.nt {
         b.sym_range("MT", 1, mmax_for(4 * d as i64).min(65535));
@@ -666,18 +671,23 @@ fn build_swiglu(name: &str, s: Spec) -> Function {
     let g = glue(b, &a);
     let cx = RowCtx::tile_mode(b, geom, g.m);
     let cache = cache_of(&s);
+    let load_cache = if s.snt { CachePolicy::NT } else { cache };
     let r_x = desc_rows(b, g.p("x"), g.m, 4 * d as i64);
-    let dst = out_dst(b, &g, s.out, s.preshuf, d, po, ps);
     let src = load_src(&s, r_x, g.p("x"));
-    let (ld, gate) = row_load_bf16_stage(b, &cx, "gate", src, 4 * d as i64, 0, cache);
+    let (ld, gate) = row_load_bf16_stage(b, &cx, "gate", src, 4 * d as i64, 0, load_cache);
     ld.emit(b);
-    let (ld, up) = row_load_bf16_stage(b, &cx, "up", src, 4 * d as i64, 2 * d as i64, cache);
+    let (ld, up) = row_load_bf16_stage(b, &cx, "up", src, 4 * d as i64, 2 * d as i64, load_cache);
     ld.emit(b);
+    let dst = out_dst(b, &g, s.out, s.preshuf, d, po, ps);
     let (sw, y) = swiglu_limit_stage(b, &cx, &gate, &up, g.lim, false);
     let mut insts = vec![sw];
     let store_cache = if s.snt { CachePolicy::NT } else { cache };
     tail_stages(b, &cx, y, s.out, s.preshuf, &dst, store_cache, &mut insts);
-    emit_tail(b, "swiglu", insts, &[geom.steps()]);
+    if s.lb {
+        emit_tail_seq(b, "swiglu", insts);
+    } else {
+        emit_tail(b, "swiglu", insts, &[geom.steps()]);
+    }
     finish(fb, &s)
 }
 

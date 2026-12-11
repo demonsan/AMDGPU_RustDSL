@@ -167,6 +167,12 @@ impl MxTile {
     pub const T256X256W4: MxTile = MxTile { bm: 256, bn: 256, wm: 2, wn: 2, cx: 1, cy: 1 };
     /// the 2 x 2-wave `256x256` tile in a 4 x 4 workgroup cluster
     pub const T256X256W4_C4X4: MxTile = MxTile { bm: 256, bn: 256, wm: 2, wn: 2, cx: 4, cy: 4 };
+    /// the 2 x 2-wave `256x256` tile in a 4 x 2 (`8`-WGP) workgroup cluster (`32` clusters = all `256` WGPs active)
+    pub const T256X256W4_C4X2: MxTile = MxTile { bm: 256, bn: 256, wm: 2, wn: 2, cx: 4, cy: 2 };
+    /// the 2 x 2-wave `128x128`, `128x256` and `256x128` tiles in a 4 x 4 (`16`-WGP) workgroup cluster (`<= 4`-WG multicast, finer wave quantization & `<= 512` VGPRs)
+    pub const T128X128W4_C4X4: MxTile = MxTile { bm: 128, bn: 128, wm: 2, wn: 2, cx: 4, cy: 4 };
+    pub const T128X256W4_C4X4: MxTile = MxTile { bm: 128, bn: 256, wm: 2, wn: 2, cx: 4, cy: 4 };
+    pub const T256X128W4_C4X4: MxTile = MxTile { bm: 256, bn: 128, wm: 2, wn: 2, cx: 4, cy: 4 };
     /// 16 x 16 blocks per wave along M / N.
     pub fn tm(&self) -> i32 {
         self.bm / (16 * self.wm)
@@ -269,13 +275,15 @@ pub struct MxGemmCfg {
     pub rs: bool,
     /// `_fcp`: flat 16-cluster persistent launch (`grid = (min(16, CX*CY) * 4, 4, 1)` = up to 256 workgroups = 100 % of MI450 WGPs, M-major cluster order `cy = cid % CY, cx = cid / CY`)
     pub fcp: bool,
-    /// `_xcd`: AID-pinned column-major cluster swizzle on balanced persistent cluster grids (`cy_log = lin % gcs, cx_log = lin / gcs` where `lin = cyid * ncx + cxid`: keeps every 1024-column B-slab inside one AID's 96 MB GL2 cache)
+    /// `_xcd`: XCD-aware column-major cluster swizzle on balanced persistent cluster grids
     pub xcd: bool,
+    /// `_ph`: declarative `sched_pattern` hint on Quadrant 3 of `window_q4` so next-window seed `ds_load`s interleave across Q3 WMMAs instead of bunching at block end
+    pub phase_q4: bool,
 }
 
 impl MxGemmCfg {
     pub fn new(kind: MxGemmKind, tile: MxTile) -> MxGemmCfg {
-        MxGemmCfg { kind, tile, slots: 2, split_k: false, batch: false, pad: true, lock: tile.clustered(), relax: false, ldahead: false, split: false, coop: false, seg_sep: false, bpre: false, persist: false, fused_splits: 0, sshuf: false, q4: false, etdm: false, carry: false, scale_row1: false, db: false, u4: false, f4_32x16: false, rs: false, fcp: false, xcd: false }
+        MxGemmCfg { kind, tile, slots: 2, split_k: false, batch: false, pad: true, lock: tile.clustered(), relax: false, ldahead: false, split: false, coop: false, seg_sep: false, bpre: false, persist: false, fused_splits: 0, sshuf: false, q4: false, etdm: false, carry: false, scale_row1: false, db: false, u4: false, f4_32x16: false, rs: false, fcp: false, xcd: false, phase_q4: false }
     }
     /// The A / B slots of the configuration each fit one 64 KB LDS segment and the ring has the 2 slots of the segment layout.
     pub fn seg_sep_ok(&self) -> bool {
@@ -359,12 +367,12 @@ impl MxGemmCfg {
     }
     pub fn check(&self) {
         self.tile.check();
-        assert!(!self.sshuf || (self.kind.scaled() && self.kind.nsub() == 1 && (!self.coop || self.q4 || self.tile.waves() >= 4) && (!self.tile.clustered() || self.q4) && self.tile.bm % 32 == 0 && self.tile.bn % 32 == 0
+        assert!(!self.sshuf || (self.kind.scaled() && self.kind.nsub() <= 2 && (!self.coop || self.q4 || self.tile.waves() >= 4) && (!self.tile.clustered() || self.q4) && self.tile.bm % 32 == 0 && self.tile.bn % 32 == 0
             && [self.tile.bm, self.tile.bn].iter().all(|&r| (r / self.tile.waves()) % 32 == 0 || (r / 32 <= self.tile.waves() && ((r / 32) as u32).is_power_of_two() && (self.tile.waves() as u32).is_power_of_two()))),
-            "MxGemmCfg: shuffled scales need one atom per slot, 32-row chunks (a wave slice of whole chunks, or at most one chunk per wave)");
+            "MxGemmCfg: shuffled scales need nsub <= 2, 32-row chunks (a wave slice of whole chunks, or at most one chunk per wave)");
         assert!(
-            !self.q4 || (self.kind.scaled() && self.kind.nsub() == 1 && self.tile.tm() % 2 == 0 && self.tile.tn() % 2 == 0 && !self.lock && self.slots >= 3 && self.relax && !self.split_k && !self.batch && self.fused_splits == 0 && !self.db),
-            "MxGemmCfg: the 4-quadrant window needs a scaled kind with one atom per slot, even tm / tn, a relaxed ring of >= 3 slots, no cluster / coop / split-K / batch"
+            !self.q4 || (self.kind.scaled() && self.kind.nsub() == 1 && self.tile.tm() % 2 == 0 && self.tile.tn() % 2 == 0 && !self.lock && self.slots >= 3 && self.relax && !self.split_k && self.fused_splits == 0 && !self.db),
+            "MxGemmCfg: the 4-quadrant window needs a scaled kind with one atom per slot, even tm / tn, a relaxed ring of >= 3 slots, no lock / split-K"
         );
         assert!(
             !self.db || (self.kind.scaled() && self.kind.nsub() == 1 && self.tile.tm() >= 4 && self.tile.tn() >= 2 && !self.lock && self.slots >= 3 && self.relax && !self.q4),
@@ -382,7 +390,10 @@ impl MxGemmCfg {
         assert!(!(self.split_k && self.batch), "MxGemmCfg: split-K and batch both use grid z");
         assert!(!self.bpre || (self.tile.bn % (16 * self.tile.waves()) == 0 && !self.seg_sep && (!self.coop || self.q4 || self.tile.waves() >= 4)), "MxGemmCfg: a pre-shuffled B tile splits into 16-row blocks over the waves (no `seg_sep`: the ring is already planar)");
         assert!(!self.persist || (!self.split_k && !self.batch), "MxGemmCfg: the persistent tile loop is the plain (no split-K / batch) launch");
-        assert!(!self.fcp || (self.persist && self.tile == MxTile::T256X256W4_C4X4 && !self.split_k && !self.batch && self.fused_splits == 0), "MxGemmCfg: fcp requires persistent 256x256w4_c4x4");
+        assert!(
+            !self.fcp || (self.persist && matches!(self.tile, MxTile::T256X256W4_C4X4 | MxTile::T256X256W4_C4X2 | MxTile::T128X256W4_C4X4 | MxTile::T256X128W4_C4X4 | MxTile::T128X128W4_C4X4) && !self.split_k && !self.batch && self.fused_splits == 0),
+            "MxGemmCfg: fcp requires persistent w4_c4x4 or c4x2"
+        );
         assert!(self.fused_splits == 0 || (self.split_k && self.fused_splits >= 2 && !self.tile.clustered() && !self.persist && (self.tile.bm as u32).is_power_of_two() && (self.tile.bn as u32).is_power_of_two()
             && (self.tile.bm * self.tile.bn / 4) % (self.tile.waves() * 32) == 0), "MxGemmCfg: the fused split-K reduction is the plain split-K kernel (S >= 2, no cluster / persistent, power-of-two tile)");
         assert!(!((self.split_k || self.batch) && self.tile.clustered()), "MxGemmCfg: no grid z in a cluster launch (WorkgroupIdZ is not the workgroup position there)");
@@ -538,6 +549,8 @@ pub struct MxGemmBody {
     pub leader: Option<ValueId>,
     /// cooperative loads: the wave-uniform condition under which this wave issues the load of A / B / SA / SB (None: every wave issues it)
     pub act: [Option<ValueId>; 4],
+    /// 4-wave cooperative branchless TDM selector (`wid in 0..=3` -> `[A, B, SA, SB]` via `tensor_load_by_wave` + `tdmsel` `s_cselect`)
+    pub coop_wid: Option<ValueId>,
     /// `MxGemmCfg::q4`: the loop-carried first-half fragments of the next window (default / empty otherwise)
     pub q4: Q4Seeds,
     /// `MxGemmCfg::carry`: the wave-uniform condition `first output tile of this workgroup` (the prologue issues the K slots the previous tile carried only on the first tile); None otherwise
@@ -712,21 +725,25 @@ impl MxGemmBody {
         let mut v = Vec::new();
         if a_half.is_some() {
             for i in 0..hm {
-                for c in 0..ac {
-                    v.push(Q4Job::A(i, c));
-                }
                 if !self.cfg.scale_row1 || i % 2 == 0 {
                     v.push(Q4Job::Sa(i));
+                }
+            }
+            for i in 0..hm {
+                for c in 0..ac {
+                    v.push(Q4Job::A(i, c));
                 }
             }
         }
         if b_half.is_some() {
             for j in 0..hn {
-                for c in 0..bc {
-                    v.push(Q4Job::B(j, c));
-                }
                 if !self.cfg.scale_row1 || j % 2 == 0 {
                     v.push(Q4Job::Sb(j));
+                }
+            }
+            for j in 0..hn {
+                for c in 0..bc {
+                    v.push(Q4Job::B(j, c));
                 }
             }
         }
@@ -823,35 +840,49 @@ impl MxGemmBody {
         let early = npos / 2;
         let b1: Vec<(usize, Q4Job)> = self.q4_half_jobs(None, Some(1)).into_iter().map(|j| (0, j)).collect();
         let a1: Vec<(usize, Q4Job)> = self.q4_half_jobs(Some(1), None).into_iter().map(|j| (0, j)).collect();
-        // quadrant 0: A0 x B0, loading B1
+        // quadrant 0: A0 x B0, loading B1; quadrant 1: A0 x B1, loading A1
+        // quadrant 0: A0 x B0, loading B1; quadrant 1: A0 x B1, loading A1 (identical on `_ph` and default!)
         let q = Self::q4_spread(b1, 0, early);
         self.q4_quad(b, t, &mut sets, &rd, 0, 0, None, None, &q, None);
-        // quadrant 1: A0 x B1, loading A1
         let q = Self::q4_spread(a1, 0, early);
         self.q4_quad(b, t, &mut sets, &rd, 0, hn, None, Some(0), &q, None);
         let seeding = t.staged;
         let mut q2: Vec<(usize, usize, Q4Job)> = Vec::new();
         let mut q3: Vec<(usize, usize, Q4Job)> = Vec::new();
         if seeding {
-            // this wave's reads of the slot are complete and the next slot's tensor loads (issued a window ago) are complete: signal, the wait follows a few WMMAs later
             let per_stage = if cfg.coop { 1 } else { 4 };
             b.wait_tensor(per_stage * (self.depth - 2));
             b.wait_lds(0);
             b.barrier_signal(-1);
-            let jobs: Vec<(usize, Q4Job)> = self.q4_half_jobs(Some(0), Some(0)).into_iter().map(|j| (1, j)).collect();
-            let slack = (npos / 4).max(1);
-            let nj = jobs.len();
-            // the seed loads fill the rest of quadrant 2 and quadrant 3 (a quarter of the loads are placed in quadrant 2's tail first)
-            let n2 = nj * (npos - slack) / (2 * npos - slack);
-            let (first, rest) = jobs.split_at(n2);
-            q2 = Self::q4_spread(first.to_vec(), slack, npos);
-            q3 = Self::q4_spread(rest.to_vec(), 0, npos);
-            self.q4_quad(b, t, &mut sets, &rd, hm, hn, Some(0), Some(0), &q2, Some(slack - 1));
+            if cfg.phase_q4 {
+                let slack = (npos / 4).max(1);
+                let early3 = (npos / 2).max(1);
+                let jobs: Vec<(usize, Q4Job)> = self.q4_half_jobs(Some(0), Some(0)).into_iter().map(|j| (1, j)).collect();
+                let nj = jobs.len();
+                let n2 = nj * (npos - slack) / (npos - slack + early3);
+                let (first, rest) = jobs.split_at(n2);
+                q2 = Self::q4_spread(first.to_vec(), slack, npos);
+                q3 = Self::q4_spread(rest.to_vec(), 0, early3);
+                b.weave_region("q4_seed", |b| {
+                    self.q4_quad(b, t, &mut sets, &rd, hm, hn, Some(0), Some(0), &q2, Some(slack - 1));
+                    self.q4_quad(b, t, &mut sets, &rd, hm, 0, Some(0), None, &q3, None);
+                    b.sched_pattern(&[(amdgpu_dsl::SCHED_MFMA, 1), (amdgpu_dsl::SCHED_DS_READ, 2)], (2 * npos) as u32);
+                });
+            } else {
+                let jobs: Vec<(usize, Q4Job)> = self.q4_half_jobs(Some(0), Some(0)).into_iter().map(|j| (1, j)).collect();
+                let slack = (npos / 4).max(1);
+                let nj = jobs.len();
+                let n2 = nj * (npos - slack) / (2 * npos - slack);
+                let (first, rest) = jobs.split_at(n2);
+                q2 = Self::q4_spread(first.to_vec(), slack, npos);
+                q3 = Self::q4_spread(rest.to_vec(), 0, npos);
+                self.q4_quad(b, t, &mut sets, &rd, hm, hn, Some(0), Some(0), &q2, Some(slack - 1));
+                self.q4_quad(b, t, &mut sets, &rd, hm, 0, Some(0), None, &q3, None);
+            }
         } else {
             self.q4_quad(b, t, &mut sets, &rd, hm, hn, Some(0), Some(0), &q2, None);
+            self.q4_quad(b, t, &mut sets, &rd, hm, 0, Some(0), None, &q3, None);
         }
-        // quadrant 3: A1 x B0 (B0 = the carried seeds)
-        self.q4_quad(b, t, &mut sets, &rd, hm, 0, Some(0), None, &q3, None);
         if seeding {
             for i in 0..hm as usize {
                 let f = sets[1].fa(b, i);
@@ -916,6 +947,29 @@ impl MxGemmBody {
             loads.push((sa, self.psa.expect("psa"), sa_org.expect("sa_org"), ks, self.g1[2].expect("g1sa"), self.wl[2].expect("wlsa")));
             loads.push((sb, self.psb.expect("psb"), sb_org.expect("sb_org"), ks, self.g1[3].expect("g1sb"), self.wl[3].expect("wlsb")));
         }
+        if let (Some(cwid), 4) = (self.coop_wid, loads.len()) {
+            let mut arms = Vec::with_capacity(4);
+            for (ring, ptr, org, koff_b, g1, _wl) in loads {
+                let r = ring.at(slot);
+                let off = b.add_i32(org, koff_b);
+                // Under `nw == 4` `coop`, each wave loads 1 whole tensor (`wl == 0`), and under `u4` `slot.slot` is a static constant `0..3`!
+                let lds_op = if let Opnd::I32(c) = r.idx.slot {
+                    Opnd::I32(c * r.sh.slot_stride as i32 + r.sh.base as i32)
+                } else {
+                    Opnd::Val(b.bind_i32(r.base()))
+                };
+                let g0 = tdm_group0(b, ptr, off, lds_op);
+                arms.push(amdgpu_dsl::TdmArm {
+                    tile: r.sh.name.clone(),
+                    slot: r.idx.slot,
+                    version: r.idx.gen,
+                    g0: Opnd::Val(g0),
+                    g1: Opnd::Val(g1),
+                });
+            }
+            b.tensor_load_by_wave(Opnd::Val(cwid), &arms, cp);
+            return;
+        }
         for (i, (ring, ptr, org, koff_b, g1, wl)) in loads.into_iter().enumerate() {
             let r = ring.at(slot);
             // (cooperative loads: the descriptor words are computed only by the wave that issues the load)
@@ -957,7 +1011,7 @@ impl PipeBody for MxGemmBody {
 
     /// `carry` (`Pipeline::lazy_prologue`): the prologue waits for K slot 0 only; the `keep` newer stages (slots 1 and 2) stay in flight, the first window's relaxed wait completes slot 1 behind its own stage.
     fn stage_complete_keep(&mut self, b: &mut FnBuilder, role: Role, slot: &SlotIdx, keep: u8) {
-        if !self.cfg.carry {
+        if !(self.cfg.carry || (self.cfg.relax && self.depth > 2 && !self.lock)) {
             return self.stage_complete(b, role, slot);
         }
         let per_stage = if self.cfg.coop { 1 } else if self.cfg.kind.scaled() { 4 } else { 2 };
@@ -1190,11 +1244,16 @@ impl PipeBody for MxGemmBody {
             }
             if let (Some(rsb), Some(sbb)) = (&rsb, self.sbbase) {
                 let nb_s = if cfg.scale_row1 { tn / 2 } else { tn };
+                let nsub = cfg.kind.nsub();
                 scb = rsb.read(b, |b| {
                     (0..nb_s)
                         .map(|p| {
                             let j = if cfg.scale_row1 { 2 * p } else { p };
-                            let off = soff(j) + 4 * s;
+                            let off = if cfg.sshuf && nsub > 1 {
+                                (j / 2) * (128 * nsub) + (j % 2) * 64 + 128 * s
+                            } else {
+                                soff(j) + 4 * s
+                            };
                             let addr = match sbb_s {
                                 Some(bv) => b.bind_i32(ev(bv) + off),
                                 None => b.bind_i32(rsb.base() + ev(sbb) + off),
@@ -1221,7 +1280,12 @@ impl PipeBody for MxGemmBody {
                 let fa = b.frag_cat(&pa);
                 let sca = match (&rsa, self.sabase) {
                     (Some(rsa), Some(sab)) if !cfg.scale_row1 || i % 2 == 0 => Some(rsa.read(b, |b| {
-                        let off = i * 16 * sb_ + 4 * s;
+                        let nsub = cfg.kind.nsub();
+                        let off = if cfg.sshuf && nsub > 1 {
+                            (i / 2) * (128 * nsub) + (i % 2) * 64 + 128 * s
+                        } else {
+                            i * 16 * sb_ + 4 * s
+                        };
                         let addr = match sab_s {
                             Some(bv) => b.bind_i32(ev(bv) + off),
                             None => b.bind_i32(rsa.base() + ev(sab) + off),
@@ -1661,7 +1725,107 @@ pub fn mainloop_stage(b: &mut FnBuilder, mut body: MxGemmBody, pipe: Pipeline) -
     let atom_mn = if cfg.f4_32x16 { WmmaKind::ScaleF4_32x16x128.mnemonic() } else { cfg.kind.wmma().mnemonic() };
     let mut u = Units::new();
     let (_, accs) = u.capture(b, "mainloop", |b| {
-        pipe.run(b, Role::All, &mut body);
+        if cfg.slots == 2 && cfg.batch && !cfg.q4 && !cfg.db && !cfg.rs && !cfg.carry {
+            let st_decls = body.loop_state(b);
+            let acc_vars = b.declare_vars(&st_decls);
+            body.bind_state(&acc_vars);
+            body.set_ring_depth(2);
+            let per_stage = if cfg.coop { 1u8 } else if cfg.kind.scaled() { 4u8 } else { 2u8 };
+            let n_u = pipe.nkv;
+            let s0 = SlotIdx::new(Opnd::I32(0), Opnd::I32(0));
+            body.stage(b, Role::All, &amdgpu_dsl::I32::c(0), &s0);
+            let only_one = b.cmp(amdgpu_dsl::CmpPred::Eq, amdgpu_dsl::CmpTy::I32, n_u, Opnd::I32(1));
+            b.begin_if(only_one);
+            {
+                b.wait_tensor(0);
+                b.barrier();
+                let t0 = TileIt {
+                    it: Opnd::I32(0),
+                    cur: s0,
+                    next: SlotIdx::new(Opnd::I32(1), Opnd::I32(1)),
+                    n2: None,
+                    masked: false,
+                    staged: false,
+                    tile_rows: pipe.tile_rows,
+                };
+                body.window(b, Role::All, &t0);
+            }
+            b.else_();
+            {
+                let lg = pipe.tile_rows.trailing_zeros() as i32;
+                let s1 = SlotIdx::new(Opnd::I32(1), Opnd::I32(1));
+                let key1 = b.let_i32((ev(n_u) - 1).min(1).max(0) << lg);
+                body.stage(b, Role::All, &key1, &s1);
+                b.wait_tensor(per_stage);
+                b.barrier();
+
+                let z0 = b.c_i32(0);
+                let lv = b.begin_loop(&[(DType::I32, Opnd::Val(z0)), (DType::I32, Opnd::Val(z0))]);
+                let (it, cur_s) = (lv[0], lv[1]);
+                b.assume_trusted(it, Ext::c(0), pipe.nkv_bound.clone(), "2-slot parallel BMM tile counter");
+                b.assume(Opnd::Var(cur_s), Ext::c(0), Ext::c(1));
+                let nm2_v = b.bind_i32(ev(n_u) - 2);
+                let nm2_u = b.read_first_lane(nm2_v);
+                let stop = b.bind_cond(!amdgpu_dsl::varx(it).lt(ev(nm2_u)));
+                b.break_if(stop);
+
+                let nxt_s = b.bind_i32(amdgpu_dsl::varx(cur_s).lt(1).select_i32(amdgpu_dsl::varx(cur_s) + 1, 0));
+                let it_p1 = b.bind_i32(amdgpu_dsl::varx(it) + 1);
+                let t_cur = TileIt {
+                    it: Opnd::Var(it),
+                    cur: SlotIdx::new(Opnd::Var(cur_s), Opnd::Var(it)),
+                    next: SlotIdx::new(Opnd::Val(nxt_s), Opnd::Val(it_p1)),
+                    n2: None,
+                    masked: false,
+                    staged: false,
+                    tile_rows: pipe.tile_rows,
+                };
+                body.window(b, Role::All, &t_cur);
+                b.wait_lds(0);
+                b.barrier();
+
+                let it_p2 = b.bind_i32(amdgpu_dsl::varx(it) + 2);
+                let key2 = b.let_i32(ev(it_p2).min(ev(n_u) - 1).max(0) << lg);
+                let s_re = SlotIdx::new(Opnd::Var(cur_s), Opnd::Val(it_p2));
+                body.stage(b, Role::All, &key2, &s_re);
+                b.wait_tensor(per_stage);
+                b.barrier();
+
+                b.set_var(cur_s, Opnd::Val(nxt_s));
+                b.set_var(it, Opnd::Val(it_p1));
+                b.end_loop();
+
+                let nxt_pen = b.bind_i32(amdgpu_dsl::varx(cur_s).lt(1).select_i32(amdgpu_dsl::varx(cur_s) + 1, 0));
+                let it_pen1 = b.bind_i32(amdgpu_dsl::varx(it) + 1);
+                let t_pen = TileIt {
+                    it: Opnd::Var(it),
+                    cur: SlotIdx::new(Opnd::Var(cur_s), Opnd::Var(it)),
+                    next: SlotIdx::new(Opnd::Val(nxt_pen), Opnd::Val(it_pen1)),
+                    n2: None,
+                    masked: false,
+                    staged: false,
+                    tile_rows: pipe.tile_rows,
+                };
+                body.window(b, Role::All, &t_pen);
+                b.wait_lds(0);
+                b.wait_tensor(0);
+                b.barrier();
+
+                let t_last = TileIt {
+                    it: Opnd::Val(it_pen1),
+                    cur: SlotIdx::new(Opnd::Val(nxt_pen), Opnd::Val(it_pen1)),
+                    next: SlotIdx::new(Opnd::Var(cur_s), Opnd::Var(it)),
+                    n2: None,
+                    masked: false,
+                    staged: false,
+                    tile_rows: pipe.tile_rows,
+                };
+                body.window(b, Role::All, &t_last);
+            }
+            b.end_if();
+        } else {
+            pipe.run(b, Role::All, &mut body);
+        }
         if cfg.f4_32x16 {
             let (np, tn) = ((cfg.tile.tm() / 2) as usize, cfg.tile.tn() as usize);
             let mut out = Vec::with_capacity(2 * np * tn);
@@ -1868,13 +2032,16 @@ pub fn epi_gather_store_bf16_stage_c(b: &mut FnBuilder, cfg: &MxGemmCfg, scratch
 /// over dead ring slots (`regions`), stored with ONE `tensor_store_from_lds` (tile dim 0 = the LDS pitch, tensor dim 0 = the `32 tn` data bytes: the 16 padding bytes of a row are clipped, the
 /// host contract `M % BM == 0`: every row of a tile exists); the first chunk's store drains while the next is staged. `rbase` / `cbase`: the wave tile's first output row / column (wave-uniform values), `out`: the output pointer.
 #[allow(clippy::too_many_arguments)]
-pub fn epi_tdm_store_bf16_stage(b: &mut FnBuilder, cfg: &MxGemmCfg, regions: &[Shared], wid: ValueId, lane_m: ValueId, lane_g: ValueId, rbase: ValueId, cbase: ValueId, m: ValueId, n: ValueId, out: ValueId, acc: &StageVal, seq: bool) -> StageInst<'static> {
+pub fn epi_tdm_store_bf16_stage(b: &mut FnBuilder, cfg: &MxGemmCfg, regions: &[Shared], wid: ValueId, lane_m: ValueId, lane_g: ValueId, rbase: ValueId, cbase: ValueId, m: ValueId, n: ValueId, out: ValueId, acc: &StageVal, seq: bool, overlap_tail_store: bool) -> StageInst<'static> {
     let (tm, tn) = (cfg.tile.tm(), cfg.tile.tn());
     let (cb, nch, pitch) = (cfg.etdm_chunk_blocks(), cfg.etdm_chunks(), cfg.etdm_pitch());
     assert_eq!(regions.len() as i32, nch, "etdm: one staging region per chunk");
     let mut u = Units::new();
     let (_, (lane_off, nn2)) = u.capture(b, "tdm.store.setup", |b| (b.bind_i32(ev(lane_m) * pitch + (ev(lane_g) << 4)), b.bind_i32(ev(n) << 1)));
     for c in 0..nch {
+        if overlap_tail_store && c > 0 {
+            u.capture(b, format!("tdm.store.drain_prev.{c}"), |b| b.wait_tensor(0));
+        }
         let reg = &regions[c as usize];
         let wbase = u.capture(b, format!("tdm.stage.{c}"), |b| {
             let wbase = b.bind_i32(reg.mine(wid).base());
@@ -1902,7 +2069,6 @@ pub fn epi_tdm_store_bf16_stage(b: &mut FnBuilder, cfg: &MxGemmCfg, regions: &[S
             wbase
         }).1;
         u.capture(b, format!("tdm.store.{c}"), |b| {
-            // the chunk's first row / the rows left in the tensor (rows past M are clipped), the global byte origin
             let r0 = b.bind_i32(ev(rbase) + c * cb * 16);
             let org = b.bind_i32((ev(r0) * ev(n) + ev(cbase)) << 1);
             let org_s = b.read_first_lane(org);
@@ -1910,11 +2076,14 @@ pub fn epi_tdm_store_bf16_stage(b: &mut FnBuilder, cfg: &MxGemmCfg, regions: &[S
             let nn2_s = b.read_first_lane(nn2);
             let tile = TensorTile { data_size: 1, tensor_dim: [Opnd::I32(32 * tn), Opnd::I32(cb * 16)], stride0: Opnd::Val(nn2_s), tile: [pitch as u16, (cb * 16) as u16], pad: None, wg_mask: 0 };
             let (g0, g1) = b.tensor_desc_2d(&tile, Opnd::Val(out), Opnd::Val(org_s), Opnd::Val(lw_s));
-            reg.mine(wid).read_back(b, 0i32, |b| b.tensor_store_from_lds(Opnd::Val(g0), Opnd::Val(g1), None, TdmCpol::default()));
+            let cp_st = TdmCpol { th: 1, scope: 0, nv: false };
+            reg.mine(wid).read_back(b, 0i32, |b| b.tensor_store_from_lds(Opnd::Val(g0), Opnd::Val(g1), None, cp_st));
         });
     }
-    u.capture(b, "tdm.store.drain", |b| b.wait_tensor(0));
-    let _ = tm;
+    if !overlap_tail_store {
+        u.capture(b, "tdm.store.drain", |b| b.wait_tensor(0));
+    }
+    let _ = (tm, m);
     StageInst::new("move.tdm_mx_tdm_store", Prim::M, "gemm.tdm_store.bf16", contract(seq, vec![acc.clone()]), u).param("dtype", "bf16").param("pitch", pitch)
 }
 
@@ -2209,7 +2378,7 @@ pub fn desc(b: &mut FnBuilder, ptr: ValueId, bytes: ValueId) -> ValueId {
 /// The GEMM kernel `name`: kernarg ABI `MxAbi`, the host contract of the module doc. The stages are emitted in sequence (GV-STAGE checks their hand-overs).
 pub fn build_mx_gemm(name: &str, cfg: MxGemmCfg, epi: G1250GemmEpi) -> Function {
     let mut cfg = cfg;
-    if cfg.sshuf && cfg.kind.nsub() == 1 && (if cfg.q4 { (cfg.tile.tm() / 2) % 2 == 0 && (cfg.tile.tn() / 2) % 2 == 0 } else { cfg.tile.tm() % 2 == 0 && cfg.tile.tn() % 2 == 0 }) {
+    if cfg.sshuf && cfg.kind.nsub() <= 2 && (if cfg.q4 { (cfg.tile.tm() / 2) % 2 == 0 && (cfg.tile.tn() / 2) % 2 == 0 } else { cfg.tile.tm() % 2 == 0 && cfg.tile.tn() % 2 == 0 }) {
         cfg.scale_row1 = true;
     }
     cfg.check();
@@ -2257,15 +2426,18 @@ pub fn build_mx_gemm(name: &str, cfg: MxGemmCfg, epi: G1250GemmEpi) -> Function 
     if cfg.fcp {
         let ty = abi.ty.expect("ty");
         let ystep = abi.ystep.expect("ystep");
-        b.sym_range("CX", 1, mmax / 1024);
-        b.sym_range("CY", 1, mmax / 1024);
-        b.ka_is(abi.n, Ext::sym("CX") * Ext::c(1024));
-        b.ka_is(abi.m, Ext::sym("CY") * Ext::c(1024));
-        b.ka_range(ty, 1, (mmax / 1024) * (mmax / 1024));
+        let c_bn = (t.cx * t.bn) as i64;
+        let c_bm = (t.cy * t.bm) as i64;
+        let max_cl = 256 / (t.cx * t.cy) as i64;
+        b.sym_range("CX", 1, mmax / c_bn);
+        b.sym_range("CY", 1, mmax / c_bm);
+        b.ka_is(abi.n, Ext::sym("CX") * Ext::c(c_bn));
+        b.ka_is(abi.m, Ext::sym("CY") * Ext::c(c_bm));
+        b.ka_range(ty, 1, (mmax / c_bn) * (mmax / c_bm));
         b.ka_is(ty, Ext::sym("CX") * Ext::sym("CY"));
-        b.ka_range(ystep, 1, 16);
-        b.grid_is(0, Ext::ka(ystep) * Ext::c(4));
-        b.grid_is(1, Ext::c(4));
+        b.ka_range(ystep, 1, max_cl);
+        b.grid_is(0, Ext::ka(ystep) * Ext::c(t.cx as i64));
+        b.grid_is(1, Ext::c(t.cy as i64));
     } else {
         b.ka_is(abi.n, Ext::grid_x() * Ext::c(t.bn as i64));
         if let Some(ty) = abi.ty {
@@ -2281,6 +2453,12 @@ pub fn build_mx_gemm(name: &str, cfg: MxGemmCfg, epi: G1250GemmEpi) -> Function 
                 b.ka_is(ty, Ext::grid_y() * Ext::sym("NR"));
                 b.ka_is(abi.ystep.expect("ystep"), Ext::grid_y());
             }
+        } else if cfg.batch && cfg.xcd && !t.clustered() {
+            let yg: i64 = if t.bm >= 256 { 4 } else { 8 };
+            b.sym_range("MYG", 1, (mmax / t.bm as i64) / yg);
+            let gy_xcd = Ext::sym("MYG") * Ext::c(yg);
+            b.grid_is(1, gy_xcd.clone());
+            b.ka_is(abi.m, gy_xcd * Ext::c(t.bm as i64));
         } else {
             b.grid_is(1, Ext::ka(abi.m).ceil_div(t.bm as i64));
             if cfg.etdm {
@@ -2314,19 +2492,37 @@ pub fn build_mx_gemm(name: &str, cfg: MxGemmCfg, epi: G1250GemmEpi) -> Function 
             b.sym_range("KT", if cfg.slots > 2 { cfg.slots as i64 } else { 1 }, ktmax);
             b.ka_is(abi.k, Ext::sym("KT") * Ext::c(k.k_slot() as i64));
             if cfg.batch {
-                b.sym_range("BT", 1, btmax);
-                b.grid_is(2, Ext::sym("BT"));
+                if cfg.xcd && !t.clustered() {
+                    b.sym_range("BT8", 1, btmax / 8);
+                    b.grid_is(2, Ext::sym("BT8") * Ext::c(8));
+                } else {
+                    b.sym_range("BT", 1, btmax);
+                    b.grid_is(2, Ext::sym("BT"));
+                }
             }
             Ext::sym("KT")
         }
     };
-    let bz: Ext = if cfg.batch { Ext::sym("BT") } else { Ext::c(1) };
+    let bz: Ext = if cfg.batch {
+        if cfg.xcd && !t.clustered() {
+            Ext::sym("BT8") * Ext::c(8)
+        } else {
+            Ext::sym("BT")
+        }
+    } else {
+        Ext::c(1)
+    };
+    let gy_ext: Ext = if cfg.batch && cfg.xcd && abi.ty.is_none() && !t.clustered() {
+        Ext::sym("MYG") * Ext::c(if t.bm >= 256 { 4 } else { 8 })
+    } else {
+        Ext::grid_y()
+    };
     let (m_rows, n_cols) = if cfg.fcp {
         (Ext::ka(abi.m), Ext::ka(abi.n))
     } else {
         let mr = match abi.ty {
             Some(ty) => Ext::ka(ty) * Ext::c(t.bm as i64),
-            None => Ext::grid_y() * Ext::c(t.bm as i64),
+            None => gy_ext.clone() * Ext::c(t.bm as i64),
         };
         (mr, Ext::grid_x() * Ext::c(t.bn as i64))
     };
@@ -2459,35 +2655,48 @@ pub fn build_mx_gemm(name: &str, cfg: MxGemmCfg, epi: G1250GemmEpi) -> Function 
     let mut tile_var: Option<VarId> = None;
     // `carry`: the loop variable `first` (1 on the workgroup's first tile, then 0)
     let mut first_var: Option<VarId> = None;
+    let fcp_invs: Option<(ValueId, ValueId, ValueId, ValueId, ValueId, ValueId)> = cfg.fcp.then(|| {
+        // Precompute loop-invariant cluster grid geometry + 12-bit floor-reciprocal `floor(4096 / ncy)` ONCE at kernel entry
+        // (`13` steps -> IR DAG depth `< 30 < 40` for `GV-1250-MCAST-REQ`, and 1 remainder-fix step makes `divmod` 100% exact for all `0 <= g <= 4096`)!
+        let ncx = b.let_(Op::LshrI32(Opnd::Val(nn), Opnd::I32(lg2(t.cx * t.bn))));
+        let ncy = b.let_(Op::LshrI32(Opnd::Val(mm), Opnd::I32(lg2(t.cy * t.bm))));
+        let cx4 = b.bind_i32((ev(ncx).lshr(2)) << 2);
+        let main_tiles = b.mul_i32(cx4, ncy);
+        let rem_x = b.bind_i32((ev(ncx) - ev(cx4)).max(1));
+        let den_c = b.bind_i32(ev(ncy).max(1).min(16384));
+        let mut q = b.c_i32(0);
+        let mut r = b.c_i32(16384);
+        for sh in (0..=13i32).rev() {
+            let d_sh = if sh == 0 { den_c } else { b.let_(Op::ShlI32(Opnd::Val(den_c), Opnd::I32(sh))) };
+            let ge = b.cmp(CmpPred::Ge, CmpTy::I32, r, Opnd::Val(d_sh));
+            let r_sub = b.bind_i32(ev(r) - ev(d_sh));
+            let q_add = b.add_i32(q, Opnd::I32(1 << sh));
+            r = b.let_(Op::Select { ty: DType::I32, cond: Opnd::Val(ge), a: Opnd::Val(r_sub), b: Opnd::Val(r) });
+            q = b.let_(Op::Select { ty: DType::I32, cond: Opnd::Val(ge), a: Opnd::Val(q_add), b: Opnd::Val(q) });
+        }
+        (ncx, ncy, cx4, main_tiles, rem_x, q)
+    });
     let fcp_coord = |b: &mut FnBuilder, cid: ValueId, wx: ValueId, wy: ValueId| -> (ValueId, ValueId) {
-        // exact integer divmod `cid = cx_c * ncy + cy_c` (M-major cluster order: `ncy = mm >> 10` in 1..=16, `cid` in 0..=255)
-        let ncx = b.let_(Op::LshrI32(Opnd::Val(nn), Opnd::I32(10)));
-        let ncy = b.let_(Op::LshrI32(Opnd::Val(mm), Opnd::I32(10)));
-        let cf = b.un(amdgpu_dsl::UnOp::CvtF32I32, cid);
-        let df = b.un(amdgpu_dsl::UnOp::CvtF32I32, ncy);
-        let rf = b.rcp_f32(df);
-        let qf = b.mul_f32(cf, rf);
-        let q0 = b.un(amdgpu_dsl::UnOp::CvtI32F32, qf);
-        let p0 = b.mul_i32(q0, ncy);
-        let r0 = b.bind_i32(ev(cid) - ev(p0));
-        let neg = b.cmp(CmpPred::Lt, CmpTy::I32, r0, Opnd::I32(0));
-        let q0m1 = b.add_i32(q0, Opnd::I32(-1));
-        let r0pd = b.add_i32(r0, ncy);
-        let q1 = b.let_(Op::Select { ty: DType::I32, cond: Opnd::Val(neg), a: Opnd::Val(q0m1), b: Opnd::Val(q0) });
-        let r1 = b.let_(Op::Select { ty: DType::I32, cond: Opnd::Val(neg), a: Opnd::Val(r0pd), b: Opnd::Val(r0) });
-        let ge = b.cmp(CmpPred::Ge, CmpTy::I32, r1, ncy);
-        let q1p1 = b.add_i32(q1, Opnd::I32(1));
-        let r1md = b.bind_i32(ev(r1) - ev(ncy));
-        let q2 = b.let_(Op::Select { ty: DType::I32, cond: Opnd::Val(ge), a: Opnd::Val(q1p1), b: Opnd::Val(q1) });
-        let r2 = b.let_(Op::Select { ty: DType::I32, cond: Opnd::Val(ge), a: Opnd::Val(r1md), b: Opnd::Val(r1) });
-        let cx_c = b.bind_i32(ev(q2).max(0).min(ev(ncx) - 1));
-        let cy_c = b.bind_i32(ev(r2).max(0).min(ev(ncy) - 1));
+        // Column-major cluster swizzle `(cx = cid / ncy, cy = cid % ncy)`:
+        // `ncy` consecutive clusters share one `B` column in L2,
+        // and across rounds (`cid += 16`, a multiple of `4`), every cluster keeps its exact same `cy` (`A` row pinned to local XCD)!
+        let (ncx, ncy, _cx4, _main_tiles, _rem_x, magic_ncy) = fcp_invs.expect("fcp invariants");
+        let cm = b.mul_i32(cid, magic_ncy);
+        let q0 = b.let_(Op::LshrI32(Opnd::Val(cm), Opnd::I32(14)));
+        let r0 = b.bind_i32(ev(cid) - ev(q0) * ev(ncy));
+        let fix = b.cmp(CmpPred::Ge, CmpTy::I32, r0, Opnd::Val(ncy));
+        let q1 = b.add_i32(q0, Opnd::I32(1));
+        let r1 = b.bind_i32(ev(r0) - ev(ncy));
+        let cx_raw = b.let_(Op::Select { ty: DType::I32, cond: Opnd::Val(fix), a: Opnd::Val(q1), b: Opnd::Val(q0) });
+        let cy_raw = b.let_(Op::Select { ty: DType::I32, cond: Opnd::Val(fix), a: Opnd::Val(r1), b: Opnd::Val(r0) });
+        let cx_c = b.bind_i32(ev(cx_raw).max(0).min(ev(ncx) - 1));
+        let cy_c = b.bind_i32(ev(cy_raw).max(0).min(ev(ncy) - 1));
         let gx_u = b.bind_i32(ev(cx_c) * t.cx + ev(wx));
         let gy_u = b.bind_i32(ev(cy_c) * t.cy + ev(wy));
         let gx_r = b.read_first_lane(gx_u);
         let gy_r = b.read_first_lane(gy_u);
-        b.assume_trusted(gx_r, Ext::c(0), Ext::sym("CX") * Ext::c(4) - Ext::c(1), "fcp gx = cx_c * 4 + wx < CX * 4");
-        b.assume_trusted(gy_r, Ext::c(0), Ext::sym("CY") * Ext::c(4) - Ext::c(1), "fcp gy = cy_c * 4 + wy < CY * 4");
+        b.assume_trusted(gx_r, Ext::c(0), Ext::sym("CX") * Ext::c(t.cx as i64) - Ext::c(1), "fcp gx = cx_c * cx + wx < CX * cx");
+        b.assume_trusted(gy_r, Ext::c(0), Ext::sym("CY") * Ext::c(t.cy as i64) - Ext::c(1), "fcp gy = cy_c * cy + wy < CY * cy");
         (gx_r, gy_r)
     };
     let (gx, gy, wg_x, wg_y) = if cfg.fcp {
@@ -2498,10 +2707,13 @@ pub fn build_mx_gemm(name: &str, cfg: MxGemmCfg, epi: G1250GemmEpi) -> Function 
         let t6 = b.let_(Op::ReadTtmp { idx: 6 });
         let t9 = b.let_(Op::ReadTtmp { idx: 9 });
         let (wx, wy) = (bfe(&mut b, t6, 0, 4), bfe(&mut b, t6, 4, 4));
-        b.assume_trusted(wx, Ext::c(0), Ext::c(3), "cluster position x < 4 (TTMP6[3:0])");
-        b.assume_trusted(wy, Ext::c(0), Ext::c(3), "cluster position y < 4 (TTMP6[7:4])");
+        b.assume_trusted(wx, Ext::c(0), Ext::c(t.cx as i64 - 1), "cluster position x < cx (TTMP6[3:0])");
+        b.assume_trusted(wy, Ext::c(0), Ext::c(t.cy as i64 - 1), "cluster position y < cy (TTMP6[7:4])");
         b.assume_trusted(t9, Ext::c(0), Ext::ka(abi.ystep.expect("ystep")) - Ext::c(1), "cluster id x < ystep (TTMP9)");
-        let mut inits = vec![(DType::I32, Opnd::Val(t9))];
+        let ystep_init = b.let_(Op::KernargI32 { offset: abi.ystep.expect("ystep") });
+        let cid0_clamped = b.bind_i32(ev(t9).max(0).min(ev(ystep_init) - 1));
+        let cid0_u = b.read_first_lane(cid0_clamped);
+        let mut inits = vec![(DType::I32, Opnd::Val(cid0_u))];
         if cfg.carry {
             let one = b.c_i32(1);
             inits.push((DType::I32, Opnd::Val(one)));
@@ -2601,7 +2813,27 @@ pub fn build_mx_gemm(name: &str, cfg: MxGemmCfg, epi: G1250GemmEpi) -> Function 
         let gy = b.let_(Op::WorkgroupIdY);
         (gx, gy, gx, gy)
     };
-    let z = if cfg.split_k || cfg.batch { b.let_(Op::WorkgroupIdZ) } else { b.c_i32(0) };
+    let (gx, gy, wg_x, wg_y, z) = if cfg.batch && cfg.xcd && abi.ty.is_none() && !clustered {
+        let gx = b.let_(Op::WorkgroupIdX);
+        let gy_raw = b.let_(Op::WorkgroupIdY);
+        let z_raw = b.let_(Op::WorkgroupIdZ);
+        let (gy, z) = if t.bm >= 256 {
+            let flat32 = b.bind_i32((ev(z_raw) & 7) * 4 + (ev(gy_raw) & 3));
+            let gy = b.bind_i32(((ev(gy_raw).lshr(2)) << 2) + ev(flat32).lshr(3));
+            let z = b.bind_i32(((ev(z_raw).lshr(3)) << 3) + (ev(flat32) & 7));
+            (gy, z)
+        } else {
+            let gy = b.bind_i32(((ev(gy_raw).lshr(3)) << 3) + (ev(z_raw) & 7));
+            let z = b.bind_i32(((ev(z_raw).lshr(3)) << 3) + (ev(gy_raw) & 7));
+            (gy, z)
+        };
+        b.assume_trusted(gy, Ext::c(0), gy_ext.clone() - Ext::c(1), "host contract (_xcd batch): grid_y = MYG * G");
+        b.assume_trusted(z, Ext::c(0), bz.clone() - Ext::c(1), "host contract (_xcd batch): grid_z = BT8 * 8");
+        (gx, gy, gx, gy, z)
+    } else {
+        let z = if cfg.split_k || cfg.batch { b.let_(Op::WorkgroupIdZ) } else { b.c_i32(0) };
+        (gx, gy, wg_x, wg_y, z)
+    };
     let row0 = b.mul_i32(gy, Opnd::I32(t.bm));
     let col0 = b.mul_i32(gx, Opnd::I32(t.bn));
     // bytes per row of A / B, and of the scales (K / 32)
@@ -2700,8 +2932,13 @@ pub fn build_mx_gemm(name: &str, cfg: MxGemmCfg, epi: G1250GemmEpi) -> Function 
         b.bind_i32((ev(wj) * (tn * 16) + ev(mlane)) * bpitch + (ev(g) << 4))
     };
     let slane = if cfg.scale_row1 { lane } else { mlane };
-    let sabase = b.bind_i32((ev(wi) * (tm * 16) + ev(slane)) * s_by);
-    let sbbase = b.bind_i32((ev(wj) * (tn * 16) + ev(slane)) * s_by);
+    let (sabase, sbbase) = if cfg.sshuf && nsub > 1 {
+        let sa_b = b.bind_i32(((ev(wi) * tm) >> 1) * (128 * nsub) + ((ev(wi) * tm) & 1) * 64 + ev(slane) * 4);
+        let sb_b = b.bind_i32(((ev(wj) * tn) >> 1) * (128 * nsub) + ((ev(wj) * tn) & 1) * 64 + ev(slane) * 4);
+        (sa_b, sb_b)
+    } else {
+        (b.bind_i32((ev(wi) * (tm * 16) + ev(slane)) * s_by), b.bind_i32((ev(wj) * (tn * 16) + ev(slane)) * s_by))
+    };
     // multicast masks (bit = the flat cluster-local workgroup index, x fastest): A (+ its scales) to the cluster row, B (+ scales) to the column
     let (mask_row, mask_col) = if clustered {
         let ysh = b.mul_i32(wg_y, Opnd::I32(t.cx));
@@ -2732,8 +2969,8 @@ pub fn build_mx_gemm(name: &str, cfg: MxGemmCfg, epi: G1250GemmEpi) -> Function 
     };
     let (g1sa, g1sb) = if k.scaled() {
         if cfg.sshuf {
-            // shuffled scales: a tile row = one 32-row chunk of the slot = 128 contiguous bytes, `rows / 32` chunk rows `K` bytes apart
-            (Some(g1(&mut b, psa.expect("psa"), sa_org, 1, 128, rows_sa / 32, kk, mask_row, None)), Some(g1(&mut b, psb.expect("psb"), sb_org, 1, 128, rows_sb / 32, kk, mask_col, None)))
+            // shuffled scales: a tile row = one 32-row chunk of the slot = `128 * nsub` contiguous bytes, `rows / 32` chunk rows `K` bytes apart
+            (Some(g1(&mut b, psa.expect("psa"), sa_org, 1, 128 * nsub, rows_sa / 32, kk, mask_row, None)), Some(g1(&mut b, psb.expect("psb"), sb_org, 1, 128 * nsub, rows_sb / 32, kk, mask_col, None)))
         } else {
             (Some(g1(&mut b, psa.expect("psa"), sa_org, 4, nsub, rows_sa, ksd, mask_row, None)), Some(g1(&mut b, psb.expect("psb"), sb_org, 4, nsub, rows_sb, ksd, mask_col, None)))
         }
@@ -2744,8 +2981,9 @@ pub fn build_mx_gemm(name: &str, cfg: MxGemmCfg, epi: G1250GemmEpi) -> Function 
     let kr = ksplit.unwrap_or(kk);
     let nkv = b.bind_i32(ev(kr).lshr(lg2(k.k_slot())));
     // a deeper ring stages tiles 1 .. slots - 2 in its prologue: the host contract is then K >= `slots` K slots
-    let nkv_lo = if cfg.slots > 2 { cfg.slots as i64 } else { 1 };
-    b.assume_trusted(nkv, Ext::c(nkv_lo), Ext::ka(abi.k).ceil_div(k.k_slot() as i64), "nkv = K / (K per slot) >= 1 (>= the ring depth for a deeper ring; a K that is a multiple of the slot's K)");
+    let use_lazy_prologue = cfg.carry || (cfg.relax && cfg.slots > 2 && !(cfg.lock && clustered) && !cfg.u4);
+    let nkv_lo = if cfg.slots > 2 && !use_lazy_prologue { cfg.slots as i64 } else { 1 };
+    b.assume_trusted(nkv, Ext::c(nkv_lo), Ext::ka(abi.k).ceil_div(k.k_slot() as i64), "nkv = K / (K per slot) >= 1 (>= the ring depth for a deeper non-lazy ring; a K that is a multiple of the slot's K)");
     let mut pipe = Pipeline::new(Cadence::OneWindow, nkv, kr, k.k_slot(), Ext::ka(abi.k).ceil_div(k.k_slot() as i64));
     pipe.slots = cfg.slots;
     if cfg.q4 {
@@ -2758,8 +2996,8 @@ pub fn build_mx_gemm(name: &str, cfg: MxGemmCfg, epi: G1250GemmEpi) -> Function 
     } else if cfg.db {
         pipe.body_sync = true;
     }
-    if cfg.carry {
-        // the carried K slots (0 and 1) of the previous tile are in flight: issue the remaining prologue stages back to back and wait for slot 0 only
+    if use_lazy_prologue {
+        // Issue prologue K-slots back-to-back and wait only for slot 0 so cold HBM fills overlap!
         pipe.lazy_prologue = true;
     }
     if clustered {
@@ -2793,6 +3031,7 @@ pub fn build_mx_gemm(name: &str, cfg: MxGemmCfg, epi: G1250GemmEpi) -> Function 
         steady: false,
         leader: Some(b.bind_cond(ev(wid).eq(0))),
         act,
+        coop_wid: (coop && nw == 4).then_some(wid),
         q4: Q4Seeds::default(),
         first_cond,
         slot_bases: Vec::new(),
@@ -2826,6 +3065,7 @@ pub fn build_mx_gemm(name: &str, cfg: MxGemmCfg, epi: G1250GemmEpi) -> Function 
     let carry_body = cfg.carry.then(|| body.clone());
     let (main, acc) = mainloop_stage(&mut b, body, pipe);
     main.emit(&mut b);
+    let overlap_etdm_carry = false;
     // the dead rings become the epilogue scratch: every wave has left the last window (barrier) and the tensor ops drained (the pipeline's finish)
     b.wait_lds(0);
     b.barrier();
@@ -2833,8 +3073,7 @@ pub fn build_mx_gemm(name: &str, cfg: MxGemmCfg, epi: G1250GemmEpi) -> Function 
         b.cluster_barrier(); // no peer multicast can still land in this workgroup's LDS
     }
     if let (Some(cb), Some(vy)) = (carry_body.as_ref(), tile_var) {
-        // `carry`: the NEXT output tile's K slots 0 and 1 are issued now (every wave has left the ring: barrier above), one `if` per stage, so that its HBM -> LDS fill runs under this tile's epilogue (which stages over the
-        // dead slots 2 and 3); the next tile's prologue issues slot 2 and finds 0 and 1 in flight
+        // `carry`: issue the NEXT output tile's K slots 0 and 1 BEFORE `etdm` so its HBM -> LDS fill runs under `etdm`'s 256 `cvt`s + 64 `ds_store`s + 2 `tensor_store`s!
         let ystep = b.let_(Op::KernargI32 { offset: abi.ystep.expect("ystep") });
         let tyk = b.let_(Op::KernargI32 { offset: abi.ty.expect("ty") });
         let nyv = b.bind_i32(amdgpu_dsl::varx(vy) + ev(ystep));
@@ -2857,7 +3096,6 @@ pub fn build_mx_gemm(name: &str, cfg: MxGemmCfg, epi: G1250GemmEpi) -> Function 
             (b.mul_i32(rowa_n, kb_a), cb.b_org, Some(b.mul_i32(rowsa_n, kb_s)), cb.sb_org)
         };
         for j in 0..2i32 {
-            // the generation of the carried stage is the prologue's `j` shifted by one positive constant (GV-TILE-CARRY: a compile-time constant, the tile's K slot count is a kernarg)
             b.begin_if(Opnd::Val(has_next));
             cb.issue_stage_ab(&mut b, &amdgpu_dsl::I32::c(j * k.k_slot()), &SlotIdx::new(j, Opnd::I32(CARRY_GEN + j)), a_org_n, b_org_n, sa_org_n, sb_org_n);
             b.end_if();
@@ -2870,8 +3108,7 @@ pub fn build_mx_gemm(name: &str, cfg: MxGemmCfg, epi: G1250GemmEpi) -> Function 
         let wj_s = b.bind_i32(ev(wid) & (t.wn - 1));
         let rbase = b.bind_i32(ev(row0) + ev(wi_s) * (16 * tm));
         let cbase = b.bind_i32(ev(col0) + ev(wj_s) * (16 * tn));
-        epi_tdm_store_bf16_stage(&mut b, &cfg, &etdm_regions, wid, mlane, g, rbase, cbase, mm, nn, p, &acc, true).emit(&mut b);
-        // the staging regions lie over the rings the next tile (or the end of the kernel) reuses: the stores have read them
+        epi_tdm_store_bf16_stage(&mut b, &cfg, &etdm_regions, wid, mlane, g, rbase, cbase, mm, nn, p, &acc, true, overlap_etdm_carry).emit(&mut b);
         None
     } else if epi == G1250GemmEpi::Bf16 {
         let p = pc_z(&mut b, 2);
@@ -2948,6 +3185,10 @@ pub fn build_mx_gemm(name: &str, cfg: MxGemmCfg, epi: G1250GemmEpi) -> Function 
         b.break_if(done);
         b.end_loop();
     }
+    if cfg.phase_q4 {
+        let qs = "reorder,limit=1000,wmmawar=32,msbtie";
+        b.declare_region("q4_seed", false, qs);
+    }
     let mut f = b.finish();
     if clustered {
         f.kd.push(("cluster_dims".into(), (t.cx * t.cy) as i64)); // the launch must declare the cluster (and divide the grid by it)
@@ -2957,6 +3198,9 @@ pub fn build_mx_gemm(name: &str, cfg: MxGemmCfg, epi: G1250GemmEpi) -> Function 
     }
     if cfg.carry {
         f.kd.push(("g5:persistent_tile_carry".into(), 2)); // the next tile's K slots 0 and 1 are issued by the last two top-level stage `if`s of the body, the first tile's by the first two (GV-TILE-CARRY)
+        if overlap_etdm_carry {
+            f.kd.push(("g5:persistent_tile_overlap_stores".into(), 1));
+        }
     }
     if cfg.bpre {
         f.kd.push(("b_preshuffle".into(), 7)); // 7 = B in the vendor `shuffle_weight` layout `[N / 16][K bytes / 16][16][16]` (`bpre_offset`; the same bytes for FP8, FP4 and BF16 B)

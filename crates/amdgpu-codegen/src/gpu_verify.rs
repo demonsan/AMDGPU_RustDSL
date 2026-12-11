@@ -3170,6 +3170,11 @@ impl<'a> An<'a> {
                 self.check_buffer("buffer load", &r, voff, soff, *imm as i128, 4 * *dwords as i128, false);
                 self.record_load_buffer(rsrc, voff, soff, *imm as i128, 4 * *dwords as i128);
             }
+            Op::SBufferLoad { rsrc, soff, imm } => {
+                let r = self.av_of(rsrc);
+                self.check_buffer("s_buffer_load_b32", &r, &None, soff, *imm as i128, 4, false);
+                self.record_load_buffer(rsrc, &None, soff, *imm as i128, 4);
+            }
             Op::BufferLoadB128x2 { rsrc, voff, soff, imm_lo, imm_hi } => {
                 let r = self.av_of(rsrc);
                 for imm in [*imm_lo, *imm_hi] {

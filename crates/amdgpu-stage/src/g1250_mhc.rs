@@ -743,6 +743,10 @@ pub(crate) fn arrive_wait(b: &mut FnBuilder, cx: &WmmaCtx, cfg: &WmmaCfg, r_ctr:
 /// `ws[tile][split]` (device-scope stores), release, arrival barrier (word 0), acquire, then thread `(g = tid / 128, v = tid % 128)` adds the vectors `v` of the splits `g, g + 2, ..` (device-scope loads)
 /// into slab `g` of `tot` (the consumer adds the two slabs).
 pub fn mhc_wmma_sync_stage(b: &mut FnBuilder, cx: &WmmaCtx, cfg: &WmmaCfg, r_ws: ValueId, r_ctr: ValueId, totp: &Shared, tot: &Shared) -> StageInst<'static> {
+    mhc_wmma_sync_stage_ex(b, cx, cfg, r_ws, r_ctr, totp, tot, false)
+}
+
+pub fn mhc_wmma_sync_stage_ex(b: &mut FnBuilder, cx: &WmmaCtx, cfg: &WmmaCfg, r_ws: ValueId, r_ctr: ValueId, totp: &Shared, tot: &Shared, skip_dead_rows: bool) -> StageInst<'static> {
     let (cx, cfg) = (*cx, *cfg);
     let (totp_base, tot_base) = (totp.base as i32, tot.base as i32);
     let mut u = Units::new();
@@ -770,23 +774,66 @@ pub fn mhc_wmma_sync_stage(b: &mut FnBuilder, cx: &WmmaCtx, cfg: &WmmaCfg, r_ws:
         let g = b.bind_i32(ev(tid).lshr(7));
         let v = b.bind_i32(ev(tid) & 127);
         let base = b.bind_i32(ev(cx.tile) * (cfg.split as i32 * WM_PART_BYTES as i32) + ev(v) * 16);
-        let mut sum: Option<[ValueId; 4]> = None;
-        // all the slices' loads first (independent device-scope round trips in flight together), then the adds
-        let mut xs = Vec::new();
-        for k in 0..cfg.split as i32 / 2 {
-            let o = b.bind_i32(ev(base) + ev(g) * WM_PART_BYTES as i32 + k * 2 * WM_PART_BYTES as i32);
-            b.buf_consume("ws", k);
-            xs.push(b.buffer_load_c(r_ws, Some(Opnd::Val(o)), 0i32, 0, MemTy::B128, SC1));
-            b.tile_end();
-        }
-        for x in xs {
-            let l: [ValueId; 4] = std::array::from_fn(|d| f32_of(b, x, d as u8));
-            sum = Some(match sum {
-                None => l,
-                Some(p) => std::array::from_fn(|d| b.add_f32(p[d], l[d])),
-            });
-        }
-        let s = sum.expect("a split");
+        let row_live = skip_dead_rows.then(|| {
+            let r_tok = b.bind_i32(ev(v).lshr(3));
+            let r_global = b.bind_i32(ev(cx.tile) * 16 + ev(r_tok));
+            let vec_idx = b.bind_i32(ev(v) & 7);
+            let is_sx = b.cmp(CmpPred::Eq, CmpTy::I32, vec_idx, amdgpu_dsl::Opnd::I32(6));
+            let r_mod = b.bind_i32(ev(r_tok) & (cfg.split as i32 - 1));
+            let is_gate = b.cmp(CmpPred::Eq, CmpTy::I32, r_mod, cx.split_id);
+            let one_i = b.c_i32(1);
+            let g_i = sel_i32(b, is_gate, one_i, 0i32);
+            let need_i = sel_i32(b, is_sx, one_i, amdgpu_dsl::Opnd::Val(g_i));
+            let need_col = b.cmp(CmpPred::Eq, CmpTy::I32, need_i, 1i32);
+            let r_eff = sel_i32(b, need_col, r_global, cx.m);
+            b.cmp(CmpPred::Lt, CmpTy::I32, r_eff, cx.m)
+        });
+        let s: [ValueId; 4] = if let Some(rl) = row_live {
+            let z = b.c_f32(0.0);
+            let sv = b.declare_vars(&[(DType::F32, amdgpu_dsl::Opnd::Val(z)); 4]);
+            let w_any = b.any_lane(rl);
+            b.begin_if(w_any);
+            let mut sum: Option<[ValueId; 4]> = None;
+            let mut xs = Vec::new();
+            for k in 0..cfg.split as i32 / 2 {
+                let o0 = b.bind_i32(ev(base) + ev(g) * WM_PART_BYTES as i32 + k * 2 * WM_PART_BYTES as i32);
+                let o = sel_i32(b, rl, o0, 0x7fff_fff0);
+                b.buf_consume("ws", k);
+                xs.push(b.buffer_load_c(r_ws, Some(amdgpu_dsl::Opnd::Val(o)), 0i32, 0, MemTy::B128, SC1));
+                b.tile_end();
+            }
+            for x in xs {
+                let l: [ValueId; 4] = std::array::from_fn(|d| f32_of(b, x, d as u8));
+                sum = Some(match sum {
+                    None => l,
+                    Some(p) => std::array::from_fn(|d| b.add_f32(p[d], l[d])),
+                });
+            }
+            let s_in = sum.expect("a split");
+            for d in 0..4 {
+                b.set_var(sv[d], amdgpu_dsl::Opnd::Val(s_in[d]));
+            }
+            b.end_if();
+            std::array::from_fn(|d| b.let_(Op::AddF32(amdgpu_dsl::Opnd::Var(sv[d]), amdgpu_dsl::Opnd::Val(z))))
+        } else {
+            let mut sum: Option<[ValueId; 4]> = None;
+            // all the slices' loads first (independent device-scope round trips in flight together), then the adds
+            let mut xs = Vec::new();
+            for k in 0..cfg.split as i32 / 2 {
+                let o = b.bind_i32(ev(base) + ev(g) * WM_PART_BYTES as i32 + k * 2 * WM_PART_BYTES as i32);
+                b.buf_consume("ws", k);
+                xs.push(b.buffer_load_c(r_ws, Some(amdgpu_dsl::Opnd::Val(o)), 0i32, 0, MemTy::B128, SC1));
+                b.tile_end();
+            }
+            for x in xs {
+                let l: [ValueId; 4] = std::array::from_fn(|d| f32_of(b, x, d as u8));
+                sum = Some(match sum {
+                    None => l,
+                    Some(p) => std::array::from_fn(|d| b.add_f32(p[d], l[d])),
+                });
+            }
+            sum.expect("a split")
+        };
         let sb: [ValueId; 4] = std::array::from_fn(|d| b.bitcast_i32(s[d]));
         let pk = b.frag4(sb[0], sb[1], sb[2], sb[3]);
         let wa = b.bind_i32(ev(tid) * 16 + tot_base);

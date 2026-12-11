@@ -157,6 +157,7 @@ pub struct ListResult {
 
 /// Cycle estimate of issuing `order` in order on the machine model.
 pub fn estimate(g: &Graph, costs: &[OpCost], order: &[usize]) -> u32 {
+    let is_1250 = crate::target::cur().name == "gfx1250";
     let n = g.n;
     let mut start = vec![0u32; n];
     let mut pipe_free = [0u32; NPIPES];
@@ -170,7 +171,8 @@ pub fn estimate(g: &Graph, costs: &[OpCost], order: &[usize]) -> u32 {
         t = t.max(pipe_free[costs[i].pipe.index()]);
         start[i] = t;
         pipe_free[costs[i].pipe.index()] = t + costs[i].issue;
-        cycle = t + 1;
+        let step = if is_1250 && costs[i].pipe == model::Pipe::Trans && t < pipe_free[model::Pipe::Mfma.index()] { 2 } else { 1 };
+        cycle = t + step;
         end = end.max(t + costs[i].issue);
     }
     end
@@ -203,10 +205,18 @@ pub fn prepare(m: &MFunction, insts: &[MInst], g: &Graph, live_in: &HashSet<VReg
         pr0.commit(&rd[i], &wr[i]);
         peak_before = peak_before.max(pr0.cur);
     }
-    // heights
+    // heights (on gfx1250, each Pipe::Mfma instruction also carries a resource-serialization floor equal to the remaining Pipe::Mfma issue
+    // cycles from it to the end of the region, so loads feeding a late MFMA stream are issued ahead of the MFMA pipeline rather than starved
+    // behind high-DAG-height VALU chains)
+    let is_1250 = crate::target::cur().name == "gfx1250" && !m.exact;
+    let mut rem_mfma = 0u32;
     let mut height = vec![0u32; n];
     for i in (0..n).rev() {
         let mut h = costs[i].latency;
+        if is_1250 && costs[i].pipe == model::Pipe::Mfma {
+            rem_mfma = rem_mfma.saturating_add(costs[i].issue);
+            h = h.max(rem_mfma);
+        }
         if g.term_vcc_writer == Some(i) {
             h = h.max(model::VCC_TO_BRANCH() + 8);
         }
@@ -228,14 +238,22 @@ pub fn schedule(
     window: usize,
 ) -> ListResult {
     let pre = prepare(m, insts, g, live_in, live_out);
-    schedule_with(m, g, live_in, live_out, &pre, limit, window)
+    schedule_with(m, insts, g, live_in, live_out, &pre, limit, window)
 }
 
-fn schedule_with(m: &MFunction, g: &Graph, live_in: &HashSet<VReg>, live_out: &HashSet<VReg>, pre: &Pre, limit: i64, window: usize) -> ListResult {
+fn schedule_with(m: &MFunction, insts: &[MInst], g: &Graph, live_in: &HashSet<VReg>, live_out: &HashSet<VReg>, pre: &Pre, limit: i64, window: usize) -> ListResult {
     let n = g.n;
     let (costs, rd, wr, dst_win, height, est_before, peak_before) = (&pre.costs, &pre.rd, &pre.wr, &pre.dst_win, &pre.height, pre.est_before, pre.peak_before);
     let limit_eff = limit.max(peak_before);
     let msb_tie = MSB_TIE.with(|c| c.get()) && !m.reg_hints.windows.is_empty();
+    let is_1250 = crate::target::cur().name == "gfx1250" && !m.exact;
+    let is_valu_1250 = |op: MOp| -> bool {
+        let mn = crate::op_attrs::attrs(op).mnemonic;
+        mn.starts_with("v_") && !matches!(op, MOp::VReadPhys)
+    };
+    // Active gfx1250 XDL WMMA producers `(inst_idx, next_wmma_win, next_valu_win, valu_dist)` so list scheduling prefers filling
+    // co-execution windows with real independent VALU / WMMA work rather than emitting dead `v_nop` hazard padding.
+    let mut wmma_pend: Vec<(usize, u32, u32, u32)> = Vec::new();
 
     let mut pr = Pressure::new(m, rd, wr, live_in, live_out);
     let mut peak_after = pr.cur;
@@ -256,27 +274,49 @@ fn schedule_with(m: &MFunction, g: &Graph, live_in: &HashSet<VReg>, live_out: &H
         let mut tmin = u32::MAX;
         pool.clear();
         for (k, &c) in ready.iter().enumerate() {
-            if c >= lowest.saturating_add(window) {
+            let d = pr.delta(&rd[c], &wr[c]);
+            if c >= lowest.saturating_add(window) && !(is_1250 && costs[c].pipe == model::Pipe::Mfma && d <= 0) {
                 continue;
             }
             let t = ready_time[c].max(pipe_free[costs[c].pipe.index()]).max(cycle);
             tmin = tmin.min(t);
-            let d = pr.delta(&rd[c], &wr[c]);
             let fits = pr.cur + d <= limit_eff || d <= 0;
             pool.push((k, t, d, fits));
         }
         let pick_best = |sel: &dyn Fn(&(usize, u32, i64, bool)) -> bool| -> Option<usize> {
-            let mut best: Option<(u32, std::cmp::Reverse<u32>, u8, std::cmp::Reverse<usize>, usize)> = None;
+            let mut best: Option<(u8, u32, std::cmp::Reverse<u32>, u8, std::cmp::Reverse<usize>, usize)> = None;
             for p in pool.iter().filter(|p| sel(p)) {
                 let c = ready[p.0];
+                let no_coexec_nop = if is_1250 && !wmma_pend.is_empty() && is_valu_1250(insts[c].op) {
+                    let c_is_w = insts[c].op.is_wmma();
+                    let hits_win = wmma_pend.iter().any(|&(wi, ww, vw, dist)| {
+                        let req = if c_is_w { ww } else { vw };
+                        if dist >= req {
+                            return false;
+                        }
+                        if c_is_w {
+                            // WMMA -> WMMA only needs `ww` when reading prior D as A or B (`srcs[0..2]`).
+                            insts[wi].dst.map_or(false, |wd| {
+                                let wc = m.canon(wd);
+                                insts[c].srcs.iter().take(2).any(|s| matches!(s, Src::Reg(sr) if m.canon(*sr) == wc))
+                            })
+                        } else {
+                            // WMMA -> VALU needs `vw` on RAW/WAW of D or WAR of A/B.
+                            wr[wi].iter().any(|d| rd[c].contains(d) || wr[c].contains(d)) || rd[wi].iter().any(|s| wr[c].contains(s))
+                        }
+                    });
+                    u8::from(!hits_win)
+                } else {
+                    1
+                };
                 let same_w = u8::from(msb_tie && cur_dst_win.is_some() && dst_win[c] == cur_dst_win);
                 let st_tie = if msb_tie { p.1 } else { 0 };
-                let key = (height[c], std::cmp::Reverse(st_tie), same_w, std::cmp::Reverse(c), p.0);
-                if best.map_or(true, |b| (key.0, key.1, key.2, key.3) > (b.0, b.1, b.2, b.3)) {
+                let key = (no_coexec_nop, height[c], std::cmp::Reverse(st_tie), same_w, std::cmp::Reverse(c), p.0);
+                if best.map_or(true, |b| (key.0, key.1, key.2, key.3, key.4) > (b.0, b.1, b.2, b.3, b.4)) {
                     best = Some(key);
                 }
             }
-            best.map(|b| b.4)
+            best.map(|b| b.5)
         };
         let k = if let Some(k) = pick_best(&|p| p.1 == tmin && p.3) {
             k
@@ -297,10 +337,22 @@ fn schedule_with(m: &MFunction, g: &Graph, live_in: &HashSet<VReg>, live_out: &H
         let t = ready_time[c].max(pipe_free[costs[c].pipe.index()]).max(cycle);
         start[c] = t;
         pipe_free[costs[c].pipe.index()] = t + costs[c].issue;
-        cycle = t + 1;
+        let step = if is_1250 && costs[c].pipe == model::Pipe::Trans && t < pipe_free[model::Pipe::Mfma.index()] { 2 } else { 1 };
+        cycle = t + step;
         pr.commit(&rd[c], &wr[c]);
         peak_after = peak_after.max(pr.cur);
         order.push(c);
+        if is_1250 {
+            if is_valu_1250(insts[c].op) {
+                for w in &mut wmma_pend {
+                    w.3 += 1;
+                }
+            }
+            if let Some((ww, vw)) = crate::target::gfx1250::hazards::wmma_windows(insts[c].op) {
+                wmma_pend.push((c, ww, vw, 0));
+            }
+            wmma_pend.retain(|&(_, ww, vw, dist)| dist < ww.max(vw));
+        }
         done[c] = true;
         while lowest < n && done[lowest] {
             lowest += 1;
@@ -316,6 +368,7 @@ fn schedule_with(m: &MFunction, g: &Graph, live_in: &HashSet<VReg>, live_out: &H
     let est_after = estimate(g, costs, &order);
     ListResult { perm: order, est_before, est_after, peak_before, peak_after, limit_eff, window }
 }
+
 /// Try several scheduling windows (how far past the oldest unscheduled instruction candidates may
 /// come from); keep the best estimate that stays within the pressure limit, else the original order.
 pub fn schedule_best(
@@ -332,7 +385,7 @@ pub fn schedule_best(
     let windows: &[usize] = if fast { &[usize::MAX, 100] } else { &[usize::MAX, 400, 200, 100, 50, 25] };
     let pre = prepare(m, insts, g, live_in, live_out);
     for &w in windows {
-        let r = schedule_with(m, g, live_in, live_out, &pre, limit, w);
+        let r = schedule_with(m, insts, g, live_in, live_out, &pre, limit, w);
         if r.peak_after <= r.limit_eff && best.as_ref().map_or(true, |b| r.est_after < b.est_after) {
             best = Some(ListResult { perm: r.perm.clone(), ..r });
         } else if first.is_none() {

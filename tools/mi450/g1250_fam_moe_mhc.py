@@ -1420,12 +1420,16 @@ def mhc_mega_case(case, T, D, quant, preshuf, dotime, split=None, lo=False):
     name = mega_name(D, split, quant, preshuf, lo, xr=(sys.argv[sys.argv.index('--xr') + 1] if '--xr' in sys.argv and split > 1 else ''))   # `--xr <G>` (G = 8, 4, 2 or empty-string 8): the XCD-local workgroup raster `_xr<G>` of the split forms
     if '--msuf' in sys.argv:   # `--msuf _m2_xb`: experiment suffixes of the delayed seam (`_m2` mode 2, `_xb` sched_xdl_nostall, `_sr` scheduler options)
         name += sys.argv[sys.argv.index('--msuf') + 1]
+    elif '--xr' not in sys.argv and not lo:
+        fast_cand = mega_name(D, split, quant, preshuf, False, xr=('8' if split == 32 and -(-T // 16) >= 8 else '')) + ('_m2_xb_sr_nt_k64' if split == 1 else '_m2_xb_sr_bf')
+        if have(fast_cand):
+            name = fast_cand
     if not have(name):   # a split / form that has no code object (not emitted: e.g. `--wsplit 8` at D = 5120) is skipped
         return
     # `lo`: the opt-in low-register form `_v256` (<= 256 VGPRs, no VGPR bank switch; silicon-validated, docs/g1250-moe-mhc.md 8.8.1); D = 7168 at L (split 1) has ONE input slot per wave
     k = Kern(name)
     eps = 1e-6
-    Mp = -(-T // 16) * 16
+    Mp = T if ('_bf' in name or '_k64' in name) else -(-T // 16) * 16
     ROWS = ('h_in', 'sub', 'post_mix', 'comb_mix', 'pre_mix', 'h_out', 'norm', 'next_pre', 'post_out', 'comb_out', 'q')
 
     def make(i):
@@ -1448,7 +1452,7 @@ def mhc_mega_case(case, T, D, quant, preshuf, dotime, split=None, lo=False):
         kw.update(eps=eps, pre_eps=eps, sinkhorn_eps=eps, post_mult=2.0, norm_eps=eps)
         if split > 1:
             kw['ws'], kw['ctr'] = alloc_split(Mp, D, split, DEV)
-        kw['tiles'] = Mp // 16
+        kw['tiles'] = -(-Mp // 16)
         return kw
 
     def first_rows(kw):

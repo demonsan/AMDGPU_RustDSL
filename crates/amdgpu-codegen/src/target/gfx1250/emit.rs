@@ -707,7 +707,11 @@ pub fn emit_kd(m: &MFunction, a: &Alloc, kd: &[(String, i64)]) -> Result<String,
     out.push_str(&format!("    .amdhsa_float_denorm_mode_32 {}\n", d("float_denorm_mode_32", d32 as i64)));
     out.push_str(&format!("    .amdhsa_float_denorm_mode_16_64 {}\n", d("float_denorm_mode_16_64", d64 as i64)));
     for k in ["inst_pref_size", "memory_ordered", "forward_progress", "round_robin_scheduling", "fp16_overflow"] {
-        if let Some(v) = kdv(k) {
+        if let Some(mut v) = kdv(k) {
+            if k == "inst_pref_size" && v < 0 {
+                // Auto-size instruction prefetch (in 128-byte lines) to a strict lower bound of `.text` so hardware never prefetches past `.text`.
+                v = ((text_min_bytes(&out) / 128) as i64).min(255);
+            }
             out.push_str(&format!("    .amdhsa_{k} {v}\n"));
         }
     }
@@ -938,21 +942,25 @@ pub fn inst_lines(a: &Alloc, inst: &MInst) -> Result<Vec<String>, String> {
         // the cluster barrier (CDNA5 ISA section 5.6.6; LLVM's lowering): the first wave of each workgroup (isfirst on the workgroup barrier, SCC
         // via KMcnt, read after the wait) signals the cluster barrier; every wave waits on it
         MOp::SClusterBarrier => {
-            let id = CLUSTER_BAR_N.with(|c| {
-                let v = c.get();
-                c.set(v + 1);
-                v
-            });
-            let l = format!(".Lcluster_bar_{id}");
-            vec![
-                "s_barrier_signal_isfirst -1".to_string(),
-                "s_barrier_wait -1".to_string(),
-                "s_wait_kmcnt 0x0".to_string(),
-                format!("s_cbranch_scc0 {l}"),
-                "s_barrier_signal -3".to_string(),
-                format!("{l}:"),
-                "s_barrier_wait -3".to_string(),
-            ]
+            if inst.imm != 0 {
+                vec!["s_barrier_signal -3".to_string(), "s_barrier_wait -3".to_string()]
+            } else {
+                let id = CLUSTER_BAR_N.with(|c| {
+                    let v = c.get();
+                    c.set(v + 1);
+                    v
+                });
+                let l = format!(".Lcluster_bar_{id}");
+                vec![
+                    "s_barrier_signal_isfirst -1".to_string(),
+                    "s_barrier_wait -1".to_string(),
+                    "s_wait_kmcnt 0x0".to_string(),
+                    format!("s_cbranch_scc0 {l}"),
+                    "s_barrier_signal -3".to_string(),
+                    format!("{l}:"),
+                    "s_barrier_wait -3".to_string(),
+                ]
+            }
         }
         MOp::SSetVgprMsb => vec![format!("s_set_vgpr_msb {:#x}", inst.imm)],
         MOp::SReadTtmp => vec![format!("s_mov_b32 {}, ttmp{}", d_s(), inst.imm)],
@@ -1679,6 +1687,41 @@ pub fn respell(line: &str) -> Result<Vec<String>, String> {
     Err(format!("`{line}`: no gfx1250 spelling (G1 re-spelling table)"))
 }
 
+/// Strict lower bound on encoded `.text` byte size: counts only real machine instructions (`>= 4` bytes each) and `.long` word lists inside `.text`,
+/// excluding `//` and `;` comments, labels (`foo:`), and non-encoding directives.
+fn text_min_bytes(asm: &str) -> usize {
+    let mut in_text = false;
+    let mut bytes = 0usize;
+    for raw in asm.lines() {
+        let code = raw.split("//").next().unwrap_or("").split(';').next().unwrap_or("").trim();
+        if code.is_empty() {
+            continue;
+        }
+        if code == ".text" {
+            in_text = true;
+            continue;
+        }
+        if code.starts_with(".rodata") || code.starts_with(".amdhsa_kernel") || code.starts_with(".amdgpu_metadata") || code.starts_with(".Lfunc_end") {
+            in_text = false;
+            continue;
+        }
+        if !in_text || code.ends_with(':') {
+            continue;
+        }
+        if let Some(rest) = code.strip_prefix(".long") {
+            if rest.starts_with(char::is_whitespace) {
+                bytes += rest.split(',').filter(|w| !w.trim().is_empty()).count() * 4;
+            }
+            continue;
+        }
+        if code.starts_with('.') {
+            continue;
+        }
+        bytes += 4;
+    }
+    bytes
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1734,6 +1777,21 @@ mod tests {
         assert_eq!(respell("global_store_short v[8:9], v1, off").unwrap(), vec!["global_store_b16 v[8:9], v1, off"]);
         assert!(respell("v_mfma_f32_32x32x16_bf16 a[0:15], v[0:3], v[4:7], a[0:15]").is_err());
         assert!(respell("s_and_saveexec_b64 s[10:11], vcc").is_err());
+    }
+
+    #[test]
+    fn text_min_bytes_ignores_comments_labels_and_directives_at_128b_boundary() {
+        let mut s = String::from("    .text\nkern:\n    // exact-mode comment\n    ; asm comment\n    inner_label:\n    .p2align 8\n");
+        for _ in 0..31 {
+            s.push_str("    s_nop 0 // trailing comment\n");
+        }
+        assert_eq!(text_min_bytes(&s), 31 * 4);
+        assert_eq!(text_min_bytes(&s) / 128, 0, "31 dwords (124 B) + comments/labels must stay at 0 x 128B lines");
+        s.push_str("    s_endpgm\n.Lfunc_end0:\n    .amdhsa_kernel kern\n    s_nop 0\n");
+        assert_eq!(text_min_bytes(&s), 32 * 4);
+        assert_eq!(text_min_bytes(&s) / 128, 1, "32 dwords (128 B) reaches exactly 1 x 128B line, ignoring post-.Lfunc_end0 lines");
+        let tdm_raw = "    .text\nk2:\n    .long 0x00000001, 0x00000002, 0x00000003, 0x00000004 // raw words\n.Lfunc_end0:\n";
+        assert_eq!(text_min_bytes(tdm_raw), 16);
     }
 }
 

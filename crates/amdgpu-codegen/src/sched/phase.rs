@@ -22,9 +22,10 @@ pub const VMEM_WRITE: u32 = 0x40;
 pub const DS: u32 = 0x80;
 pub const DS_READ: u32 = 0x100;
 pub const DS_WRITE: u32 = 0x200;
+pub const TRANS: u32 = 0x400;
 
 fn is_matrix(op: MOp) -> bool {
-    crate::op_attrs::attrs(op).mfma.is_some()
+    crate::op_attrs::attrs(op).mfma.is_some() || op.is_wmma()
 }
 
 /// LLVM-style class mask of an instruction.
@@ -43,6 +44,9 @@ pub fn class_of(m: &MFunction, inst: &MInst) -> u32 {
     }
     if e.fence != Fence::None || inst.op == MOp::SchedGroup {
         return 0;
+    }
+    if crate::op_attrs::attrs(inst.op).transcendental {
+        return ALU | TRANS;
     }
     let name = format!("{:?}", inst.op);
     if name.starts_with('S') && !name.starts_with("SchedGroup") {
@@ -165,7 +169,7 @@ pub fn schedule_block(m: &MFunction, insts: &[MInst], term: &Term, o: &Options) 
     Ok(Some((out, moved)))
 }
 
-/// Apply `schedule_block` to every block with markers; strips the markers everywhere.
+/// Apply `schedule_block` to every block (or region-scoped slice) with markers; stamps `phased = true` on scheduled slices and strips markers everywhere.
 pub fn run(m: &mut MFunction, o: &Options) -> Result<usize, String> {
     let mut moved_total = 0;
     for bi in 0..m.blocks.len() {
@@ -174,12 +178,44 @@ pub fn run(m: &mut MFunction, o: &Options) -> Result<usize, String> {
         }
         let insts = m.blocks[bi].insts.clone();
         let term = m.blocks[bi].term.clone();
-        match schedule_block(m, &insts, &term, o)? {
-            Some((out, moved)) => {
+        let regional_markers = insts.iter().any(|i| i.op == MOp::SchedGroup && i.region != 0);
+        if !regional_markers {
+            if let Some((mut out, moved)) = schedule_block(m, &insts, &term, o)? {
+                for x in &mut out {
+                    x.phased = true;
+                }
                 moved_total += moved;
                 m.blocks[bi].insts = out;
             }
-            None => {}
+        } else {
+            let n = insts.len();
+            let mut out: Vec<MInst> = Vec::with_capacity(n);
+            let mut lo = 0usize;
+            while lo < n {
+                let rid = insts[lo].region;
+                let mut hi = lo + 1;
+                while hi < n && insts[hi].region == rid {
+                    hi += 1;
+                }
+                let run = &insts[lo..hi];
+                if has_markers(run) {
+                    let t_run = if hi == n { term.clone() } else { Term::Endpgm };
+                    match schedule_block(m, run, &t_run, o)? {
+                        Some((mut r_out, moved)) => {
+                            for x in &mut r_out {
+                                x.phased = true;
+                            }
+                            moved_total += moved;
+                            out.extend(r_out);
+                        }
+                        None => out.extend(run.iter().filter(|i| i.op != MOp::SchedGroup).cloned()),
+                    }
+                } else {
+                    out.extend_from_slice(run);
+                }
+                lo = hi;
+            }
+            m.blocks[bi].insts = out;
         }
     }
     strip(m);

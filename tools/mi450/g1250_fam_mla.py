@@ -21,26 +21,69 @@ FAST_SPARSE_QH = (32, 64, 128)
 P2 = False   # --p2: the two-pages-per-window fast dense decode `_ih_p2` (qh <= 64)
 
 
-def fast_decode_name(qh, split, sparse=False, two_src=False):
+def fast_decode_name(qh, split, sparse=False, two_src=False, allow_cluster=True, B=999):
     """(kernel name, head groups of the grid, is_fast): the fast kernel when `--fast-mla` / `--tdm-sparse` and one exists, else the shipped one."""
     kind = 'mla_decode_sparse_g1250' if sparse else 'mla_decode_g1250'
+    sp_n = int(split) if isinstance(split, int) and not isinstance(split, bool) else (2 if split else 0)
+    use_c = (not sparse) and allow_cluster and 2 <= sp_n <= 8 and B * sp_n <= 8 and '--no-cluster-mla' not in sys.argv
     if sparse and '--tdm-sparse' in sys.argv and qh in FAST_DECODE_QH:
-        return f'{kind}_qh{qh}_ih_tdm' + ('_2src' if two_src else '') + ('_kvsplit' if split else ''), 1, True
+        base = f'{kind}_qh{qh}_ih_tdm' + ('_2src' if two_src else '')
+        if use_c and have(base + '_c'):
+            return base + '_c', 1, True
+        return base + ('_kvsplit' if sp_n else ''), 1, True
     if FAST_MLA and HG128 and qh == 128 and not sparse:   # --hg128: two head-group CTAs of 64 heads (grid x = 2)
-        return f'{kind}_qh128_ih_hg' + ('_kvsplit' if split else ''), 2, True
+        dsuf = sys.argv[sys.argv.index('--dsuf') + 1] if '--dsuf' in sys.argv else ''
+        return f'{kind}_qh128_ih_hg' + dsuf + ('_kvsplit' if sp_n else ''), 2, True
     if FAST_MLA and qh in (FAST_SPARSE_QH if sparse else FAST_DECODE_QH):
         dsuf = sys.argv[sys.argv.index('--dsuf') + 1] if '--dsuf' in sys.argv and not sparse else ''   # `--dsuf _r5_xb`: an experiment form of the dense fast decode (KV ring depth / sched_xdl_nostall)
-        return f'{kind}_qh{qh}_ih' + ('_p2' if P2 and not sparse and qh <= 64 else '') + dsuf + ('_2src' if two_src else '') + ('_kvsplit' if split else ''), 1, True
-    return f'{kind}_qh{qh}' + ('_2src' if two_src else '') + ('_kvsplit' if split else ''), -(-qh // 64), False
+        tdm = '_tdm' if sparse else ''
+        if not sparse and qh == 128 and not HG128:
+            p2_tag = '_p2' if P2 else ''
+            for m32_base in (f'{kind}_qh128_m32x4_shuf' + p2_tag + dsuf, f'{kind}_qh128_m32x4' + dsuf):
+                if sp_n and allow_cluster and '--fused-mla' in sys.argv and have(m32_base + '_kvsplitf'):
+                    return m32_base + '_kvsplitf', 1, True
+                cand = m32_base + ('_c' if use_c else ('_kvsplit' if sp_n else ''))
+                if have(cand):
+                    return cand, 1, True
+                if have(m32_base + ('_kvsplit' if sp_n else '')):
+                    return m32_base + ('_kvsplit' if sp_n else ''), 1, True
+        base = f'{kind}_qh{qh}_ih' + tdm + ('_p2' if P2 and not sparse and qh <= 64 else '') + dsuf + ('_2src' if two_src else '')
+        if sp_n and allow_cluster and not sparse and '--fused-mla' in sys.argv and have(base + '_kvsplitf'):
+            return base + '_kvsplitf', 1, True
+        if use_c and have(base + '_c'):
+            return base + '_c', 1, True
+        return base + ('_kvsplit' if sp_n else ''), 1, True
+    return f'{kind}_qh{qh}' + ('_2src' if two_src else '') + ('_kvsplit' if sp_n else ''), -(-qh // 64), False
 
 
-def fast_prefill_name(fp8, causal, sparse, S):
-    """(kernel name, queries per CTA, is_fast): `_m32x8` (256) at S % 256 == 0, `_bm128` at S % 128 == 0 under `--fast-mla`, else the shipped 64-query kernel."""
+def fast_prefill_name(fp8, causal, sparse, S, B=1, H=1):
+    """(kernel name, queries per CTA, is_fast): occupancy-aware choice over `_bm64` (64), `_bm128` (128), `_m32x8` (256) under `--fast-mla`."""
     t = 'a8w8' if fp8 else 'bf16'
     tail = ('_causal' if causal else '') + ('_sparse' if sparse else '')
-    if FAST_MLA and S % 128 == 0:
-        bm = 256 if S % 256 == 0 else 128
-        return f'mla_prefill_g1250_{t}_' + ('m32x8' if bm == 256 else 'bm128') + tail, bm, True
+    if FAST_MLA:
+        if '--pf-tag' in sys.argv and not sparse:
+            tag = sys.argv[sys.argv.index('--pf-tag') + 1]
+            bm = 256 if tag in ('m32x8', 'm64x4') else (64 if tag == 'bm64' else 128)
+            if S % bm == 0 and have(f'mla_prefill_g1250_{t}_{tag}{tail}'):
+                return f'mla_prefill_g1250_{t}_{tag}{tail}', bm, True
+        if '--pf-m64x4' in sys.argv and S % 256 == 0 and have(f'mla_prefill_g1250_{t}_m64x4{tail}'):
+            return f'mla_prefill_g1250_{t}_m64x4{tail}', 256, True
+        if '--pf-m32x4' in sys.argv and S % 128 == 0 and have(f'mla_prefill_g1250_{t}_m32x4{tail}'):
+            return f'mla_prefill_g1250_{t}_m32x4{tail}', 128, True
+        if '--pf-bm' in sys.argv:
+            bm = int(sys.argv[sys.argv.index('--pf-bm') + 1])
+            tag = 'bm64' if bm == 64 else ('bm128' if bm == 128 else 'm32x8')
+            if S % bm == 0 and have(f'mla_prefill_g1250_{t}_{tag}{tail}'):
+                return f'mla_prefill_g1250_{t}_{tag}{tail}', bm, True
+        # When `(S // 128) * B * H < 256` (`e.g. T: B<=2, H=2; S: B=1, S=512, H=32 -> 128 < 256`), `bm64` (`4` waves, `1` wave/SIMD) saturates WGPs with 2x–4x less serial work per wave!
+        if S % 64 == 0 and (S // 128) * B * H < 256 and have(f'mla_prefill_g1250_{t}_bm64{tail}'):
+            return f'mla_prefill_g1250_{t}_bm64{tail}', 64, True
+        # For `bf16` sparse and `a8w8` dense/causal at large grids, `m32x4` (`4` waves = `1` wave/SIMD, `BM = 128`, `1,024` VGPRs) wins (`a8w8`: `1.16x / 1.41x` on `M`, `1.02x` on `L`; `bf16` sparse: `4.3x`)!
+        if ((not fp8 and sparse) or (fp8 and not sparse)) and S % 128 == 0 and have(f'mla_prefill_g1250_{t}_m32x4{tail}'):
+            return f'mla_prefill_g1250_{t}_m32x4{tail}', 128, True
+        if S % 128 == 0:
+            bm = 256 if S % 256 == 0 else 128
+            return f'mla_prefill_g1250_{t}_' + ('m32x8' if bm == 256 else 'bm128') + tail, bm, True
     return f'mla_prefill_g1250_{t}_hd192_v128' + tail, 64, False
 
 
@@ -125,16 +168,28 @@ def dense_ref(d, B, qh, ctx, scale, bsel=None):
 
 
 def dense_kw(k, d, B, qh, split_out, splits, pps, scale, qs=None, ks=None):
-    kw = dict(R=split_out[0], LSE=split_out[1], Q=d['q'], KV=d['pool'], LTP=d['ltp'], LTD=d['ltd'], LTL=d['ltl'], QS=f32dev(QS_), KS=f32dev(KS_), scale=scale, pps=pps, splits=splits)
+    kv_pool = d['pool']
+    if '_shuf' in k.name:
+        if 'pool_shuf' not in d:
+            from g1250_base_mla import pack_kv_shuffled
+            sh = pack_kv_shuffled(d['tok'])
+            ps = torch.empty_like(d['pool'])
+            ps[d['ltd'].long()] = sh
+            d['pool_shuf'] = ps
+        kv_pool = d['pool_shuf']
+    kw = dict(R=split_out[0], LSE=split_out[1], Q=d['q'], KV=kv_pool, LTP=d['ltp'], LTD=d['ltd'], LTL=d['ltl'], QS=f32dev(QS_), KS=f32dev(KS_), scale=scale, pps=pps, splits=splits)
     return kw
 
 
 def dense_case(case, qh, B, ctx, dotime, split=0, reduce_variant=None, note0='', bsel=4):
-    """split = 0: the single-CTA kernel; split = S: `_kvsplit` with S splits + the reduce kernel `reduce_variant` (default the `_s<S>` form)."""
-    name, hg, fast = fast_decode_name(qh, bool(split))
+    """split = 0: the single-CTA kernel; split = S: single-launch `_c` cluster=(S,1,1) when available, else `_kvsplit` + `reduce_variant`."""
+    name, hg, fast = fast_decode_name(qh, split, allow_cluster=(reduce_variant is None), B=B)
     if not sel(name):
         return None
-    note0 += ' [fast]' if fast else ''
+    fused_c = name.endswith('_c')
+    fused_f = name.endswith('_kvsplitf')
+    fused_any = fused_c or fused_f
+    note0 += (' [fast cluster]' if fused_c else (' [fast fused]' if fused_f else ' [fast]')) if fast else ''
     k = Kern(name)
     scale = 1.0 / math.sqrt(DK)
     d = dense_make(B, qh, ctx)
@@ -142,25 +197,33 @@ def dense_case(case, qh, B, ctx, dotime, split=0, reduce_variant=None, note0='',
     pps = -(-npg // split) if split else npg
     nbytes = B * ctx * DK + B * qh * DK
     kr = None
-    if split:
+    if split and not fused_any:
         rname = reduce_variant or (f'mla_reduce_g1250_d512_s{split}' if split in (2, 4, 8, 16, 32) else 'mla_reduce_g1250_d512')
         if '--rsuf' in sys.argv and not reduce_variant and split in (2, 4, 8, 16, 32):   # `--rsuf _nt`: an experiment form of the reduce behind the split decode
             rname += sys.argv[sys.argv.index('--rsuf') + 1]
         kr = Kern(rname)
 
     def outs():
-        if split:
+        if split and not fused_any:
             return (torch.full((B, split, qh, DV), float('nan'), device=DEV), torch.full((B, split, qh), float('nan'), device=DEV))
         return (torch.full((B, qh, DV), float('nan'), dtype=torch.bfloat16, device=DEV), torch.full((B, qh), float('nan'), device=DEV))
 
     dds = [d]
 
     def make_set(i):
-        dd = d if i == 0 else {**d, 'q': d['q'].clone(), 'pool': d['pool'].clone(), 'ltd': d['ltd'].clone(), 'ltp': d['ltp'].clone(), 'ltl': d['ltl'].clone()}
+        base_d = {k2: v2 for k2, v2 in d.items() if k2 != 'pool_shuf'}
+        dd = d if i == 0 else {**base_d, 'q': d['q'].clone(), 'pool': d['pool'].clone(), 'ltd': d['ltd'].clone(), 'ltp': d['ltp'].clone(), 'ltl': d['ltl'].clone()}
         if i:
             dds.append(dd)
         o = outs()
         kw = dense_kw(k, dd, B, qh, o, max(split, 1), pps, scale)
+        if fused_any:
+            kw['PO'] = torch.full((B, split, qh, DV), float('nan'), device=DEV)
+            kw['PL'] = torch.full((B, split, qh), float('nan'), device=DEV)
+            if fused_f:
+                kw['CTR'] = torch.zeros((B * (k.block[0] // 32),), dtype=torch.int32, device=DEV)
+                kw['batch'] = B
+            return kw, None, o
         fin = None
         if split:
             fin = (torch.full((B, qh, DV), float('nan'), dtype=torch.bfloat16, device=DEV), torch.full((B, qh), float('nan'), device=DEV))
@@ -168,10 +231,15 @@ def dense_case(case, qh, B, ctx, dotime, split=0, reduce_variant=None, note0='',
             return kw, kwr, fin
         return kw, None, o
     kw, kwr, fin = make_set(0)
-    grid = (hg, B, max(split, 1))
-    smoke(k, k.karg(**kw), grid)   # contract-checked watchdog launch before the multi-step / timed sequence
-    k.run(k.karg(**kw), grid)
-    if split:
+    grid = (split, B, 1) if fused_c else (hg, B, max(split, 1))
+    cl = (split, 1, 1) if fused_c else None
+    if fused_c:
+        if not WARM:
+            k.run(k.karg(**kw), grid, cluster=cl, warm=0, samples=1, deadline_ms=2000)
+    else:
+        smoke(k, k.karg(**kw), grid)   # contract-checked watchdog launch before the multi-step / timed sequence
+    k.run(k.karg(**kw), grid, cluster=cl)
+    if split and not fused_any:
         kr.run(kr.karg(**kwr), (qh, B, 1))
     torch.cuda.synchronize()
     Rg, Lg = fin
@@ -182,11 +250,11 @@ def dense_case(case, qh, B, ctx, dotime, split=0, reduce_variant=None, note0='',
     if dotime:
         sets = [(kw, kwr, fin)] + [make_set(i) for i in range(1, nsets_for(nbytes))]
         kas = [k.karg(**s[0]) for s in sets]
-        if split:
+        if split and not fused_any:
             kar = [kr.karg(**s[1]) for s in sets]
             us = time_seq_pair(k, kas, grid, kr, kar, (qh, B, 1))
         else:
-            us = k.time(kas, grid)
+            us = k.time(kas, grid, cluster=cl)
         note += f' {nbytes / (us[1] * 1e3):.0f} GB/s cold'
         key = (qh, B, ctx)
         if key not in BASE_CACHE:
@@ -200,7 +268,7 @@ def dense_case(case, qh, B, ctx, dotime, split=0, reduce_variant=None, note0='',
         if base:
             ref = (base[0], base[1])
             rname = base[2]
-    record('6', case, name + (f' + {kr.name}' if split else ''), f'B={B} qh={qh} ctx={ctx}' + (f' splits={split} pps={pps}' if split else '') + note0, ok, us, rname, ref, note)
+    record('6', case, name + (f' + {kr.name}' if split and not fused_any else ''), f'B={B} qh={qh} ctx={ctx}' + (f' splits={split} pps={pps}' if split else '') + note0, ok, us, rname, ref, note)
     return us
 
 
@@ -279,9 +347,12 @@ def fam_mla_dense(case, dotime):
     if want(case, 'L'):
         dense_case('L', 64, 64, 8192, dotime)
         dense_case('L', 64, 64, 8192, dotime, split=2)
-        dense_case('L', 64, 64, 8192, dotime, split=4)   # the dispatch pick (64 x 4 = 256 WGPs)
+        dense_case('L', 64, 64, 8192, dotime, split=4)   # 256 WGPs
+        dense_case('L', 64, 64, 8192, dotime, split=8)   # 2-CTA/WGP dispatch pick (64 x 8 = 512 CTAs)
         dense_case('L', 128, 64, 8192, dotime)
         dense_case('L', 128, 64, 8192, dotime, split=2)
+        dense_case('L', 128, 64, 8192, dotime, split=4)   # 1-CTA qh128_ih dispatch pick (64 x 4 = 256 WGPs, 1x KV HBM read)
+        dense_case('L', 128, 64, 8192, dotime, split=8)   # 1-CTA qh128_ih 8-split
 
 
 def fam_mla_dense_sweep(case, dotime):
@@ -362,10 +433,11 @@ def sparse_ref(d, B, qh, scale):
 
 
 def sparse_case(case, qh, B, ktop, dotime, two_src=False, split=0, swa_len=128, swa_cap=128, ntok=None, note0='', pad=True, ref_name='aiter mla_v4'):
-    name, hg, fast = fast_decode_name(qh, bool(split), sparse=True, two_src=two_src)
+    name, hg, fast = fast_decode_name(qh, split, sparse=True, two_src=two_src, B=B)
     if not sel(name):
         return None
-    note0 += ' [fast]' if fast else ''
+    fused_c = name.endswith('_c')
+    note0 += (' [fast cluster]' if fused_c else ' [fast]') if fast else ''
     k = Kern(name)
     scale = 1.0 / math.sqrt(DK)
     ntok = ntok or 65536
@@ -375,7 +447,7 @@ def sparse_case(case, qh, B, ktop, dotime, two_src=False, split=0, swa_len=128, 
     npg = -(-ctx // PAGE)
     pps = -(-npg // split) if split else npg
     nbytes = B * ctx * DK + B * qh * DK
-    kr = Kern(f'mla_reduce_g1250_d512_s{split}' + (sys.argv[sys.argv.index('--rsuf') + 1] if '--rsuf' in sys.argv else '') if split in (2, 4, 8, 16, 32) else 'mla_reduce_g1250_d512') if split else None
+    kr = Kern(f'mla_reduce_g1250_d512_s{split}' + (sys.argv[sys.argv.index('--rsuf') + 1] if '--rsuf' in sys.argv else '') if split in (2, 4, 8, 16, 32) else 'mla_reduce_g1250_d512') if (split and not fused_c) else None
     dds = [d]
 
     def make_set(i):
@@ -384,21 +456,30 @@ def sparse_case(case, qh, B, ktop, dotime, two_src=False, split=0, swa_len=128, 
             dd['swa'] = dd['pool']
         if i:
             dds.append(dd)
-        if split:
+        if split and not fused_c:
             o = (torch.full((B, split, qh, DV), float('nan'), device=DEV), torch.full((B, split, qh), float('nan'), device=DEV))
         else:
             o = (torch.full((B, qh, DV), float('nan'), dtype=torch.bfloat16, device=DEV), torch.full((B, qh), float('nan'), device=DEV))
         kw = dict(R=o[0], LSE=o[1], Q=dd['q'], KV=dd['pool'], TOPK=dd['topk'], KVSWA=dd['swa'], QS=f32dev(QS_), KS=f32dev(KS_), scale=scale, pps=pps, splits=max(split, 1), ktop=ktop, swa_len=swa_len,
                   swa_cap=swa_cap, ntok=ntok)
+        if fused_c:
+            kw['PO'] = torch.full((B, split, qh, DV), float('nan'), device=DEV)
+            kw['PL'] = torch.full((B, split, qh), float('nan'), device=DEV)
+            return kw, None, o
         if split:
             fin = (torch.full((B, qh, DV), float('nan'), dtype=torch.bfloat16, device=DEV), torch.full((B, qh), float('nan'), device=DEV))
             return kw, dict(OP=o[0], LP=o[1], O=fin[0], L=fin[1], splits=split, heads=qh), fin
         return kw, None, o
     kw, kwr, fin = make_set(0)
-    grid = (hg, B, max(split, 1))
-    smoke(k, k.karg(**kw), grid)
-    k.run(k.karg(**kw), grid)
-    if split:
+    grid = (split, B, 1) if fused_c else (hg, B, max(split, 1))
+    cl = (split, 1, 1) if fused_c else None
+    if fused_c:
+        if not WARM:
+            k.run(k.karg(**kw), grid, cluster=cl, warm=0, samples=1, deadline_ms=2000)
+    else:
+        smoke(k, k.karg(**kw), grid)
+    k.run(k.karg(**kw), grid, cluster=cl)
+    if split and not fused_c:
         kr.run(kr.karg(**kwr), (qh, B, 1))
     torch.cuda.synchronize()
     Rr, Lr = sparse_ref(d, B, qh, scale)
@@ -407,7 +488,7 @@ def sparse_case(case, qh, B, ktop, dotime, two_src=False, split=0, swa_len=128, 
     if dotime:
         sets = [(kw, kwr, fin)] + [make_set(i) for i in range(1, nsets_for(nbytes))]
         kas = [k.karg(**s[0]) for s in sets]
-        us = time_seq_pair(k, kas, grid, kr, [kr.karg(**s[1]) for s in sets], (qh, B, 1)) if split else k.time(kas, grid)
+        us = time_seq_pair(k, kas, grid, kr, [kr.karg(**s[1]) for s in sets], (qh, B, 1)) if (split and not fused_c) else k.time(kas, grid, cluster=cl)
         note += f' {nbytes / (us[1] * 1e3):.0f} GB/s cold'
         key = ('sp', qh, B, ktop, two_src)
         if key not in BASE_CACHE:
@@ -420,7 +501,7 @@ def sparse_case(case, qh, B, ktop, dotime, two_src=False, split=0, swa_len=128, 
         if BASE_CACHE[key]:
             ref = BASE_CACHE[key][:2]
             ref_name = BASE_CACHE[key][2]
-    record('7', case, name + (f' + {kr.name}' if split else ''), f'B={B} qh={qh} ktop={ktop}' + (f' swa={swa_len}' if two_src else '') + (f' splits={split}' if split else '') + note0, ok, us, ref_name, ref, note)
+    record('7', case, name + (f' + {kr.name}' if split and not fused_c else ''), f'B={B} qh={qh} ktop={ktop}' + (f' swa={swa_len}' if two_src else '') + (f' splits={split}' if split else '') + note0, ok, us, ref_name, ref, note)
     return us
 
 
@@ -431,6 +512,9 @@ def fam_mla_sparse(case, dotime):
             sparse_case('T', qh, 3, 512, dotime, two_src=True, swa_len=100, swa_cap=128)
         sparse_case('T', 16, 3, 512, dotime, split=4)
         sparse_case('T', 32, 3, 640, dotime, two_src=True, split=3, swa_len=70, swa_cap=96)
+        sparse_case('T', 64, 32, 1088, dotime, split=8)                                       # uneven kvsplit (17 pages / 8 splits -> splits 6..7 empty)
+        sparse_case('T', 16, 32, 1152, dotime, split=8)                                       # baseline 2-page window uneven kvsplit (18 pages / 8 splits -> splits 6..7 empty)
+        sparse_case('T', 32, 32, 1152, dotime, split=8)                                       # qh32 18-page uneven kvsplit (shipped 2-page baseline + _ih fast)
         sparse_case('T', 16, 2, 128, dotime, ntok=300)
     if want(case, 'S'):
         sparse_case('S', 16, 1, 512, dotime)
@@ -504,7 +588,7 @@ def prefill_ref(d, B, S, H, fp8, causal, scale, topk, hsel=None, bm=64):
 
 
 def prefill_case(case, B, S, H, dotime, fp8, causal=False, topk=0, note0='', mask_last_qblk=False):
-    name, bm, fast = fast_prefill_name(fp8, causal, bool(topk), S)
+    name, bm, fast = fast_prefill_name(fp8, causal, bool(topk), S, B=B, H=H)
     if not sel(name):
         return None
     note0 += f' [fast bm={bm}]' if fast else ''
@@ -667,36 +751,49 @@ def _v41_quant_nvfp4(x):
 
 
 def _v41_auto_splits(N, prefix_nnz, wgps=256):
-    if N == 0 or N > 64 or wgps == 0:
+    if N == 0 or wgps == 0 or N >= wgps:
         return 1
-    if prefix_nnz == 512 * N:
-        if N <= 4 and N * 4 <= wgps:
-            return 4
-        if N <= 16 and N * 8 <= wgps:
-            return 8
-        return 1
-    if prefix_nnz == 1024 * N:
-        return 4 if N * 8 <= wgps else 2
     base_tiles = -(-int(prefix_nnz / N) // 64) if prefix_nnz > 0 else 0
-    best_s, best_cost = 1, base_tiles * 64.0
-    for s in range(2, 17):
-        ts = math.ceil(base_tiles / s) if base_tiles > 0 else 0
-        if ts < 1:
+    tot_tiles = base_tiles + 2
+    if tot_tiles <= 2:
+        return 1
+    # Exact 1-wave sweet spot (`N * S <= 256` WGs, `partial_r <= 33 MiB` L2-resident):
+    # N=1 -> S=4, N=16 -> S=4 (512) / S=8 (1024), N=64 -> S=4, N=96 -> S=2!
+    max_s = min(8, wgps // N)
+    if N == 1:
+        max_s = min(max_s, 4)
+    best_s, best_cost = 1, tot_tiles * 64.0
+    for s in (2, 4, 8):
+        if s > max_s:
             continue
-        waves = 1.0 if N * s <= wgps else math.ceil((N * s) / wgps)
-        cost = ts * 64.0 * waves + 290.0 + 0.045 * N * 64.0 * s
+        ts = math.ceil(tot_tiles / s)
+        if ts < 2:
+            continue
+        cost = ts * 64.0 + 135.0 + 0.35 * N * s
         if cost < best_cost:
             best_cost, best_s = cost, s
     return best_s
 
 
-def v41_make(N, Pc, Ps, topk, window, a8w4=True, seed=0, poison=True, sink_neg_inf=False):
+def v41_make(N, Pc, Ps, topk, window, a8w4=True, seed=0, poison=True, sink_neg_inf=False, exact_max3=False):
     g = torch.Generator(device=DEV).manual_seed(1000 + 37 * seed)
-    qf_raw = torch.randn((N * 64, 512), generator=g, device=DEV) * 0.5
+    if exact_max3:
+        qf_raw = torch.zeros((N * 64, 512), device=DEV)
+        qf_raw[:, 0] = 1.0          # exact FP8 E4M3 + E8M0 = 1.0; columns >= 1 are 0 so V payloads outside dim 0 do not alter QK
+        ukv_raw = torch.zeros((Pc, 512), device=DEV)
+        if Pc > 2:
+            # NVFP4 max = 3.0 -> E4M3 scale = 3.0 / 6.0 = 0.5 (exact), code = 6 -> dequantized = 3.0 (exact raw dot = 3.0 on both rows).
+            # Distinct non-query value payloads on block [16..32) vs [32..48) ensure dropping either tile 0 or peeled tile 1 fails `out == ref`.
+            ukv_raw[0, 0] = 3.0
+            ukv_raw[0, 16] = 3.0
+            ukv_raw[2, 0] = 3.0
+            ukv_raw[2, 32] = 3.0
+    else:
+        qf_raw = torch.randn((N * 64, 512), generator=g, device=DEV) * 0.5
+        ukv_raw = torch.randn((Pc, 512), generator=g, device=DEV) * 0.5
     q, q_scale, q_deq = _v41_quant_e8m0(qf_raw)
     q, q_scale, q_deq = q.view(N, 64, 512), q_scale.view(N, 64, 16), q_deq.view(N, 64, 512)
 
-    ukv_raw = torch.randn((Pc, 512), generator=g, device=DEV) * 0.5
     if a8w4:
         ukv, ukv_scale, ukv_deq = _v41_quant_nvfp4(ukv_raw)
     else:
@@ -709,7 +806,13 @@ def v41_make(N, Pc, Ps, topk, window, a8w4=True, seed=0, poison=True, sink_neg_i
     if Pc > 0 and topk > 0:
         tk = min(topk, Pc)
         ind_p = (torch.arange(N + 1, dtype=torch.int32, device=DEV) * tk)
-        idx_p = torch.randint(0, Pc, (N * tk,), generator=g, dtype=torch.int32, device=DEV)
+        if exact_max3:
+            idx_p = torch.ones((N * tk,), dtype=torch.int32, device=DEV)
+            idx_p[0::128] = 0       # full tile 0: row 0 (raw dot = 3.0, V[16] = 3.0, V[32] = 0.0)
+            if tk > 64:
+                idx_p[64::128] = 2  # peeled tile 1: row 2 (raw dot = 3.0, V[16] = 0.0, V[32] = 3.0)
+        else:
+            idx_p = torch.randint(0, Pc, (N * tk,), generator=g, dtype=torch.int32, device=DEV)
     else:
         ind_p = torch.zeros(N + 1, dtype=torch.int32, device=DEV)
         idx_p = torch.empty(0, dtype=torch.int32, device=DEV)
@@ -778,42 +881,69 @@ def v41_ref(d, scale):
     return out
 
 
-def v41_case(case, N, Pc, Ps, topk, window, dotime, a8w4=True, splits=None, suffix='', sink_neg_inf=False):
-    scale = 1.0 / math.sqrt(512.0)
-    d0 = v41_make(N, Pc, Ps, topk, window, a8w4=a8w4, seed=0, sink_neg_inf=sink_neg_inf)
+def v41_case(case, N, Pc, Ps, topk, window, dotime, a8w4=True, splits=None, suffix='', sink_neg_inf=False, scale_override=None):
+    scale = (1.0 / math.sqrt(512.0)) if scale_override is None else scale_override
+    exact_max3 = scale_override is not None
+    d0 = v41_make(N, Pc, Ps, topk, window, a8w4=a8w4, seed=0, sink_neg_inf=sink_neg_inf or exact_max3, exact_max3=exact_max3)
+    if exact_max3:
+        assert (d0['q_deq'][0, 0] @ d0['ukv_deq'][0]).item() == 3.0 and (d0['q_deq'][0, 0] @ d0['ukv_deq'][2]).item() == 3.0, 'exact_max3 fixture must decode to exact 3.0'
     nnz_p = int(d0['kv_indices_prefix'].numel())
     nnz_e = int(d0['kv_indices_extend'].numel())
     S = int(sys.argv[sys.argv.index('--v41-splits') + 1]) if splits is None and '--v41-splits' in sys.argv else (_v41_auto_splits(N, nnz_p) if splits is None else splits)
     ref_splits = splits   # `None` on auto-dispatched S/M/L cases so `aiter` chooses its own optimal `num_kv_splits`
     prec = 'a8w4' if a8w4 else 'a8w8'
-    kname = f'mla_v41_g1250_qh64_{prec}{suffix}' + ('_c' if S > 1 else '')
+    base_v41 = f'mla_v41_g1250_qh64_{prec}{suffix}'
+    # Use `_kvsplit + mla_reduce_*_cached` for `N > 4` (`64 * N` WGs reduce in ~1.8 us with zero SE-cluster serialization, and `_r3` fits 512 WGs = 2 WGs/WGP!),
+    # and single-kernel `_c` for `N <= 4` (`<= 4` SEs, zero 2nd launch); `--v41-fused` opts into `_kvsplitf`.
+    use_fused = S > 1 and '--v41-fused' in sys.argv and have(base_v41 + '_kvsplitf')
+    can_cluster = not use_fused and 2 <= S <= 16 and '--v41-cluster' in sys.argv and have(base_v41 + '_c')
+    use_kvs = S > 1 and not use_fused and not can_cluster and '--no-v41-kvsplit' not in sys.argv and have(base_v41 + '_kvsplit')
+    kname = base_v41 + ('_kvsplitf' if use_fused else ('_kvsplit' if use_kvs else ('_c' if S > 1 else '')))
     if not sel(kname):
         return
     k = Kern(kname)
-    cluster = (S, 1, 1) if S > 1 else (0, 0, 0)
+    kr = None
+    if use_kvs:
+        rname_k = f'mla_reduce_g1250_d512_s{S}_cached' if S in (2, 4, 8, 16, 32) and have(f'mla_reduce_g1250_d512_s{S}_cached') else (f'mla_reduce_g1250_d512_s{S}' if S in (2, 4, 8, 32) else 'mla_reduce_g1250_d512')
+        kr = Kern(rname_k)
+    cluster = (S, 1, 1) if (S > 1 and not use_kvs and not use_fused) else (0, 0, 0)
     grid = (S, N, 1)
 
     def make_kw(i):
-        di = d0 if i == 0 else v41_make(N, Pc, Ps, topk, window, a8w4=a8w4, seed=i, sink_neg_inf=sink_neg_inf)
-        pr = torch.empty((N, S, 65, 512), dtype=torch.float32, device=DEV) if S > 1 else 0
+        di = d0 if i == 0 else v41_make(N, Pc, Ps, topk, window, a8w4=a8w4, seed=i, sink_neg_inf=sink_neg_inf or exact_max3, exact_max3=exact_max3)
+        pr_h = 64 if (use_kvs or use_fused) else 65
+        pr = torch.empty((N, S, pr_h, 512), dtype=torch.float32, device=DEV) if S > 1 else 0
         pl = torch.empty((N, S, 64), dtype=torch.float32, device=DEV) if S > 1 else 0
-        return dict(
+        ctr = torch.zeros((N,), dtype=torch.int32, device=DEV) if use_fused else None
+        out = torch.full((N, 64, 512), float('nan'), dtype=torch.bfloat16, device=DEV)
+        lse_dummy = torch.empty((N, 64), dtype=torch.float32, device=DEV) if use_kvs else None
+        kw = dict(
             q=di['q'], q_scale=di['q_scale'], unified_kv=di['unified_kv'], unified_kv_scale=di['unified_kv_scale'],
             kv=di['kv'], kv_scale=di['kv_scale'], attn_sink=di['attn_sink'],
-            out=torch.full((N, 64, 512), float('nan'), dtype=torch.bfloat16, device=DEV),
+            out=0 if use_kvs else out,
             kv_indptr_prefix=di['kv_indptr_prefix'], kv_indices_prefix=di['kv_indices_prefix'],
             kv_indptr_extend=di['kv_indptr_extend'], kv_indices_extend=di['kv_indices_extend'],
             softmax_scale=scale, passes=S, partial_r=pr, partial_lse=pl,
         )
+        if use_fused:
+            kw['ctr'] = ctr
+            kw['n_tok'] = N
+        kwr = dict(OP=pr, LP=pl, O=out, L=lse_dummy, splits=S, heads=64) if use_kvs else None
+        return kw, kwr, out
 
-    kw0 = make_kw(0)
+    kw0, kwr0, out0 = make_kw(0)
     ka0 = k.karg(**kw0)
     if not WARM:
-        k.run(ka0, (S, 1, 1), cluster=cluster, warm=0, samples=1, deadline_ms=2000)
+        if use_kvs or use_fused:
+            smoke(k, ka0, grid)
+        else:
+            k.run(ka0, (S, 1, 1), cluster=cluster, warm=0, samples=1, deadline_ms=2000)
     k.run(ka0, grid, cluster=cluster)
+    if use_kvs:
+        kr.run(kr.karg(**kwr0), (64, N, 1))
     torch.cuda.synchronize()
     ref = v41_ref(d0, scale)
-    out_f = kw0['out'].float()
+    out_f = out0.float()
     nan = torch.isnan(out_f).sum().item()
     err = (out_f - ref).abs()
     tol = 1e-2 + 1e-2 * ref.abs()
@@ -825,19 +955,25 @@ def v41_case(case, N, Pc, Ps, topk, window, dotime, a8w4=True, splits=None, suff
     rname = 'aiter mla_sparse_prefill_v41'
     nbytes = (N * 64 + nnz_e) * (512 + 16) + nnz_p * ((256 + 32) if a8w4 else (512 + 16)) + N * 64 * 512 * 2
     if dotime:
-        sets = [kw0] + [make_kw(i) for i in range(1, nsets_for(max(nbytes, 1)))]
-        us = k.time([k.karg(**s) for s in sets], grid, cluster=cluster)
+        sets = [(kw0, kwr0, out0)] + [make_kw(i) for i in range(1, nsets_for(max(nbytes, 1)))]
+        kas = [k.karg(**s[0]) for s in sets]
+        if use_kvs:
+            kar = [kr.karg(**s[1]) for s in sets]
+            us = time_seq_pair(k, kas, grid, kr, kar, (64, N, 1))
+        else:
+            us = k.time(kas, grid, cluster=cluster)
         flops = 4.0 * 64 * (nnz_p + nnz_e) * 512
         if flops > 0:
             note += f' {flops / (us[1] * 1e6):.0f} TFLOP/s {nbytes / (us[1] * 1e3):.0f} GB/s'
-        try:
-            import g1250_base_mla
-            chk = lambda o: True if (((o.float() - ref).abs() <= tol).all().item() and not torch.isnan(o).any().item()) else 'out of tol'
-            base = g1250_base_mla.aiter_v41(sets, a8w4, scale, ref_splits, chk)
-            if base:
-                rtime, rname = base[:2], base[2]
-        except Exception as e:
-            print('    mla_v41 baseline failed:', str(e).splitlines()[0][:140] if str(e) else type(e).__name__)
+        if scale_override is None:
+            try:
+                import g1250_base_mla
+                chk = lambda o: True if (((o.float() - ref).abs() <= tol).all().item() and not torch.isnan(o).any().item()) else 'out of tol'
+                base = g1250_base_mla.aiter_v41([dict(s[0], out=s[2].clone()) for s in sets], a8w4, scale, ref_splits, chk)
+                if base:
+                    rtime, rname = base[:2], base[2]
+            except Exception as e:
+                print('    mla_v41 baseline failed:', str(e).splitlines()[0][:140] if str(e) else type(e).__name__)
     record('v41', case, kname, f'N={N} Pc={Pc} topk={topk} swa={window} S={S}', ok, us, rname, rtime, note)
     return us, rtime
 
@@ -851,13 +987,15 @@ def fam_mla_v41(case, dotime, suffix=''):
         v41_case('T', 2, 0, 0, 0, 0, dotime, a8w4=True, splits=1, suffix=suffix)                # 0-token sink-only -> exact 0
         v41_case('T', 2, 256, 2, 64, 64, dotime, a8w4=True, splits=2, suffix=suffix, sink_neg_inf=True)
         v41_case('T', 3, 256, 3, 100, 64, dotime, a8w4=False, splits=2, suffix=suffix)          # a8w8 + cluster=(2,1,1)
+        v41_case('T', 2, 256, 0, 192, 0, dotime, a8w4=True, splits=1, suffix=suffix)            # exact 3-tile staggered steady+drain path
+        v41_case('T', 1, 256, 0, 100, 0, dotime, a8w4=True, splits=1, suffix=suffix, scale_override=(2.0**31 + 768.0) / math.log2(math.e))
     if want(case, 'S'):
         v41_case('S', 1, 65536, 1, 512, 128, dotime, a8w4=True, suffix=suffix)
         v41_case('S', 16, 65536, 16, 512, 128, dotime, a8w4=True, suffix=suffix)
     if want(case, 'M'):
-        v41_case('M', 16, 65536, 16, 1024, 128, dotime, a8w4=True, suffix=suffix)              # S=4 cluster=(4,1,1)
+        v41_case('M', 16, 65536, 16, 1024, 128, dotime, a8w4=True, suffix=suffix)              # S=8 cluster=(8,1,1)
         v41_case('M', 64, 65536, 64, 512, 128, dotime, a8w4=True, suffix=suffix)
     if want(case, 'L'):
         v41_case('L', 96, 65536, 96, 512, 128, dotime, a8w4=True, suffix=suffix)               # canonical N=96, topk=512, SWA=128
-        v41_case('L', 64, 65536, 64, 1024, 128, dotime, a8w4=True, suffix=suffix)              # S=2 cluster=(2,1,1)
+        v41_case('L', 64, 65536, 64, 1024, 128, dotime, a8w4=True, suffix=suffix)              # S=4 cluster=(4,1,1)
         v41_case('L', 96, 65536, 96, 1024, 128, dotime, a8w4=True, suffix=suffix)              # S=1 large

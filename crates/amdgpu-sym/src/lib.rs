@@ -447,11 +447,48 @@ impl Itv {
         Itv { lo: cap(lo), hi: cap(hi) }
     }
     /// min(a, b): any upper bound of either operand bounds it; a lower bound must bound both.
+    /// Constant upper bounds and interleaved bounds from both operands are prioritized before `CAND` truncation so an explicit clamp
+    /// `min(expr_with_4_bounds, CONST)` never drops `CONST`.
     pub fn min(&self, o: &Itv, cx: &Ctx) -> Itv {
         let j = self.join(o, cx);
-        let mut hi = self.hi.clone();
-        hi.extend(o.hi.iter().cloned());
-        Itv { lo: j.lo, hi: cap(hi) }
+        let mut raw = Vec::with_capacity(self.hi.len() + o.hi.len());
+        let max_len = self.hi.len().max(o.hi.len());
+        for k in 0..max_len {
+            if let Some(p) = o.hi.get(k) {
+                if p.as_const().is_some() {
+                    raw.push(p.clone());
+                }
+            }
+            if let Some(p) = self.hi.get(k) {
+                if p.as_const().is_some() {
+                    raw.push(p.clone());
+                }
+            }
+        }
+        for k in 0..max_len {
+            if let Some(p) = o.hi.get(k) {
+                if p.as_const().is_none() {
+                    raw.push(p.clone());
+                }
+            }
+            if let Some(p) = self.hi.get(k) {
+                if p.as_const().is_none() {
+                    raw.push(p.clone());
+                }
+            }
+        }
+        let mut pruned = Vec::with_capacity(raw.len());
+        for (i, x) in raw.iter().enumerate() {
+            // Never let a symbolic bound prune an explicit constant bound: downstream consumers without `Ctx` (`floor_const`) rely on the
+            // constant remaining in `hi`.
+            let dominated = raw.iter().enumerate().any(|(m, y)| {
+                m != i && !(x.as_const().is_some() && y.as_const().is_none()) && cx.le(y, x) && (!cx.le(x, y) || m < i)
+            });
+            if !dominated {
+                pruned.push(x.clone());
+            }
+        }
+        Itv { lo: j.lo, hi: cap(pruned) }
     }
     /// Intersection (assume): all bounds of both.
     pub fn meet(&self, o: &Itv) -> Itv {
@@ -515,5 +552,39 @@ impl Ctx {
     /// Fact `s == k`.
     pub fn constant(&mut self, s: Sym, k: i64) {
         self.konst.insert(s, k);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn itv_min_preserves_constant_clamp_when_lhs_has_four_symbolic_bounds() {
+        let cx = Ctx::new();
+        let lhs = Itv {
+            lo: vec![Poly::int(0)],
+            hi: vec![
+                Poly::sym(Sym::Named("A".into())),
+                Poly::sym(Sym::Named("B".into())),
+                Poly::sym(Sym::Named("C".into())),
+                Poly::sym(Sym::Named("D".into())),
+            ],
+        };
+        let rhs = Itv { lo: vec![Poly::int(4288)], hi: vec![Poly::int(4288)] };
+        let m = lhs.min(&rhs, &cx);
+        assert!(m.hi.contains(&Poly::int(4288)), "Itv::min must preserve constant upper clamp 4288: got {}", m.show());
+    }
+
+    #[test]
+    fn itv_min_retains_constant_clamp_even_when_symbolic_bound_is_tighter_in_ctx() {
+        let mut cx = Ctx::new();
+        let s = Sym::Named("N".into());
+        cx.lower(s.clone(), 0);
+        cx.upper(s.clone(), 512);
+        let lhs = Itv { lo: vec![Poly::int(0)], hi: vec![Poly::sym(s)] };
+        let rhs = Itv { lo: vec![Poly::int(1055)], hi: vec![Poly::int(1055)] };
+        let m = lhs.min(&rhs, &cx);
+        assert!(m.hi.iter().any(|p| p.floor_const() == Some(1055)), "constant clamp 1055 must remain for floor_const consumers: got {}", m.show());
     }
 }

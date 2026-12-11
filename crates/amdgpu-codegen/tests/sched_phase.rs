@@ -115,3 +115,51 @@ fn markers_are_removed_and_unmarked_blocks_are_untouched() {
     phase::run(&mut m2, &Options::default()).unwrap();
     assert_eq!(names(&m2.blocks[0].insts), before);
 }
+
+#[test]
+fn full_sched_pipeline_preserves_phase_authored_interleave() {
+    let mut insts = vec![ds_read(4, 0), ds_read(4, 1), ds_read(5, 0), ds_read(5, 1), mfma(0), mfma(1)];
+    insts.push(marker(phase::MFMA, 1));
+    insts.push(marker(phase::DS_READ, 1));
+    insts.push(marker(phase::MFMA, 1));
+    insts.push(marker(phase::DS_READ, 3));
+    let mut m = mk_fn(insts);
+    let mut o = Options::default();
+    o.reorder = true;
+    amdgpu_codegen::sched::run(&mut m, &o).expect("full scheduler succeeds");
+    // Strip auto-waits before comparing the MFMA / DS_READ interleave order.
+    let core: Vec<MInst> = m.blocks[0].insts.iter().filter(|i| !i.auto && !matches!(i.op, MOp::SWaitLgkm | MOp::SWaitVm | MOp::SWaitCnt)).cloned().collect();
+    assert_eq!(names(&core), "M0 R4 M1 R4 R5 R5", "list scheduler must preserve phase-authored interleave");
+}
+
+#[test]
+fn trans_mask_separates_transcendental_ops_from_valu() {
+    let mut m = mk_fn(Vec::new());
+    m.vregs.extend([RClass::V1, RClass::V1, RClass::V1]);
+    let base_v = (m.vregs.len() - 3) as u32;
+    let v_add = MInst::new(MOp::VAddF32).def(base_v).srcreg(base_v + 1).srcreg(base_v + 2);
+    let v_exp = MInst::new(MOp::VExpF32).def(base_v + 1).srcreg(base_v + 2);
+    assert_eq!(phase::class_of(&m, &v_add), phase::ALU | phase::VALU);
+    assert_eq!(phase::class_of(&m, &v_exp), phase::ALU | phase::TRANS);
+    let wmma_1250 = MInst::new(MOp::VWmmaScaleF32_16x16x128F8F4);
+    assert_eq!(phase::class_of(&m, &wmma_1250), phase::ALU | phase::MFMA, "gfx1250 scaled WMMA must classify as MFMA");
+}
+
+#[test]
+fn region_scoped_markers_leave_other_regions_unphased() {
+    let mut r0_a = ds_read(4, 0);
+    r0_a.region = 0;
+    let mut r1_load = ds_read(5, 0);
+    r1_load.region = 1;
+    let mut r1_mm = mfma(0);
+    r1_mm.region = 1;
+    let mut mk1 = marker(phase::MFMA, 1);
+    mk1.region = 1;
+    let mut mk2 = marker(phase::DS_READ, 1);
+    mk2.region = 1;
+    let mut m = mk_fn(vec![r0_a, r1_load, r1_mm, mk1, mk2]);
+    phase::run(&mut m, &Options::default()).unwrap();
+    assert!(!m.blocks[0].insts[0].phased, "region 0 instruction stays unphased for list scheduling");
+    assert!(m.blocks[0].insts[1].phased && m.blocks[0].insts[2].phased, "region 1 instructions are marked phased");
+    assert_eq!(names(&m.blocks[0].insts), "R4 M0 R5");
+}

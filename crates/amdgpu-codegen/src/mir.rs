@@ -790,6 +790,9 @@ pub struct MInst {
     /// Pinned instruction (safe-asm blocks built with `Seq::pin`): the scheduler keeps it in program order and treats a run of pinned
     /// instructions as a barrier (nothing moves into, out of or across it).
     pub pin: bool,
+    /// Ordered by `sched::phase` (`sched_group_barrier` / `sched_pattern`): `sched::list` preserves this run's authored interleave while
+    /// still allowing wait-insertion, hazards, window grouping (`msbgroup`), and dual-issue (`vopd`) to run normally.
+    pub phased: bool,
     /// LDS-DMA load whose M0 already holds its LDS base (the previous DMA of the block used the same source register): emit neither the s_mov_b32 m0 nor the
     /// s_nop 0 that must follow an M0 write (set by sched::m0::reuse).
     pub skip_m0: bool,
@@ -893,7 +896,7 @@ pub fn cmp_names(code: i64, scalar: bool) -> (&'static str, &'static str) {
 
 impl MInst {
     pub fn new(op: MOp) -> Self {
-        MInst { op, dst: None, srcs: Vec::new(), imm: 0, auto: false, pin: false, skip_m0: false, region: 0, unit: 0, cpol: 0, origin: u32::MAX, stmt: 0, neg: 0, e64: false, words: None }
+        MInst { op, dst: None, srcs: Vec::new(), imm: 0, auto: false, pin: false, phased: false, skip_m0: false, region: 0, unit: 0, cpol: 0, origin: u32::MAX, stmt: 0, neg: 0, e64: false, words: None }
     }
 
     pub fn def(mut self, r: VReg) -> Self {
@@ -1077,9 +1080,13 @@ impl RegHints {
 }
 
 impl MFunction {
-    /// The vreg that owns the register behind `r` (itself unless `r` is an alias).
+    /// The vreg that owns the register behind `r` (itself unless `r` is an alias; walks transitive sub-aliases to the root tuple).
     pub fn canon(&self, r: VReg) -> VReg {
-        self.alias.get(&r).map(|a| a.0).unwrap_or(r)
+        let mut t = r;
+        while let Some(&(u, _)) = self.alias.get(&t) {
+            t = u;
+        }
+        t
     }
 
     pub fn vreg_class(&self, r: VReg) -> RClass {

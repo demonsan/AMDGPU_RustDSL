@@ -290,7 +290,7 @@ fn mcast_mask(f: &Function, defs: &HashMap<ValueId, Op>, kz: &KnownZero, g1: &Op
 /// The cluster-position axes a value depends on: bit 0 = x (TTMP6[3:0]), bit 1 = y (TTMP6[7:4]). The cluster ids (TTMP7 / TTMP9) and the cluster shape fields of TTMP6 are the same for every workgroup of a
 /// cluster: no dependence. Field extractions (`ttmp6 & m`, `(ttmp6 >> s) & m`) are recognised; any other use of TTMP6 depends on both axes (conservative).
 fn pos_dep(o: &Opnd, defs: &HashMap<ValueId, Op>, vars: &HashMap<VarId, Vec<Opnd>>, memo: &mut HashMap<ValueId, u8>, seen_vars: &mut HashSet<VarId>, depth: u32) -> u8 {
-    if depth > 40 {
+    if depth > 256 {
         return 3;
     }
     fn bits_dep(mask: u32) -> u8 {

@@ -209,12 +209,14 @@ pub struct Pipeline {
     pub static_nkv: Option<i32>,
     /// `OneWindow` + `pair` (non-carry): `nkv` is a multiple of `slots` (even `slots`, e.g. 4): unrolls the steady loop by `slots` and peels the last `slots` windows, every window in a STATIC ring slot `0 .. slots - 1`.
     pub unroll_r: bool,
+    /// Optional pre-declared loop-state variables mutated in place (avoids duplicating accumulator VGPRs when `Pipeline::run` is nested inside a conditional branch).
+    pub external_state: Option<Vec<VarId>>,
 }
 
 impl Pipeline {
     pub fn new(cadence: Cadence, nkv: ValueId, kv_len: ValueId, tile_rows: i32, nkv_bound: Ext) -> Pipeline {
         assert!(tile_rows > 0 && (tile_rows as u32).is_power_of_two(), "Pipeline: tile rows must be a power of two");
-        Pipeline { cadence, nkv, kv_len, tile_rows, nkv_bound, pair: false, bound_slot: false, prebind: Vec::new(), vm_inflight: 0, ahead2: false, late_tile1_vm: 0, scalar_exit: false, key_unclamped: false, rs_depth: 2, unroll2: false, slots: 3, lazy_prologue: false, carry: false, nobar: false, dov: false, body_sync: false, static_nkv: None, unroll_r: false }
+        Pipeline { cadence, nkv, kv_len, tile_rows, nkv_bound, pair: false, bound_slot: false, prebind: Vec::new(), vm_inflight: 0, ahead2: false, late_tile1_vm: 0, scalar_exit: false, key_unclamped: false, rs_depth: 2, unroll2: false, slots: 3, lazy_prologue: false, carry: false, nobar: false, dov: false, body_sync: false, static_nkv: None, unroll_r: false, external_state: None }
     }
     fn lg(&self) -> i32 {
         self.tile_rows.trailing_zeros() as i32
@@ -311,7 +313,11 @@ impl Pipeline {
         let z = b.c_i32(0);
         inits[0].1 = Opnd::Val(z);
         inits[1].1 = Opnd::Val(z);
-        let state = body.loop_state(b);
+        let full_state = body.loop_state(b);
+        let state: Vec<(DType, Opnd)> = match &self.external_state {
+            Some(ext) => full_state.into_iter().skip(ext.len()).collect(),
+            None => full_state,
+        };
         let ns = state.len();
         // loop-variable order [it, state.., idx] (the manual kernels' order: measured +2.3 % per-CU on the _vs128 port vs [it, idx, state..])
         let idx0 = inits.pop().expect("idx");
@@ -380,7 +386,13 @@ b.assume_trusted(
                 let full = ((nkv_c - peel_min) / period) * period;
                 let vars = b.begin_loop(&inits);
                 let (it, idx) = (vars[0], vars[1 + ns]);
-                body.bind_state(&vars[1..1 + ns]);
+                if let Some(ref ext) = self.external_state {
+                    let mut bound = ext.clone();
+                    bound.extend_from_slice(&vars[1..1 + ns]);
+                    body.bind_state(&bound);
+                } else {
+                    body.bind_state(&vars[1..1 + ns]);
+                }
                 b.assume_trusted(
                     it,
                     Ext::c(0),
@@ -459,7 +471,13 @@ b.assume_trusted(
         }
         let vars = b.begin_loop(&inits);
         let (it, idx) = (vars[0], vars[1 + ns]);
-        body.bind_state(&vars[1..1 + ns]);
+        if let Some(ref ext) = self.external_state {
+            let mut bound = ext.clone();
+            bound.extend_from_slice(&vars[1..1 + ns]);
+            body.bind_state(&bound);
+        } else {
+            body.bind_state(&vars[1..1 + ns]);
+        }
         b.assume_trusted(
             it,
             Ext::c(0),
