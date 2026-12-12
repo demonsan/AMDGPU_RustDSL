@@ -20,7 +20,7 @@ pub mod graph;
 pub mod reduce;
 mod skeleton_v4;
 mod abi;
-mod epilogue;
+pub(crate) mod epilogue;
 use abi::*;
 use amdgpu_stage::gemm::body::*;
 pub use amdgpu_stage::gemm::body::verify_sfa_transpose;
@@ -384,7 +384,7 @@ fn build(name: &str, cfg: Cfg) -> Function {
 /// Everything the slots of the GEMM share (the locals of the former monolithic builder).
 /// MoE per-CTA values.
 #[derive(Clone)]
-struct MoeCx {
+pub(crate) struct MoeCx {
     st: MoeStage,
     rsrc_sid: ValueId,
     rsrc_sw: ValueId,

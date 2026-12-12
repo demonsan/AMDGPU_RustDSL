@@ -1360,11 +1360,9 @@ impl Lowerer {
             MOp::SExecFromMask | MOp::SExecSelect | MOp::SSaveExec | MOp::SExecAll | MOp::SExecSet | MOp::SRestoreExec
         ) {
             self.lds_hi_blk.clear();
-            if crate::target::cur().name == "gfx1250" {
-                // Explicit EXEC mutations invalidate live AND `scope_snaps`-saved VGPR materializations (`converted`, `consts`, `rfl_cache`)
-                // so neither straight-line code nor an enclosing `EndIf`/`EndLoop` join can reinstate a VGPR computed under an incompatible mask.
-                self.unit_boundary();
-            }
+            // Explicit EXEC mutations invalidate live AND `scope_snaps`-saved VGPR materializations (`converted`, `consts`, `rfl_cache`)
+            // on ALL targets (both gfx950 and gfx1250) so a VGPR materialized under a narrow mask (e.g. EXEC=1) is never reused after EXEC=-1.
+            self.unit_boundary();
         }
         inst.region = self.region_stack.last().copied().unwrap_or(0);
         inst.unit = self.unit_stack.last().map_or(0, |u| u + 1);
@@ -3430,6 +3428,23 @@ impl Lowerer {
                         self.push(MInst::new(MOp::SWaitVm).imm(0));
                     }
                 }
+                Stmt::FenceSystem { wb, inv } => {
+                    self.push(MInst::new(MOp::SWaitVm).imm(0));
+                    if *wb {
+                        self.push(MInst::new(MOp::SWaitLgkm).imm(0));
+                        self.push(MInst::new(MOp::BufferWbl2Sys));
+                        self.push(MInst::new(MOp::SWaitVm).imm(0));
+                    }
+                    if *inv {
+                        self.push(MInst::new(MOp::BufferInvSys));
+                        self.push(MInst::new(MOp::SWaitVm).imm(0));
+                    }
+                    self.pending_vmem.clear();
+                    if *wb {
+                        self.pending_lds.clear();
+                        self.pending_smem.clear();
+                    }
+                }
                 Stmt::BufferStore { rsrc, voff, soff, imm, dwords, value } => {
                     let (rr, vs, ss) = self.buffer_operands(*rsrc, *voff, *soff)?;
                     let (v, mop) = match dwords {
@@ -4138,11 +4153,11 @@ impl Lowerer {
                     self.push(inst);
                 }
                 Stmt::ExecFromMask { mask } => {
-                    tdm_target()?;
-                    let Opnd::Val(v) = mask else { return Err("exec_from_mask: the mask is a value".into()) };
-                    let r = *self.val.get(v).ok_or("exec_from_mask: mask not lowered")?;
-                    self.touch(&[Src::Reg(r)]);
-                    let mut inst = MInst::new(MOp::SExecFromMask).srcreg(r);
+                    let s = self.s_operand(*mask)?;
+                    if let Src::Reg(r) = s {
+                        self.touch(&[Src::Reg(r)]);
+                    }
+                    let mut inst = MInst::new(MOp::SExecFromMask).src(s);
                     inst.pin = true;
                     self.push(inst);
                 }
@@ -4164,7 +4179,9 @@ impl Lowerer {
                     self.push(inst);
                 }
                 Stmt::Sys { op, imm, imm2, reads } => {
-                    tdm_target()?;
+                    if !matches!(op, amdgpu_dsl::SysOp::Sleep) {
+                        tdm_target()?;
+                    }
                     let mut inst = MInst::new(MOp::SSys).imm((*op as i64) | ((*imm as i64 & 0xffff) << 8) | ((*imm2 as i64) << 24));
                     inst.pin = true;
                     for o in reads {
@@ -4543,9 +4560,9 @@ impl Lowerer {
             op,
             Op::LoadU16 { .. } | Op::LoadF32 { .. } | Op::LoadGlobalB128 { .. } | Op::BufferLoad { .. } | Op::BufferLoadB128x2 { .. }
                 | Op::LoadLdsB32 { .. } | Op::LoadLdsB64 { .. } | Op::LoadLdsB128 { .. } | Op::LoadLdsB128x2 { .. } | Op::LoadLdsTrB8 { .. } | Op::LoadLdsTr16B128 { .. } | Op::LoadLdsTr4B64 { .. }
-                | Op::LoadLdsTr4B8 { .. } | Op::LoadGlobalN { .. } | Op::LoadGlobalD16 { .. } | Op::BufferLoadN { .. } | Op::LoadLdsN { .. }
+                | Op::LoadLdsTr4B8 { .. } | Op::LoadGlobalD16 { .. } | Op::BufferLoadN { .. } | Op::LoadLdsN { .. }
                 | Op::LoadLdsD16 { .. } | Op::LoadLds2 { .. } | Op::LoadLdsTrB16 { .. }
-        );
+        ) || matches!(op, Op::LoadGlobalN { cache, .. } if !cache.is_coherent());
         // (exact mode: the author's load is issued even when its value is dead, e.g. the prefetch of a drain block; the author's pins keep
         // its registers apart and the clobber check proves it)
         if pure_load && !self.read_values.contains(&dst) && !self.exact {
@@ -4796,7 +4813,7 @@ impl Lowerer {
                 self.touch(&[Src::Reg(v)]);
                 self.push(MInst::new(lds_atomic_mop(*op, false)).srcreg(a).srcreg(v).imm(off));
             }
-            Op::AtomicGlobal { op, base, byte_off, value } if !self.read_values.contains(&dst) => {
+            Op::AtomicGlobal { op, base, byte_off, value } if !self.read_values.contains(&dst) && *op != amdgpu_dsl::AtomicOp::SwapU32 => {
                 let rb = self.as_v2(*base)?;
                 let v = self.as_v1(*value)?;
                 self.touch(&[Src::Reg(v)]);
@@ -4830,6 +4847,19 @@ impl Lowerer {
                 self.push(MInst::new(global_atomic_mop(*op, true)).def(d).srcreg(rb).srcreg(v).imm(*byte_off as i64));
                 self.pending_vmem.push(self.mir.canon(d));
                 self.val.insert(dst, d);
+            }
+            Op::AtomicGlobalU64 { base, byte_off, value } => {
+                let rb = self.as_v2(*base)?;
+                let rv = self.as_v2(*value)?;
+                self.touch(&[Src::Reg(rv)]);
+                let d = self.new_vreg(RClass::V2);
+                self.push(MInst::new(MOp::GlobalAtomicAddU64Rtn).def(d).srcreg(rb).srcreg(rv).imm(*byte_off as i64));
+                self.pending_vmem.push(self.mir.canon(d));
+                self.val.insert(dst, d);
+            }
+            Op::RemotePtr { ptr, .. } => {
+                let r = if let Some(s) = self.s2_of(*ptr) { s } else { self.as_v2(*ptr)? };
+                self.val.insert(dst, r);
             }
             Op::PtrMadU32 { base, a, b } => {
                 // scalar path: a scalar base and scalar (or constant) factors -> s_mul_i32 / s_mul_hi_u32 / s_add_u32 / s_addc_u32
@@ -5682,19 +5712,36 @@ impl Lowerer {
             }
             // no instruction: only an initial value of a variable (alloc_vars skips it); any other read is an IR error
             Op::Undef { .. } => {}
-            // (s) SGPR words of a pointer: in-place views (no instruction)
+            // (s/v) words of a pointer: in-place views (no instruction); stays S1 for SGPR pairs and V1 for VGPR pairs
             Op::PtrLo(p) | Op::PtrHi(p) => {
-                let r = self.s_tuple(*p, RClass::S2)?;
                 let k = if matches!(op, Op::PtrHi(_)) { 1 } else { 0 };
-                let d = self.sub_alias(r, k, RClass::S1);
+                let d = if let Some(r) = self.s2_of(*p) {
+                    self.sub_alias(r, k, RClass::S1)
+                } else {
+                    let r = self.as_v2(*p)?;
+                    self.sub_alias(r, k, RClass::V1)
+                };
                 self.val.insert(dst, d);
             }
-            // (s) a pointer / descriptor assembled from SGPR words: one s_mov per word, none when the author pinned the words at the
-            // tuple's registers (exact mode)
+            // (s/v) a pointer assembled from two 32-bit words: SGPR pair when wave-uniform and both words are scalar/const (or exact mode); VGPR pair otherwise
             Op::PtrCat { lo, hi } => {
-                let d = self.new_vreg(RClass::S2);
-                self.sgpr_words(d, &[*lo, *hi])?;
-                self.val.insert(dst, d);
+                let use_s2 = self.exact
+                    || (self.uniform.contains(&dst)
+                        && (self.sgpr_src(*lo).is_some() || self.const_bits(*lo).is_some())
+                        && (self.sgpr_src(*hi).is_some() || self.const_bits(*hi).is_some()));
+                if use_s2 {
+                    let d = self.new_vreg(RClass::S2);
+                    self.sgpr_words(d, &[*lo, *hi])?;
+                    self.val.insert(dst, d);
+                } else {
+                    let a = self.as_v1(*lo)?;
+                    let b = self.as_v1(*hi)?;
+                    self.touch(&[Src::Reg(a), Src::Reg(b)]);
+                    let d = self.new_vreg(RClass::V2);
+                    self.push(MInst::new(MOp::VWriteSub).def(d).srcreg(a).imm(0));
+                    self.push(MInst::new(MOp::VWriteSub).def(d).srcreg(b).imm(1));
+                    self.val.insert(dst, d);
+                }
             }
             // (`tdmsel`: a per-arm descriptor read only by an if-converted chain is never built: its words are selected directly)
             Op::RsrcCat { words: [a, b, c, d] } if self.tdmsel_skip.contains(&dst) => {
@@ -7163,6 +7210,7 @@ fn dce_full(m: &mut MFunction, loads_only: bool) {
                     None => true,
                 };
                 let rm = removable(inst.op)
+                    && (inst.cpol & 17) == 0
                     && dst_unused
                     && (!defines_vcc(inst.op) || !vcc_live)
                     && (!crate::op_attrs::attrs(inst.op).scc_write || !scc_live)
@@ -7265,6 +7313,7 @@ fn uniform_analysis(f: &Function) -> (HashSet<ValueId>, HashSet<amdgpu_dsl::VarI
                         Op::AddK { a, .. } => is_u(a, &u, &uvars),
                         Op::LoadScalar { .. } => true,
                         Op::PtrCat { lo, hi } => is_u(lo, &u, &uvars) && is_u(hi, &u, &uvars),
+                        Op::RemotePtr { ptr, .. } => is_u(ptr, &u, &uvars),
                         Op::RsrcCat { words } => words.iter().all(|w| is_u(w, &u, &uvars)),
                         // exact mode: a zero-instruction reinterpretation of a uniform (PinS'd) word stays uniform (and in its SGPR)
                         Op::BitcastF32(a) | Op::BitcastI32(a) if f.exact => is_u(a, &u, &uvars),
@@ -8056,7 +8105,7 @@ fn lds_atomic_mop(o: amdgpu_dsl::AtomicOp, rtn: bool) -> MOp {
         (A::IncU32, true) => MOp::LdsAtomicIncU32Rtn,
         (A::AddF32, false) => MOp::LdsAtomicAddF32,
         (A::AddF32, true) => MOp::LdsAtomicAddF32Rtn,
-        (A::PkAddBf16 | A::PkAddF16, _) => MOp::LdsAtomicAddF32Rtn, // rejected by the verifier (no LDS packed 16-bit atomics here)
+        (A::PkAddBf16 | A::PkAddF16 | A::SwapU32, _) => MOp::LdsAtomicAddF32Rtn, // rejected by the verifier (no LDS packed 16-bit / swap atomics here)
     }
 }
 
@@ -8075,6 +8124,7 @@ fn global_atomic_mop(o: amdgpu_dsl::AtomicOp, rtn: bool) -> MOp {
         (A::MinI32, true) => MOp::GlobalAtomicMinI32Rtn,
         (A::IncU32, false) => MOp::GlobalAtomicIncU32,
         (A::IncU32, true) => MOp::GlobalAtomicIncU32Rtn,
+        (A::SwapU32, _) => MOp::GlobalAtomicSwapU32Rtn,
         (A::AddF32, false) => MOp::GlobalAtomicAddF32,
         (A::AddF32, true) => MOp::GlobalAtomicAddF32Rtn,
         (A::PkAddBf16, false) => MOp::GlobalAtomicPkAddBf16,

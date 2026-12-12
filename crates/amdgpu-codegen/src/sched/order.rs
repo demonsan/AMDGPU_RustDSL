@@ -66,7 +66,13 @@ pub fn mem_must_order(a: &Effects, va: Option<usize>, b: &Effects, vb: Option<us
         (true, false) => fence_then(a.fence, b, alu_across),
         (false, true) => then_fence(a, b.fence, alu_across),
         (false, false) => match (&a.mem, &b.mem) {
-            (Some(x), Some(y)) => (x.write || y.write) && may_alias(x, va, y, vb),
+            (Some(x), Some(y)) => {
+                if x.space == y.space && (x.coherent || y.coherent) && (x.write || y.write || (x.coherent && y.coherent)) {
+                    true
+                } else {
+                    (x.write || y.write) && may_alias(x, va, y, vb)
+                }
+            }
             _ => false,
         },
     }

@@ -444,9 +444,17 @@ impl CachePolicy {
     pub const NONE: CachePolicy = CachePolicy { sc0: false, sc1: false, nt: false };
     /// Non-temporal (streaming) access.
     pub const NT: CachePolicy = CachePolicy { sc0: false, sc1: false, nt: true };
+    /// Agent/device-scope coherent access (`sc1` on gfx950).
+    pub const AGENT: CachePolicy = CachePolicy { sc0: false, sc1: true, nt: false };
+    /// System-scope coherent access (`sc0 sc1` on gfx950, visible across xGMI / SDMA / host).
+    pub const SYSTEM: CachePolicy = CachePolicy { sc0: true, sc1: true, nt: false };
     /// LLVM CPol bits (1 = sc0, 2 = nt, 16 = sc1).
     pub fn bits(self) -> u8 {
         (self.sc0 as u8) | ((self.nt as u8) << 1) | ((self.sc1 as u8) << 4)
+    }
+    /// True when `sc0` or `sc1` requests coherent/atomic visibility (must not be DCE'd or reordered across coherent ops).
+    pub fn is_coherent(self) -> bool {
+        self.sc0 || self.sc1
     }
 }
 
@@ -609,9 +617,9 @@ impl PermlaneKind {
     }
 }
 
-/// Atomic read-modify-write operations (B3). `IncU32`: old >= value ? 0 : old + 1 (a wrapping counter).
+/// Atomic read-modify-write operations (B3). `IncU32`: old >= value ? 0 : old + 1 (a wrapping counter). `SwapU32`: atomic exchange (`global_atomic_swap`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub enum AtomicOp { AddU32, MaxU32, MinU32, MaxI32, MinI32, IncU32, AddF32, PkAddBf16, PkAddF16 }
+pub enum AtomicOp { AddU32, MaxU32, MinU32, MaxI32, MinI32, IncU32, SwapU32, AddF32, PkAddBf16, PkAddF16 }
 
 impl AtomicOp {
     pub fn value_ty(self) -> DType {
@@ -923,6 +931,11 @@ pub enum Op {
     AtomicLds { op: AtomicOp, addr: Opnd, value: Opnd },
     /// global atomic returning the old value (`global_atomic_<op> ... sc0`)
     AtomicGlobal { op: AtomicOp, base: Opnd, byte_off: u32, value: Opnd },
+    /// 64-bit global atomic fetch-add returning the old 64-bit value as `Frag2` (`global_atomic_add_x2 ... sc0`, agent scope)
+    AtomicGlobalU64 { base: Opnd, byte_off: u32, value: Opnd },
+    /// Explicit RemoteView capability wrapper on a `DType::Ptr` (e.g. pointer-chased Mori CCO handles / peer windows / SDMA rings).
+    /// Zero instructions emitted; accounted explicitly in `gpu_verify`'s trust ledger while keeping tensor accesses strictly proven.
+    RemotePtr { ptr: Opnd, reason: String },
     /// returning buffer atomic (`buffer_atomic_add ... sc0`, AddU32): the old value. Lanes whose offset is out of range (`>= num_records`) are
     /// dropped by the range check before reaching L2 and return 0 - a per-lane mask: e.g. only lane 0 takes a ticket (no same-address storm).
     /// `cache.sc1`: the device-coherent form (`scope:SCOPE_DEV` on gfx1250: a cross-CTA arrival counter must be performed at device scope, never against a stale
@@ -1051,6 +1064,8 @@ impl Op {
             },
             Op::ReadLane { .. } | Op::WriteLane { .. } | Op::Ballot { .. } | Op::Bpermute { .. } | Op::Permute { .. } | Op::Swizzle { .. } => DType::I32,
             Op::AtomicLds { op, .. } | Op::AtomicGlobal { op, .. } => op.value_ty(),
+            Op::AtomicGlobalU64 { .. } => DType::Frag2,
+            Op::RemotePtr { .. } => DType::Ptr,
             Op::BufferAtomicRet { .. } => DType::I32,
             Op::DppAlu { op, .. } => match op {
                 DppAluOp::AddF32 | DppAluOp::SubF32 | DppAluOp::MulF32 | DppAluOp::MaxF32 | DppAluOp::MinF32 => DType::F32,
@@ -1173,6 +1188,8 @@ impl Op {
             Op::Bpermute { addr, x, .. } | Op::Permute { addr, x, .. } => vec![*addr, *x],
             Op::AtomicLds { addr, value, .. } => vec![*addr, *value],
             Op::AtomicGlobal { base, value, .. } => vec![*base, *value],
+            Op::AtomicGlobalU64 { base, value, .. } => vec![*base, *value],
+            Op::RemotePtr { ptr, .. } => vec![*ptr],
             Op::BufferAtomicRet { rsrc, voff, soff, value, .. } => { let mut v = vec![*rsrc, *soff, *value]; if let Some(x) = voff { v.push(*x); } v }
             Op::DppAlu { a, b, old, .. } => vec![*a, *b, *old],
             Op::Permlane16Swap { a, b } => vec![*a, *b],
@@ -1688,6 +1705,9 @@ pub enum Stmt {
     FenceRelease { wb: bool },
     /// Acquire fence at device scope: `s_waitcnt vmcnt(0)` [+ `buffer_inv sc1` when `inv`]; later loads cannot move above it.
     FenceAcquire { inv: bool },
+    /// System-scope cache fence (`wb`: write back L2 with `buffer_wbl2 sc0 sc1`; `inv`: invalidate caches with `buffer_inv sc0 sc1`),
+    /// each followed by `s_waitcnt vmcnt(0)` so cross-GPU / SDMA engines observe the completed maintenance.
+    FenceSystem { wb: bool, inv: bool },
     /// Write one dword into workgroup LDS; `addr` is a byte offset.
     StoreLdsB32 { addr: Opnd, value: Opnd },
     /// Write four dwords (16 B) into workgroup LDS.
@@ -2907,6 +2927,11 @@ impl FnBuilder {
     pub fn exec_set(&mut self, mask: u64) {
         self.push_stmt(Stmt::ExecSet { mask });
     }
+    /// Set `exec_lo = mask, exec_hi = 0` from a wave-uniform 32-bit mask (e.g. `b.ballot(cond).0`).
+    #[track_caller]
+    pub fn exec_from_mask(&mut self, mask: impl Into<Opnd>) {
+        self.push_stmt(Stmt::ExecFromMask { mask: mask.into() });
+    }
     /// Exact mode: `s_mov_b64 exec, s[sgpr:sgpr+1]`.
     #[track_caller]
     pub fn exec_restore(&mut self, sgpr: u32) {
@@ -3145,6 +3170,39 @@ impl FnBuilder {
             self.push_stmt(Stmt::AtomicGlobalNoRet { op, base, byte_off, value });
             None
         }
+    }
+    /// 64-bit global atomic fetch-add (`global_atomic_add_x2 ... sc0`, agent scope): returns the old 64-bit value as `Frag2`.
+    #[track_caller]
+    pub fn atomic_add_u64(&mut self, base: impl Into<Opnd>, byte_off: u32, value: impl Into<Opnd>) -> ValueId {
+        self.let_(Op::AtomicGlobalU64 { base: base.into(), byte_off, value: value.into() })
+    }
+    /// Mark a pointer as an explicit `RemoteView` (counted in `gpu_verify`'s trust ledger; emits no instructions).
+    #[track_caller]
+    pub fn remote_ptr(&mut self, ptr: impl Into<Opnd>, reason: impl Into<String>) -> ValueId {
+        self.let_(Op::RemotePtr { ptr: ptr.into(), reason: reason.into() })
+    }
+    /// Build a `DType::Ptr` from two 32-bit words (`lo`, `hi`); stays SGPR if wave-uniform, VGPR otherwise.
+    #[track_caller]
+    pub fn ptr_cat(&mut self, lo: impl Into<Opnd>, hi: impl Into<Opnd>) -> ValueId {
+        self.let_(Op::PtrCat { lo: lo.into(), hi: hi.into() })
+    }
+    /// Low 32-bit word of a `DType::Ptr` (works on both SGPR and VGPR pointers).
+    #[track_caller]
+    pub fn ptr_lo(&mut self, ptr: impl Into<Opnd>) -> ValueId {
+        self.let_(Op::PtrLo(ptr.into()))
+    }
+    /// High 32-bit word of a `DType::Ptr` (works on both SGPR and VGPR pointers).
+    #[track_caller]
+    pub fn ptr_hi(&mut self, ptr: impl Into<Opnd>) -> ValueId {
+        self.let_(Op::PtrHi(ptr.into()))
+    }
+    /// Reinterpret a `Frag2` (e.g. from `load_global_c(..., MemTy::B64, ...)`) as a `DType::Ptr`.
+    #[track_caller]
+    pub fn ptr_from_frag2(&mut self, f: impl Into<Opnd>) -> ValueId {
+        let f = f.into();
+        let lo = self.frag2_lane(f, 0);
+        let hi = self.frag2_lane(f, 1);
+        self.ptr_cat(lo, hi)
     }
     /// `base + (u64) a * (u64) b` (unsigned 32-bit factors, 64-bit product): addresses beyond 4 GiB (`index * stride`). Wave-uniform operands
     /// give a scalar pointer (usable as a buffer-descriptor base: move the descriptor to the row / block, keep per-lane offsets small).
@@ -3688,6 +3746,24 @@ impl FnBuilder {
     #[track_caller]
     pub fn fence_acquire_lite(&mut self) {
         self.push_stmt(Stmt::FenceAcquire { inv: false });
+    }
+
+    /// System-scope release fence: wait all stores, `buffer_wbl2 sc0 sc1`, wait vmcnt(0) (visible to SDMA / peers).
+    #[track_caller]
+    pub fn fence_system_release(&mut self) {
+        self.push_stmt(Stmt::FenceSystem { wb: true, inv: false });
+    }
+
+    /// System-scope acquire fence: wait vmcnt(0), `buffer_inv sc0 sc1`, wait vmcnt(0) (drops stale L1/L2 lines).
+    #[track_caller]
+    pub fn fence_system_acquire(&mut self) {
+        self.push_stmt(Stmt::FenceSystem { wb: false, inv: true });
+    }
+
+    /// Full `__threadfence_system()`: wait, `buffer_wbl2 sc0 sc1`, wait, `buffer_inv sc0 sc1`, wait.
+    #[track_caller]
+    pub fn fence_system(&mut self) {
+        self.push_stmt(Stmt::FenceSystem { wb: true, inv: true });
     }
 
     #[track_caller]
@@ -4622,8 +4698,8 @@ fn check_mem_stmt(f: &Function, st: &Stmt) -> Vec<String> {
             }
         }
         Stmt::AtomicLdsNoRet { addr, value, op } => {
-            if matches!(op, AtomicOp::PkAddBf16 | AtomicOp::PkAddF16) {
-                e.push(format!("lds atomic {op:?}: packed 16-bit atomics are global / buffer only"));
+            if matches!(op, AtomicOp::PkAddBf16 | AtomicOp::PkAddF16 | AtomicOp::SwapU32) {
+                e.push(format!("lds atomic {op:?}: not supported on LDS"));
             }
             if let Err(x) = expect_int(f, *addr, "lds atomic address") {
                 e.push(x);
@@ -4632,7 +4708,10 @@ fn check_mem_stmt(f: &Function, st: &Stmt) -> Vec<String> {
                 e.push(x);
             }
         }
-        Stmt::AtomicGlobalNoRet { base, value, byte_off, .. } => {
+        Stmt::AtomicGlobalNoRet { base, value, byte_off, op } => {
+            if matches!(op, AtomicOp::SwapU32) {
+                e.push("global atomic SwapU32: use returning form".into());
+            }
             if !matches!(opnd_ty(f, *base), Ok(DType::Ptr)) {
                 e.push("global atomic: base must be a pointer".into());
             }
@@ -4778,8 +4857,8 @@ fn check_mem_op(f: &Function, op: &Op) -> Vec<String> {
             }
         }
         Op::AtomicLds { addr, value, op } => {
-            if matches!(op, AtomicOp::PkAddBf16 | AtomicOp::PkAddF16) {
-                e.push(format!("lds atomic {op:?}: packed 16-bit atomics are global / buffer only"));
+            if matches!(op, AtomicOp::PkAddBf16 | AtomicOp::PkAddF16 | AtomicOp::SwapU32) {
+                e.push(format!("lds atomic {op:?}: not supported on LDS"));
             }
             if let Err(x) = expect_int(f, *addr, "lds atomic address") {
                 e.push(x);
@@ -4806,6 +4885,22 @@ fn check_mem_op(f: &Function, op: &Op) -> Vec<String> {
             }
             if let Err(x) = expect_dword(f, *value, "atomic value") {
                 e.push(x);
+            }
+        }
+        Op::AtomicGlobalU64 { base, value, byte_off } => {
+            if !matches!(opnd_ty(f, *base), Ok(DType::Ptr)) {
+                e.push("global atomic u64: base must be a pointer".into());
+            }
+            if *byte_off > 4095 {
+                e.push(format!("global atomic u64: byte offset {byte_off} exceeds 4095"));
+            }
+            if !matches!(opnd_ty(f, *value), Ok(DType::Frag2)) {
+                e.push("global atomic u64: value must be Frag2".into());
+            }
+        }
+        Op::RemotePtr { ptr, .. } => {
+            if !matches!(opnd_ty(f, *ptr), Ok(DType::Ptr)) {
+                e.push("remote_ptr: operand must be a pointer".into());
             }
         }
         Op::Dpp { x, old, dpp } | Op::DppAlu { a: x, old, dpp, .. } => {
@@ -5566,7 +5661,7 @@ pub fn verify(f: &Function) -> Vec<String> {
                     errs.push(here(e));
                 }
             }
-            Stmt::FenceRelease { .. } | Stmt::FenceAcquire { .. } => {}
+            Stmt::FenceRelease { .. } | Stmt::FenceAcquire { .. } | Stmt::FenceSystem { .. } => {}
             Stmt::StoreF32Wt { base, value, .. } => {
                 if let Err(e) = expect_ptr(f, *base, "store") {
                     errs.push(here(e));
@@ -6258,7 +6353,7 @@ pub fn stmt_operands(st: &Stmt) -> Vec<Opnd> {
     match st {
         Stmt::Let { op, .. } => op.operands(),
         Stmt::StoreU16 { base, value, .. } | Stmt::StoreF32 { base, value, .. } | Stmt::StoreF32x4 { base, value, .. } | Stmt::StoreF32Wt { base, value, .. } | Stmt::StoreF32x2 { base, value, .. } => vec![*base, *value],
-        Stmt::FenceRelease { .. } | Stmt::FenceAcquire { .. } => vec![],
+        Stmt::FenceRelease { .. } | Stmt::FenceAcquire { .. } | Stmt::FenceSystem { .. } => vec![],
         Stmt::StoreLdsB32 { addr, value } | Stmt::StoreLdsB128 { addr, value } | Stmt::StoreLdsB64 { addr, value } => vec![*addr, *value],
         Stmt::LoadGlobalLds { base, lds_addr, .. } => vec![*base, *lds_addr],
         Stmt::BufferStore { rsrc, voff, soff, value, .. } => {
@@ -6471,7 +6566,7 @@ pub fn uniform_values(f: &Function) -> (std::collections::HashSet<ValueId>, std:
                         Op::Permlane { .. } | Op::PermlaneIdxGen { .. } | Op::Dpp { .. } | Op::DppAlu { .. } | Op::DppQuadPerm { .. } | Op::Permlane32Swap { .. } | Op::SwapA { .. } | Op::Permlane16SwapA { .. } | Op::VAddU64 { .. } | Op::CvtPkFp8Half { .. } | Op::Permlane32SwapA { .. } | Op::Permlane32SwapB { .. } | Op::Permlane16Swap { .. }
                         | Op::Bpermute { .. } | Op::Permute { .. } | Op::Swizzle { .. } | Op::WriteLane { .. } | Op::PartnerMaxF32(..)
                         | Op::MfmaF16 { .. } | Op::MfmaF16Wide { .. } | Op::MfmaBf16Wide { .. } | Op::MfmaScaleFp8_32x32x64 { .. } | Op::MfmaFp8_32x32x64 { .. }
-                        | Op::SmfmacFp8_16x16x128 { .. } | Op::Mfma { .. } | Op::AtomicLds { .. } | Op::AtomicGlobal { .. } | Op::BufferAtomicRet { .. } | Op::AtomicAddU32 { .. }
+                        | Op::SmfmacFp8_16x16x128 { .. } | Op::Mfma { .. } | Op::AtomicLds { .. } | Op::AtomicGlobal { .. } | Op::AtomicGlobalU64 { .. } | Op::BufferAtomicRet { .. } | Op::AtomicAddU32 { .. }
                         | Op::Asm { .. } | Op::LoadLdsTrB8 { .. } | Op::LoadLdsTr4B8 { .. } | Op::LoadLdsTrB16 { .. } | Op::LoadLdsTr16B128 { .. } | Op::LoadLdsTr4B64 { .. } | Op::CvtScalePk8 { .. } | Op::DequantPk8Bf16 { .. } | Op::PkMulBf16 { .. } => false,
                         _ => op.operands().iter().all(|o| is_u(o, &u, &uvars)),
                     };

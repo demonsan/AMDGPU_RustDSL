@@ -1189,6 +1189,14 @@ impl<'a> Sim<'a> {
                 // their pass of the NEXT arrival)
                 Stmt::FenceRelease { .. } => self.items.push(Item::Release { ord: self.sig }),
                 Stmt::FenceAcquire { inv } => self.items.push(Item::Acquire { ord: self.sig, inv: *inv }),
+                Stmt::FenceSystem { wb, inv } => {
+                    if *wb {
+                        self.items.push(Item::Release { ord: self.sig });
+                    }
+                    if *inv {
+                        self.items.push(Item::Acquire { ord: self.sig, inv: true });
+                    }
+                }
                 Stmt::WaitVm { count } => self.items.push(Item::WaitVm { ord: self.sig, count: *count }),
                 Stmt::WaitTensor { count } | Stmt::WaitCounter { counter: amdgpu_dsl::WaitCtr::Tensor, count } => self.items.push(Item::WaitTensor { ord: self.sig, count: *count }),
             Stmt::WaitCounter { counter: amdgpu_dsl::WaitCtr::Async, count } => self.items.push(Item::WaitAsync { ord: self.sig, count: *count }),
@@ -1292,7 +1300,7 @@ impl<'a> Sim<'a> {
                     let else_range = els.map(|e| (e + 1, endif));
                     // waits and fences count too: a role-specific completion point (e.g. the retiring wait_lds(0) of reads kept in flight across a barrier) must be
                     // simulated in that role, not dropped
-                    let proto = |a: usize, b: usize| f.stmts()[a..b].iter().any(|s| matches!(s, Stmt::Barrier | Stmt::TileProduce { .. } | Stmt::TileConsume { .. } | Stmt::WaitLds { .. } | Stmt::WaitVm { .. } | Stmt::FenceRelease { .. } | Stmt::FenceAcquire { .. }));
+                    let proto = |a: usize, b: usize| f.stmts()[a..b].iter().any(|s| matches!(s, Stmt::Barrier | Stmt::TileProduce { .. } | Stmt::TileConsume { .. } | Stmt::WaitLds { .. } | Stmt::WaitVm { .. } | Stmt::FenceRelease { .. } | Stmt::FenceAcquire { .. } | Stmt::FenceSystem { .. }));
                     let anything = |a: usize, b: usize| f.stmts()[a..b].iter().any(|s| matches!(s, Stmt::Barrier | Stmt::TileProduce { .. } | Stmt::TileConsume { .. }) || is_lds_access(s).is_some());
                     let has_proto = proto(then_range.0, then_range.1) || else_range.map_or(false, |r| proto(r.0, r.1));
                     let has_any = anything(then_range.0, then_range.1) || else_range.map_or(false, |r| anything(r.0, r.1));
@@ -1404,7 +1412,7 @@ impl<'a> Sim<'a> {
                 Stmt::BeginLoop { .. } => depth += 1,
                 Stmt::EndLoop if depth == 0 => return false,
                 Stmt::EndLoop => depth -= 1,
-                Stmt::Barrier | Stmt::TileProduce { .. } | Stmt::TileConsume { .. } | Stmt::WaitLds { .. } | Stmt::WaitVm { .. } | Stmt::FenceRelease { .. } | Stmt::FenceAcquire { .. } => return true,
+                Stmt::Barrier | Stmt::TileProduce { .. } | Stmt::TileConsume { .. } | Stmt::WaitLds { .. } | Stmt::WaitVm { .. } | Stmt::FenceRelease { .. } | Stmt::FenceAcquire { .. } | Stmt::FenceSystem { .. } => return true,
                 _ if is_lds_access(s).is_some() => return true,
                 _ => {}
             }

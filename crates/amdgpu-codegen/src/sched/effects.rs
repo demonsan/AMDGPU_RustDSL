@@ -25,6 +25,8 @@ pub struct MemAccess {
     pub base: Option<Slot>,
     pub off: i64,
     pub size: i64,
+    /// Coherent/atomic global access (`sc0`/`sc1` or global atomic): must stay strictly ordered with other coherent global ops.
+    pub coherent: bool,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
@@ -194,7 +196,19 @@ fn effects_core(m: &MFunction, inst: &MInst) -> Effects {
             Base::Src(k) => src_reg(k).map(|r| reg_slots(m, r)[0]),
             Base::Unknown => None,
         };
-        e.mem = Some(MemAccess { space: ma.space, write: ma.write, base, off: inst.imm, size: ma.size });
+        let coherent = ma.space == Space::Global
+            && ((inst.cpol & 17) != 0
+                || matches!(
+                    inst.op,
+                    MOp::GlobalLoadF32Sc1
+                        | MOp::GlobalStoreF32Sc1
+                        | MOp::GlobalAtomicAddRet
+                        | MOp::GlobalAtomicAddU32
+                        | MOp::GlobalAtomicAddU32Rtn
+                        | MOp::GlobalAtomicSwapU32Rtn
+                        | MOp::GlobalAtomicAddU64Rtn
+                ));
+        e.mem = Some(MemAccess { space: ma.space, write: ma.write, base, off: inst.imm, size: ma.size, coherent });
     }
     e.fence = fence;
     e.smem = at.smem;

@@ -41,11 +41,13 @@ pub struct Ledger {
     pub timing_trust: usize,
     /// exact mode `TrustHazard`: an instruction exempt from the gfx1250 software-hazard check (a stated vendor reliance, GV-TRUST-HAZARD)
     pub hazard_trust: usize,
+    /// `RemotePtr` / `RemoteView` (e.g. pointer-chased Mori CCO handles, peer windows, SDMA rings/doorbells, GV-REMOTE)
+    pub remote_view: usize,
 }
 
 impl Ledger {
     pub fn total(&self) -> usize {
-        self.assume_trusted + self.tile_trust + self.region_trust + self.asm_opaque + self.timing_trust + self.hazard_trust
+        self.assume_trusted + self.tile_trust + self.region_trust + self.asm_opaque + self.timing_trust + self.hazard_trust + self.remote_view
     }
 }
 
@@ -114,6 +116,10 @@ impl Report {
             }
             if f.code == "GV-TRUST-HAZARD" {
                 l.hazard_trust += 1;
+                continue;
+            }
+            if f.code == "GV-REMOTE" {
+                l.remote_view += 1;
                 continue;
             }
             if f.code != "GV-ASSUME" || !f.msg.contains("TRUSTED") {
@@ -237,6 +243,8 @@ enum AV {
     Int(Itv),
     /// A global pointer: the kernarg it derives from (index into `f.args`) and the byte offset interval from its base.
     Ptr { arg: Option<usize>, off: Itv },
+    /// An explicit `RemoteView` pointer (Mori CCO handle / peer window / SDMA queue): trusted provenance, counted in `Ledger::remote_view`.
+    RemotePtr(String),
     /// A buffer descriptor: the kernarg it was built from and its `num_records` (None = the 0xFFFFFFFF "no bounds" sentinel).
     /// a buffer descriptor: allocation, num_records, and the byte offset of its base inside the allocation (moved bases for > 4 GiB tensors)
     Rsrc { arg: Option<usize>, num: Option<Itv>, base: Itv },
@@ -364,6 +372,7 @@ impl<'a> An<'a> {
             // a pointer / descriptor variable: its provenance (fixed over the variable's life) with the offset tracked like an integer variable
             Opnd::Var(v) => match self.var_prov.get(v) {
                 Some(AV::Ptr { arg, .. }) => AV::Ptr { arg: *arg, off: self.vars.get(v).cloned().unwrap_or_else(Itv::top) },
+                Some(AV::RemotePtr(r)) => AV::RemotePtr(r.clone()),
                 Some(AV::Rsrc { arg, num, .. }) => AV::Rsrc { arg: *arg, num: num.clone(), base: self.vars.get(v).cloned().unwrap_or_else(Itv::top) },
                 Some(_) => AV::Rsrc { arg: None, num: None, base: Itv::top() },
                 None => AV::Other,
@@ -512,12 +521,14 @@ impl<'a> An<'a> {
     fn var_part(&mut self, v: VarId, o: &Opnd) -> Itv {
         let (prov, part) = match self.av_of(o) {
             AV::Ptr { arg, off } => (Some(AV::Ptr { arg, off: Itv::konst(0) }), off),
+            AV::RemotePtr(r) => (Some(AV::RemotePtr(r)), Itv::top()),
             AV::Rsrc { arg, num, base } => (Some(AV::Rsrc { arg, num, base: Itv::konst(0) }), base),
             _ => (None, self.int_of(o)),
         };
         if let Some(p) = prov {
             let same = |a: &AV, b: &AV| match (a, b) {
                 (AV::Ptr { arg: x, .. }, AV::Ptr { arg: y, .. }) => x == y,
+                (AV::RemotePtr(_), AV::RemotePtr(_)) => true,
                 (AV::Rsrc { arg: x, num: n1, .. }, AV::Rsrc { arg: y, num: n2, .. }) => x == y && n1 == n2,
                 _ => false,
             };
@@ -1200,6 +1211,9 @@ impl<'a> An<'a> {
     }
 
     fn record_global_store(&mut self, base: &Opnd, byte_off: i128, size: i128) {
+        if matches!(self.av_of(base), AV::RemotePtr(_)) {
+            return;
+        }
         self.caps_cur.borrow_mut().clear();
         let b = self.ptr_slin(base, 0);
         let e = b.as_ref().map(|_| (BTreeMap::new(), Poly::int(0)));
@@ -1379,6 +1393,9 @@ impl<'a> An<'a> {
     }
 
     fn record_buffer_store(&mut self, rsrc: &Opnd, voff: &Option<Opnd>, soff: &Opnd, imm: i128, size: i128) {
+        if matches!(self.av_of(rsrc), AV::RemotePtr(_)) {
+            return;
+        }
         self.caps_cur.borrow_mut().clear();
         let base = match rsrc {
             Opnd::Val(v) => match self.defs.get(v) {
@@ -2432,6 +2449,11 @@ impl<'a> An<'a> {
         }
         let (arg, off) = match base {
             AV::Ptr { arg: Some(a), off } => (*a, off.clone()),
+            AV::RemotePtr(reason) => {
+                self.rep.ok("remote-view");
+                let _ = reason;
+                return;
+            }
             _ => {
                 let m = format!("stmt {}: {what}: pointer provenance unknown (not derived from a kernarg pointer by +offsets): cannot bound the access", self.idx);
                 self.rep.add("GV-GLB-PROV", Severity::Error, m);
@@ -2489,6 +2511,10 @@ impl<'a> An<'a> {
             return;
         }
         let _ = store;
+        if let AV::RemotePtr(_) = rsrc {
+            self.rep.ok("remote-view");
+            return;
+        }
         let AV::Rsrc { arg, num, base: boff } = rsrc else {
             let m = format!("stmt {}: {what}: descriptor operand is not a known buffer descriptor", self.idx);
             self.rep.add("GV-GLB-PROV", Severity::Error, m);
@@ -2691,7 +2717,7 @@ impl<'a> An<'a> {
                 for v in [va, vb] {
                     match v {
                         AV::Either(xs) => arms.extend(xs),
-                        AV::Ptr { .. } | AV::Rsrc { .. } => arms.push(v),
+                        AV::Ptr { .. } | AV::RemotePtr(_) | AV::Rsrc { .. } => arms.push(v),
                         _ => return AV::Other,
                     }
                 }
@@ -3066,14 +3092,18 @@ impl<'a> An<'a> {
             Op::MemTimeLo { .. } => AV::Int(Itv::top()),
             Op::PtrAdd { base, byte_off } => match self.av_of(base) {
                 AV::Ptr { arg, off } => AV::Ptr { arg, off: off.add(&self.int_of(byte_off)) },
+                AV::RemotePtr(r) => AV::RemotePtr(r),
                 AV::Either(arms) => {
                     let o = self.int_of(byte_off);
-                    AV::Either(arms.into_iter().map(|x| match x { AV::Ptr { arg, off } => AV::Ptr { arg, off: off.add(&o) }, _ => AV::Ptr { arg: None, off: Itv::top() } }).collect())
+                    AV::Either(arms.into_iter().map(|x| match x { AV::Ptr { arg, off } => AV::Ptr { arg, off: off.add(&o) }, AV::RemotePtr(r) => AV::RemotePtr(r), _ => AV::Ptr { arg: None, off: Itv::top() } }).collect())
                 }
                 _ => AV::Ptr { arg: None, off: Itv::top() },
             },
             // base + (u64) a * b: exact when both factors are provably non-negative (then u32 = the value); otherwise the offset is unknown
             Op::PtrMadU32 { base, a, b } => {
+                if let AV::RemotePtr(r) = self.av_of(base) {
+                    return AV::RemotePtr(r);
+                }
                 let (ia, ib) = (self.int_of(a), self.int_of(b));
                 let ok = ia.nonneg(&self.cx) && ib.nonneg(&self.cx);
                 let prod = if ok { Some(ia.mul(&ib, &self.cx)) } else { None };
@@ -3081,6 +3111,12 @@ impl<'a> An<'a> {
                     (AV::Ptr { arg, off }, Some(p)) => AV::Ptr { arg, off: off.add(&p) },
                     _ => AV::Ptr { arg: None, off: Itv::top() },
                 }
+            }
+            Op::RemotePtr { reason, .. } => {
+                if self.rep.quiet == 0 {
+                    self.rep.add("GV-REMOTE", Severity::Info, format!("stmt {}: RemoteView (TRUSTED): {reason}", self.idx));
+                }
+                AV::RemotePtr(reason.clone())
             }
             Op::LoadU16 { .. } => AV::Int(Itv::range(Poly::int(0), Poly::int(65535))),
             // P1 narrow loads: their value ranges (indices / scale bytes read from memory are still bounded by the width)
@@ -3093,6 +3129,9 @@ impl<'a> An<'a> {
                 _ => AV::Other,
             },
             Op::BufferRsrc { base, num_records } => {
+                if let AV::RemotePtr(r) = self.av_of(base) {
+                    return AV::RemotePtr(r);
+                }
                 let (arg, boff) = match self.av_of(base) {
                     AV::Ptr { arg, off } => (arg, off),
                     _ => (None, Itv::konst(0)),
@@ -3101,6 +3140,9 @@ impl<'a> An<'a> {
                 AV::Rsrc { arg, num, base: boff }
             }
             Op::BufferRsrcDyn { base, num_records } => {
+                if let AV::RemotePtr(r) = self.av_of(base) {
+                    return AV::RemotePtr(r);
+                }
                 let (arg, boff) = match self.av_of(base) {
                     AV::Ptr { arg, off } => (arg, off),
                     _ => (None, Itv::konst(0)),
@@ -3210,6 +3252,10 @@ impl<'a> An<'a> {
             Op::AtomicGlobal { base, byte_off, .. } => {
                 let b = self.av_of(base);
                 self.check_global("global atomic (returning)", &b, *byte_off as i128, 4, true);
+            }
+            Op::AtomicGlobalU64 { base, byte_off, .. } => {
+                let b = self.av_of(base);
+                self.check_global("global atomic u64 (returning)", &b, *byte_off as i128, 8, true);
             }
             Op::LoadLds2 { addr, off0, off1, b64, st64 } => self.check_lds2("ds_read2", addr, *off0, *off1, *b64, *st64),
             _ => {}
@@ -5058,7 +5104,7 @@ fn mem_counts(st: &Stmt) -> (u32, u32) {
             Op::LoadLdsTr4B8 { .. } => (0, 4),
             Op::LoadGlobalN { .. } | Op::LoadGlobalD16 { .. } | Op::BufferLoadN { .. } => (1, 0),
             Op::LoadLdsN { .. } | Op::LoadLdsD16 { .. } | Op::LoadLds2 { .. } | Op::LoadLdsTrB16 { .. } | Op::AtomicLds { .. } | Op::Bpermute { .. } | Op::Permute { .. } | Op::Swizzle { .. } => (0, 1),
-            Op::AtomicGlobal { .. } | Op::BufferAtomicRet { .. } => (1, 0),
+            Op::AtomicGlobal { .. } | Op::AtomicGlobalU64 { .. } | Op::BufferAtomicRet { .. } => (1, 0),
             _ => (0, 0),
         },
         _ => (0, 0),

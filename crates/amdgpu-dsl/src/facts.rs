@@ -158,7 +158,7 @@ pub fn op_class(op: &Op) -> (ResClass, Effects) {
         Op::MovV { .. } => ResClass::Valu,
         Op::Undef { .. } | Op::Permlane32SwapB { .. } => ResClass::Marker,
         // (s) zero-instruction views / assemblies of SGPR words
-        Op::PtrLo(_) | Op::PtrHi(_) | Op::PtrCat { .. } | Op::RsrcCat { .. } | Op::SgprCat8 { .. } => ResClass::Marker,
+        Op::PtrLo(_) | Op::PtrHi(_) | Op::PtrCat { .. } | Op::RsrcCat { .. } | Op::SgprCat8 { .. } | Op::RemotePtr { .. } => ResClass::Marker,
         Op::ReadTtmp { .. } => ResClass::Salu,
         Op::Raw { scalar: true, .. } => ResClass::Salu,
         Op::Salu { .. } | Op::SysVal { .. } => ResClass::Salu,
@@ -259,7 +259,7 @@ pub fn op_class(op: &Op) -> (ResClass, Effects) {
             e.global_read = true;
             ResClass::VmemLoad
         }
-        Op::AtomicAddU32 { .. } => {
+        Op::AtomicAddU32 { .. } | Op::AtomicGlobalU64 { .. } => {
             e.global_read = true;
             e.global_write = true;
             ResClass::VmemLoad
@@ -311,7 +311,7 @@ fn stmt_class(st: &Stmt) -> (ResClass, Effects, Vec<VarId>, bool) {
             e.lds_write = true;
             (ResClass::Dma, vec![], false)
         }
-        Stmt::FenceRelease { .. } | Stmt::FenceAcquire { .. } => {
+        Stmt::FenceRelease { .. } | Stmt::FenceAcquire { .. } | Stmt::FenceSystem { .. } => {
             e.fence = true;
             (ResClass::Sync, vec![], false)
         }

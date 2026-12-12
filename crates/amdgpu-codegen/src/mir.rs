@@ -600,8 +600,12 @@ pub enum MOp {
     GlobalAtomicIncU32Rtn,
     GlobalAtomicAddF32,
     GlobalAtomicAddF32Rtn,
+    GlobalAtomicSwapU32Rtn,
+    GlobalAtomicAddU64Rtn,
     BufferWbl2,
     BufferInv,
+    BufferWbl2Sys,
+    BufferInvSys,
     // scalar ALU / memory
     SLoadDword,
     SLoadDwordx2,

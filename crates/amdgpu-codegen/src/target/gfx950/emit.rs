@@ -1022,6 +1022,8 @@ fn inst_lines_core(a: &Alloc, inst: &MInst) -> Vec<String> {
         MOp::GlobalAtomicIncU32Rtn => vec![format!("global_atomic_inc {}, {}, {}, off{} sc0", d(a), pair(a, reg_of(&inst.srcs[0])), vr(a, reg_of(&inst.srcs[1])), if inst.imm == 0 { String::new() } else { format!(" offset:{}", inst.imm) })],
         MOp::GlobalAtomicAddF32 => vec![format!("global_atomic_add_f32 {}, {}, off{}", pair(a, reg_of(&inst.srcs[0])), vr(a, reg_of(&inst.srcs[1])), if inst.imm == 0 { String::new() } else { format!(" offset:{}", inst.imm) })],
         MOp::GlobalAtomicAddF32Rtn => vec![format!("global_atomic_add_f32 {}, {}, {}, off{} sc0", d(a), pair(a, reg_of(&inst.srcs[0])), vr(a, reg_of(&inst.srcs[1])), if inst.imm == 0 { String::new() } else { format!(" offset:{}", inst.imm) })],
+        MOp::GlobalAtomicSwapU32Rtn => vec![format!("global_atomic_swap {}, {}, {}, off{} sc0", d(a), pair(a, reg_of(&inst.srcs[0])), vr(a, reg_of(&inst.srcs[1])), if inst.imm == 0 { String::new() } else { format!(" offset:{}", inst.imm) })],
+        MOp::GlobalAtomicAddU64Rtn => vec![format!("global_atomic_add_x2 {}, {}, {}, off{} sc0", tuple(a, inst.dst.expect("dst"), 2), pair(a, reg_of(&inst.srcs[0])), pair(a, reg_of(&inst.srcs[1])), if inst.imm == 0 { String::new() } else { format!(" offset:{}", inst.imm) })],
         MOp::BufferAtomicAddU32Ret => vec![format!("buffer_atomic_add {}, {} sc0", vr(a, inst.dst.expect("dst")), mubuf_tail(a, &inst.srcs[1], &inst.srcs[2], &inst.srcs[3], inst.imm, false))],
         MOp::BufferAtomicAddU32 => vec![format!("buffer_atomic_add {}, {}", vr(a, reg_of(&inst.srcs[0])), mubuf_tail(a, &inst.srcs[1], &inst.srcs[2], &inst.srcs[3], inst.imm, false))],
         MOp::BufferAtomicAddF32 => vec![format!("buffer_atomic_add_f32 {}, {}", vr(a, reg_of(&inst.srcs[0])), mubuf_tail(a, &inst.srcs[1], &inst.srcs[2], &inst.srcs[3], inst.imm, false))],
@@ -1040,6 +1042,8 @@ fn inst_lines_core(a: &Alloc, inst: &MInst) -> Vec<String> {
         )],
         MOp::BufferWbl2 => vec!["buffer_wbl2 sc1".to_string()],
         MOp::BufferInv => vec!["buffer_inv sc1".to_string()],
+        MOp::BufferWbl2Sys => vec!["buffer_wbl2 sc0 sc1".to_string()],
+        MOp::BufferInvSys => vec!["buffer_inv sc0 sc1".to_string()],
         MOp::GlobalStoreF32x2 => vec![format!(
             "global_store_dwordx2 {}, {}, off{}",
             pair(a, reg_of(&inst.srcs[0])),
@@ -1084,6 +1088,18 @@ fn inst_lines_core(a: &Alloc, inst: &MInst) -> Vec<String> {
         MOp::SMovM0 => vec![format!("s_mov_b32 m0, {}", src1_s(a, inst.srcs[0]))],
         MOp::SSaveExec => vec![format!("s_mov_b64 s[{}:{}], exec", inst.imm, inst.imm + 1)],
         MOp::SExecAll => vec!["s_mov_b64 exec, -1".to_string()],
+        MOp::SExecFromMask => vec![
+            format!("s_mov_b32 exec_lo, {}", src1_s(a, inst.srcs[0])),
+            "s_mov_b32 exec_hi, 0".to_string(),
+        ],
+        MOp::SSys => {
+            let op = (inst.imm & 0xff) as u32;
+            let k = ((inst.imm >> 8) & 0xffff) as u32;
+            match op {
+                6 => vec![format!("s_sleep {k}")],
+                _ => vec![format!("; SSys op={op}: gfx1250 only")],
+            }
+        }
         MOp::SExecSet => {
             let m = inst.imm as u64;
             let k = m as i64;
@@ -1158,7 +1174,7 @@ fn inst_lines_core(a: &Alloc, inst: &MInst) -> Vec<String> {
         MOp::SWaitCnt => vec![format!("s_waitcnt vmcnt({}) lgkmcnt({})", inst.imm & 0xff, inst.imm >> 8)],
         MOp::SWaitLgkm => vec![format!("s_waitcnt lgkmcnt({})", inst.imm)],
         // gfx1250 only: lowering rejects them for gfx950 (`tdm_target`); never reached
-        MOp::SWaitTensor | MOp::TensorLoadToLds | MOp::TensorStoreFromLds | MOp::RawInst | MOp::VSwapB32 | MOp::SAddCoI32 | MOp::SSubCoI32 | MOp::SBfeU32 | MOp::SBitset0 | MOp::SBitset1 | MOp::SAddNcU64 | MOp::SSys | MOp::SSysVal | MOp::SExecFromMask | MOp::SExecSelect | MOp::VAddNcI32 | MOp::VSubrevU32 | MOp::VRcpIflagF32 | MOp::VAddNcU64 | MOp::GlobalLoadAsyncLds | MOp::SBufferLoadB32 | MOp::SMovB64Pair | MOp::VCvtPkFp8F32Half | MOp::VNop | MOp::VWmmaF32_16x16x64Fp8 | MOp::VWmmaF32_16x16x64Fp8Z | MOp::VWmmaF32_16x16x128Fp8 | MOp::VWmmaF32_16x16x128Fp8Z | MOp::VWmmaScaleF32_32x16x128F4 | MOp::VWmmaScaleF32_32x16x128F4Z | MOp::GlobalStoreAsyncLds | MOp::VWmmaF32_16x16x32Bf16 | MOp::VWmmaF32_16x16x32Bf16Z | MOp::VWmmaScaleF32_16x16x128F8F8 | MOp::VWmmaScaleF32_16x16x128F8F8Z | MOp::VWmmaScaleF32_16x16x128F8F4 | MOp::VWmmaScaleF32_16x16x128F8F4Z | MOp::VWmmaScaleF32_16x16x128F4F8 | MOp::VWmmaScaleF32_16x16x128F4F8Z | MOp::VWmmaScaleF32_16x16x128F4F4 | MOp::VWmmaScaleF32_16x16x128F4F4Z | MOp::VWmmaScale16F32_16x16x128F8F8 | MOp::VWmmaScale16F32_16x16x128F8F8Z | MOp::VWmmaScale16F32_16x16x128F8F4 | MOp::VWmmaScale16F32_16x16x128F8F4Z | MOp::VWmmaScale16F32_16x16x128F4F8 | MOp::VWmmaScale16F32_16x16x128F4F8Z | MOp::VWmmaScale16F32_16x16x128F4F4 | MOp::VWmmaScale16F32_16x16x128F4F4Z | MOp::VCvtScalePk8Fp4F32 | MOp::VCvtScalePk8Fp4Bf16 | MOp::VCvtScalePk8Fp8F32 | MOp::VCvtScalePk8Fp8Bf16 | MOp::VCvtScalePk8Bf16Fp4 | MOp::VCvtScalePk8Bf16Fp8 | MOp::VPkMulBf16 | MOp::SWaitCtr | MOp::SBarrierSignal | MOp::SBarrierSignalSkip | MOp::SBarrierWait | MOp::SBarrierInit | MOp::SBarrierJoin | MOp::SBarrierLeave | MOp::SClusterBarrier | MOp::SSetSchedMode | MOp::SWaitAlu | MOp::SSetVgprMsb | MOp::SReadTtmp => {
+        MOp::SWaitTensor | MOp::TensorLoadToLds | MOp::TensorStoreFromLds | MOp::RawInst | MOp::VSwapB32 | MOp::SAddCoI32 | MOp::SSubCoI32 | MOp::SBfeU32 | MOp::SBitset0 | MOp::SBitset1 | MOp::SAddNcU64 | MOp::SSysVal | MOp::SExecSelect | MOp::VAddNcI32 | MOp::VSubrevU32 | MOp::VRcpIflagF32 | MOp::VAddNcU64 | MOp::GlobalLoadAsyncLds | MOp::SBufferLoadB32 | MOp::SMovB64Pair | MOp::VCvtPkFp8F32Half | MOp::VNop | MOp::VWmmaF32_16x16x64Fp8 | MOp::VWmmaF32_16x16x64Fp8Z | MOp::VWmmaF32_16x16x128Fp8 | MOp::VWmmaF32_16x16x128Fp8Z | MOp::VWmmaScaleF32_32x16x128F4 | MOp::VWmmaScaleF32_32x16x128F4Z | MOp::GlobalStoreAsyncLds | MOp::VWmmaF32_16x16x32Bf16 | MOp::VWmmaF32_16x16x32Bf16Z | MOp::VWmmaScaleF32_16x16x128F8F8 | MOp::VWmmaScaleF32_16x16x128F8F8Z | MOp::VWmmaScaleF32_16x16x128F8F4 | MOp::VWmmaScaleF32_16x16x128F8F4Z | MOp::VWmmaScaleF32_16x16x128F4F8 | MOp::VWmmaScaleF32_16x16x128F4F8Z | MOp::VWmmaScaleF32_16x16x128F4F4 | MOp::VWmmaScaleF32_16x16x128F4F4Z | MOp::VWmmaScale16F32_16x16x128F8F8 | MOp::VWmmaScale16F32_16x16x128F8F8Z | MOp::VWmmaScale16F32_16x16x128F8F4 | MOp::VWmmaScale16F32_16x16x128F8F4Z | MOp::VWmmaScale16F32_16x16x128F4F8 | MOp::VWmmaScale16F32_16x16x128F4F8Z | MOp::VWmmaScale16F32_16x16x128F4F4 | MOp::VWmmaScale16F32_16x16x128F4F4Z | MOp::VCvtScalePk8Fp4F32 | MOp::VCvtScalePk8Fp4Bf16 | MOp::VCvtScalePk8Fp8F32 | MOp::VCvtScalePk8Fp8Bf16 | MOp::VCvtScalePk8Bf16Fp4 | MOp::VCvtScalePk8Bf16Fp8 | MOp::VPkMulBf16 | MOp::SWaitCtr | MOp::SBarrierSignal | MOp::SBarrierSignalSkip | MOp::SBarrierWait | MOp::SBarrierInit | MOp::SBarrierJoin | MOp::SBarrierLeave | MOp::SClusterBarrier | MOp::SSetSchedMode | MOp::SWaitAlu | MOp::SSetVgprMsb | MOp::SReadTtmp => {
             vec![format!("; {:?}: gfx1250 only", inst.op)]
         }
         MOp::LdsWriteB32 => vec![format!(

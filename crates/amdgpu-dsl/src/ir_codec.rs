@@ -197,6 +197,8 @@ impl FromIr for Op {
             "FragCat" => { v.expect_struct("FragCat")?; Ok(Op::FragCat { parts: FromIr::from_ir(v.field("parts")?)?, dwords: FromIr::from_ir(v.field("dwords")?)? }) }
             "AtomicLds" => { v.expect_struct("AtomicLds")?; Ok(Op::AtomicLds { op: FromIr::from_ir(v.field("op")?)?, addr: FromIr::from_ir(v.field("addr")?)?, value: FromIr::from_ir(v.field("value")?)? }) }
             "AtomicGlobal" => { v.expect_struct("AtomicGlobal")?; Ok(Op::AtomicGlobal { op: FromIr::from_ir(v.field("op")?)?, base: FromIr::from_ir(v.field("base")?)?, byte_off: FromIr::from_ir(v.field("byte_off")?)?, value: FromIr::from_ir(v.field("value")?)? }) }
+            "AtomicGlobalU64" => { v.expect_struct("AtomicGlobalU64")?; Ok(Op::AtomicGlobalU64 { base: FromIr::from_ir(v.field("base")?)?, byte_off: FromIr::from_ir(v.field("byte_off")?)?, value: FromIr::from_ir(v.field("value")?)? }) }
+            "RemotePtr" => { v.expect_struct("RemotePtr")?; Ok(Op::RemotePtr { ptr: FromIr::from_ir(v.field("ptr")?)?, reason: FromIr::from_ir(v.field("reason")?)? }) }
             "BufferAtomicRet" => { v.expect_struct("BufferAtomicRet")?; Ok(Op::BufferAtomicRet { op: FromIr::from_ir(v.field("op")?)?, rsrc: FromIr::from_ir(v.field("rsrc")?)?, voff: FromIr::from_ir(v.field("voff")?)?, soff: FromIr::from_ir(v.field("soff")?)?, imm: FromIr::from_ir(v.field("imm")?)?, value: FromIr::from_ir(v.field("value")?)?, cache: FromIr::from_ir(v.field("cache")?)? }) }
             "ReadLane" => { v.expect_struct("ReadLane")?; Ok(Op::ReadLane { x: FromIr::from_ir(v.field("x")?)?, lane: FromIr::from_ir(v.field("lane")?)? }) }
             "WriteLane" => { v.expect_struct("WriteLane")?; Ok(Op::WriteLane { x: FromIr::from_ir(v.field("x")?)?, lane: FromIr::from_ir(v.field("lane")?)?, old: FromIr::from_ir(v.field("old")?)? }) }
@@ -353,6 +355,8 @@ impl IrIds for Op {
             Op::FragCat { parts, dwords } => { IrIds::ids(&mut (*parts), fv, fr); IrIds::ids(&mut (*dwords), fv, fr); }
             Op::AtomicLds { op, addr, value } => { IrIds::ids(&mut (*op), fv, fr); IrIds::ids(&mut (*addr), fv, fr); IrIds::ids(&mut (*value), fv, fr); }
             Op::AtomicGlobal { op, base, byte_off, value } => { IrIds::ids(&mut (*op), fv, fr); IrIds::ids(&mut (*base), fv, fr); IrIds::ids(&mut (*byte_off), fv, fr); IrIds::ids(&mut (*value), fv, fr); }
+            Op::AtomicGlobalU64 { base, byte_off, value } => { IrIds::ids(&mut (*base), fv, fr); IrIds::ids(&mut (*byte_off), fv, fr); IrIds::ids(&mut (*value), fv, fr); }
+            Op::RemotePtr { ptr, reason } => { IrIds::ids(&mut (*ptr), fv, fr); IrIds::ids(&mut (*reason), fv, fr); }
             Op::BufferAtomicRet { op, rsrc, voff, soff, imm, value, cache } => { IrIds::ids(&mut (*op), fv, fr); IrIds::ids(&mut (*rsrc), fv, fr); IrIds::ids(&mut (*voff), fv, fr); IrIds::ids(&mut (*soff), fv, fr); IrIds::ids(&mut (*imm), fv, fr); IrIds::ids(&mut (*value), fv, fr); IrIds::ids(&mut (*cache), fv, fr); }
             Op::ReadLane { x, lane } => { IrIds::ids(&mut (*x), fv, fr); IrIds::ids(&mut (*lane), fv, fr); }
             Op::WriteLane { x, lane, old } => { IrIds::ids(&mut (*x), fv, fr); IrIds::ids(&mut (*lane), fv, fr); IrIds::ids(&mut (*old), fv, fr); }
@@ -938,6 +942,7 @@ impl FromIr for Stmt {
             "StoreF32Wt" => { v.expect_struct("StoreF32Wt")?; Ok(Stmt::StoreF32Wt { base: FromIr::from_ir(v.field("base")?)?, byte_off: FromIr::from_ir(v.field("byte_off")?)?, value: FromIr::from_ir(v.field("value")?)? }) }
             "FenceRelease" => { v.expect_struct("FenceRelease")?; Ok(Stmt::FenceRelease { wb: FromIr::from_ir(v.field("wb")?)? }) }
             "FenceAcquire" => { v.expect_struct("FenceAcquire")?; Ok(Stmt::FenceAcquire { inv: FromIr::from_ir(v.field("inv")?)? }) }
+            "FenceSystem" => { v.expect_struct("FenceSystem")?; Ok(Stmt::FenceSystem { wb: FromIr::from_ir(v.field("wb")?)?, inv: FromIr::from_ir(v.field("inv")?)? }) }
             "StoreLdsB32" => { v.expect_struct("StoreLdsB32")?; Ok(Stmt::StoreLdsB32 { addr: FromIr::from_ir(v.field("addr")?)?, value: FromIr::from_ir(v.field("value")?)? }) }
             "StoreLdsB128" => { v.expect_struct("StoreLdsB128")?; Ok(Stmt::StoreLdsB128 { addr: FromIr::from_ir(v.field("addr")?)?, value: FromIr::from_ir(v.field("value")?)? }) }
             "StoreLdsB64" => { v.expect_struct("StoreLdsB64")?; Ok(Stmt::StoreLdsB64 { addr: FromIr::from_ir(v.field("addr")?)?, value: FromIr::from_ir(v.field("value")?)? }) }
@@ -1042,6 +1047,7 @@ impl IrIds for Stmt {
             Stmt::StoreF32Wt { base, byte_off, value } => { IrIds::ids(&mut (*base), fv, fr); IrIds::ids(&mut (*byte_off), fv, fr); IrIds::ids(&mut (*value), fv, fr); }
             Stmt::FenceRelease { wb } => { IrIds::ids(&mut (*wb), fv, fr); }
             Stmt::FenceAcquire { inv } => { IrIds::ids(&mut (*inv), fv, fr); }
+            Stmt::FenceSystem { wb, inv } => { IrIds::ids(&mut (*wb), fv, fr); IrIds::ids(&mut (*inv), fv, fr); }
             Stmt::StoreLdsB32 { addr, value } => { IrIds::ids(&mut (*addr), fv, fr); IrIds::ids(&mut (*value), fv, fr); }
             Stmt::StoreLdsB128 { addr, value } => { IrIds::ids(&mut (*addr), fv, fr); IrIds::ids(&mut (*value), fv, fr); }
             Stmt::StoreLdsB64 { addr, value } => { IrIds::ids(&mut (*addr), fv, fr); IrIds::ids(&mut (*value), fv, fr); }
@@ -1865,6 +1871,7 @@ impl FromIr for AtomicOp {
             "MaxI32" => { v.expect_unit("MaxI32")?; Ok(AtomicOp::MaxI32) }
             "MinI32" => { v.expect_unit("MinI32")?; Ok(AtomicOp::MinI32) }
             "IncU32" => { v.expect_unit("IncU32")?; Ok(AtomicOp::IncU32) }
+            "SwapU32" => { v.expect_unit("SwapU32")?; Ok(AtomicOp::SwapU32) }
             "AddF32" => { v.expect_unit("AddF32")?; Ok(AtomicOp::AddF32) }
             "PkAddBf16" => { v.expect_unit("PkAddBf16")?; Ok(AtomicOp::PkAddBf16) }
             "PkAddF16" => { v.expect_unit("PkAddF16")?; Ok(AtomicOp::PkAddF16) }
@@ -1881,6 +1888,7 @@ impl IrIds for AtomicOp {
             AtomicOp::MaxI32 => {}
             AtomicOp::MinI32 => {}
             AtomicOp::IncU32 => {}
+            AtomicOp::SwapU32 => {}
             AtomicOp::AddF32 => {}
             AtomicOp::PkAddBf16 => {}
             AtomicOp::PkAddF16 => {}

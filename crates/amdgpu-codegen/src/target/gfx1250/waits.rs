@@ -471,9 +471,9 @@ fn run_block(m: &MFunction, pre: &[Vec<PreWait>], bi: usize, mut st: State, mut 
                 }
             }
         }
-        if pw.op == MOp::BufferWbl2 {
+        if matches!(pw.op, MOp::BufferWbl2 | MOp::BufferWbl2Sys) {
             st.vm.push(Pending { kind: Kind::Store, srcs: RegBits::default(), xlate: false });
-        } else if pw.op == MOp::BufferInv {
+        } else if matches!(pw.op, MOp::BufferInv | MOp::BufferInvSys) {
             st.vm.push(Pending { kind: Kind::Load, srcs: RegBits::default(), xlate: false });
         }
         if let Some((is_lg, kind, xlate)) = pw.mem_push {
