@@ -2183,6 +2183,11 @@ pub struct FastPrefillBody {
     /// Loop-carried `K(sub = 0, j = 0)` seed (`6 x Frag8 = 48` VGPRs) for `bn128` `Pipeline::body_sync` split-barrier prefetch!
     pub k_seed_init: Vec<ValueId>,
     pub k_seed_vars: Vec<VarId>,
+    /// Wave SIMD-pipe parity (`w & 1`) + `+64,128 B` (`501 * 128 B` aligned) intra-slot `HI` offset on 8-wave `bn128` (`m32x8`):
+    /// places `97.0%` (`131,072 / 135,168` B) of lockstep `(LO[x], HI[x])` byte pairs across a `64 KiB` segment boundary inside `327,552 B <= 320 KiB` LDS,
+    /// so even-parity (`SIMD {0,2}`) and odd-parity (`SIMD {1,3}`) waves read `(LO, HI)` vs `(HI, LO)` across separated segments!
+    pub hi_off: i32,
+    pub w_par: Option<ValueId>,
 }
 
 impl FastPrefillBody {
@@ -2221,17 +2226,50 @@ impl FastPrefillBody {
     fn slot_vbase(&self, b: &mut FnBuilder, slot: &SlotIdx) -> ValueId {
         let kv = self.kv.at(slot);
         let sb0 = b.bind_i32(kv.base());
-        let total_k = if self.bn128 { 128 * self.krow } else { 64 * self.krow };
+        let total_k = if self.bn128 && self.hi_off == 0 { 128 * self.krow } else { 64 * self.krow };
         let sv0 = b.add_i32(sb0, Opnd::I32(total_k));
         b.add_i32(sv0, Opnd::Val(self.v_lane_off))
+    }
+
+    fn slot_kv_pair(&self, b: &mut FnBuilder, slot: &SlotIdx) -> (ValueId, ValueId, ValueId, ValueId) {
+        if let Some(w_par) = self.w_par.filter(|_| self.hi_off > 0 && (!self.cfg.causal || self.force_unmasked)) {
+            let sl_p0 = b.bind_i32(self.kv.at(slot).base() + ev(w_par) * self.hi_off);
+            let sl_p1 = b.bind_i32(self.kv.at(slot).base() + (amdgpu_dsl::I32::c(1) - ev(w_par)) * self.hi_off);
+            let kp0 = b.add_i32(sl_p0, Opnd::Val(self.k_lane_off));
+            let kp1 = b.add_i32(sl_p1, Opnd::Val(self.k_lane_off));
+            let vp0_0 = b.add_i32(sl_p0, Opnd::I32(64 * self.krow));
+            let vp1_0 = b.add_i32(sl_p1, Opnd::I32(64 * self.krow));
+            let vp0 = b.add_i32(vp0_0, Opnd::Val(self.v_lane_off));
+            let vp1 = b.add_i32(vp1_0, Opnd::Val(self.v_lane_off));
+            (kp0, kp1, vp0, vp1)
+        } else if self.hi_off > 0 {
+            let sl_lo = b.bind_i32(self.kv.at(slot).base());
+            let sl_hi = b.add_i32(sl_lo, Opnd::I32(self.hi_off));
+            let klo = b.add_i32(sl_lo, Opnd::Val(self.k_lane_off));
+            let khi = b.add_i32(sl_hi, Opnd::Val(self.k_lane_off));
+            let vlo0 = b.add_i32(sl_lo, Opnd::I32(64 * self.krow));
+            let vhi0 = b.add_i32(sl_hi, Opnd::I32(64 * self.krow));
+            let vlo = b.add_i32(vlo0, Opnd::Val(self.v_lane_off));
+            let vhi = b.add_i32(vhi0, Opnd::Val(self.v_lane_off));
+            (klo, khi, vlo, vhi)
+        } else {
+            let k0 = self.slot_kbase(b, slot);
+            let k1 = b.add_i32(k0, Opnd::I32(64 * self.krow));
+            let v0 = self.slot_vbase(b, slot);
+            let v1 = b.add_i32(v0, Opnd::I32(64 * self.vrow));
+            (k0, k1, v0, v1)
+        }
+    }
+
+    fn read_kv_slot<R>(&self, b: &mut FnBuilder, slot: &SlotIdx, f: impl FnOnce(&mut FnBuilder) -> R) -> R {
+        self.kv.at(slot).read(b, f)
     }
 
     fn load_k_j_at(&self, b: &mut FnBuilder, slot: &SlotIdx, kbase: ValueId, sub: i32, j: i32) -> Vec<ValueId> {
         let c = self.cfg;
         let nch = self.nchunk();
-        let kv = self.kv.at(slot);
         let base_off = sub * 64 * self.krow + 16 * j * self.krow;
-        kv.read(b, |b| {
+        self.read_kv_slot(b, slot, |b| {
             (0..nch as i32)
                 .map(|ci| {
                     let ci_off = if c.fp8 { 80 * ci } else { (ci / 2) * 144 + (ci % 2) * 64 };
@@ -2252,7 +2290,7 @@ impl FastPrefillBody {
         sub: i32,
         j_range: std::ops::Range<i32>,
     ) -> Vec<Vec<ValueId>> {
-        self.emit_qk_sub_range_seeded(b, slot, kbase, sub, j_range, None, false).0
+        self.emit_qk_sub_range_seeded(b, slot, kbase, sub, j_range, None, None).0
     }
 
     fn emit_qk_sub_range_seeded(
@@ -2263,7 +2301,7 @@ impl FastPrefillBody {
         sub: i32,
         j_range: std::ops::Range<i32>,
         seed_j0: Option<Vec<ValueId>>,
-        prefetch_next_sub: bool,
+        next_sub_kbase: Option<ValueId>,
     ) -> (Vec<Vec<ValueId>>, Option<Vec<ValueId>>) {
         let c = self.cfg;
         let nt_q = self.tiles();
@@ -2311,8 +2349,8 @@ impl FastPrefillBody {
                 if !two_ahead && ci + 1 == nch / 2 {
                     if j + 1 < j1 && k_q[(j + 1) as usize].is_none() {
                         k_q[(j + 1) as usize] = Some(load_k_j(b, j + 1));
-                    } else if j + 1 == j1 && prefetch_next_sub && next_sub_j0.is_none() {
-                        next_sub_j0 = Some(self.load_k_j_at(b, slot, kbase, sub + 1, 0));
+                    } else if j + 1 == j1 && next_sub_kbase.is_some() && next_sub_j0.is_none() {
+                        next_sub_j0 = Some(self.load_k_j_at(b, slot, next_sub_kbase.unwrap(), 0, 0));
                     }
                 }
             }
@@ -2341,11 +2379,10 @@ impl FastPrefillBody {
     }
 
     fn load_v_sub_sg_at(&self, b: &mut FnBuilder, slot: &SlotIdx, vbase: ValueId, sub: i32, sg: i32) -> Vec<ValueId> {
-        let kv = self.kv.at(slot);
         let sub_off = sub * 64 * self.vrow;
         let e = sg / 2;
         let nt_base = (sg % 2) * 4;
-        kv.read(b, |b| {
+        self.read_kv_slot(b, slot, |b| {
             (0..4i32)
                 .map(|sc| {
                     let nt = nt_base + sc;
@@ -2882,16 +2919,24 @@ impl FastPrefillBody {
         }
 
         if nt_q == 2 {
-            // Lazy-rescaled + Phase-4-decoupled co-execution pipeline (`m32x8`, `<= 512` VGPRs) using precomputed `kbase_slot` & `vbase_slot`:
-            // 1) Hoists `O *= alpha` out of the hot loop into two `begin_if_unlikely` cold blocks (skipped on ~95% of tiles via `LAZY_B2 = 8.0`),
-            // 2) Computes scalar `a0_1 = exp2(dm0_1)` in Phase 2 and `a1_1 = exp2(dm1_1)` in Phase 3 BEFORE `32 x exp2(d32)`, allowing
-            //    `pas0_1` (`114` slots) to co-execute inside Phase 3 (`PV(sub 0)`) and `pas1_1` (`114` slots) inside Phase 4 (`PV(sub 1)`)!
-            let (s0, k1_seed) = b.weave_region("pf_co", |b| self.emit_qk_sub_range_seeded(b, slot, kbase_slot, 0, 0..4, None, true));
+            // Lazy-rescaled + Phase-4-decoupled co-execution pipeline (`m32x8`, `<= 512` VGPRs) with `hi_off = 64,128` (`128`-byte aligned) `KV_LO` / `KV_HI` parity swap:
+            // even-parity waves (`SIMD {0,2}`) read `(LO, HI)` while odd-parity waves (`SIMD {1,3}`) read `(HI, LO)` concurrently (`97.0%` = `131,072 / 135,168` lockstep byte pairs straddle a `64 KiB` segment boundary across the 3-slot ring)!
+            let (kbase_p0, kbase_p1, vbase_p0, vbase_p1) = self.slot_kv_pair(b, slot);
+            let kbase_nxt_p0 = next_slot.filter(|_| !self.k_seed_vars.is_empty()).map(|nxt| self.slot_kv_pair(b, nxt).0);
+            let (kb_p0, kb_p1) = if let Some(w_par) = self.w_par.filter(|_| self.hi_off > 0 && (!self.cfg.causal || self.force_unmasked)) {
+                (
+                    b.bind_i32(ev(kb0) + ev(w_par) * 64),
+                    b.bind_i32(ev(kb0) + (amdgpu_dsl::I32::c(1) - ev(w_par)) * 64),
+                )
+            } else {
+                (kb0, kb1)
+            };
+            let (s0, k1_seed) = b.weave_region("pf_co", |b| self.emit_qk_sub_range_seeded(b, slot, kbase_p0, 0, 0..4, None, Some(kbase_p1)));
             let (s1, mut v0_q, a0_0, pas0_0, m0_1, a0_1, d32_0_1, sx0_1) = b.weave_region("pf_co", |b| {
-                let (s1, _) = self.emit_qk_sub_range_seeded(b, slot, kbase_slot, 1, 0..4, k1_seed, false);
-                let v0_q: [Option<Vec<ValueId>>; 4] = [Some(self.load_v_sub_sg_at(b, slot, vbase_slot, 0, 0)), None, None, None];
-                let (a0_0, pas0_0) = self.emit_sm_prep_tile(b, &s0, kb0, None, 0);
-                let (m0_1, dm0_1, d32_0_1, sx0_1) = self.emit_sm_pre_exp(b, &s0, kb0, None, 1);
+                let (s1, _) = self.emit_qk_sub_range_seeded(b, slot, kbase_p1, 0, 0..4, k1_seed, None);
+                let v0_q: [Option<Vec<ValueId>>; 4] = [Some(self.load_v_sub_sg_at(b, slot, vbase_p0, 0, 0)), None, None, None];
+                let (a0_0, pas0_0) = self.emit_sm_prep_tile(b, &s0, kb_p0, None, 0);
+                let (m0_1, dm0_1, d32_0_1, sx0_1) = self.emit_sm_pre_exp(b, &s0, kb_p0, None, 1);
                 let a0_1 = b.exp2_f32(dm0_1);
                 (s1, v0_q, a0_0, pas0_0, m0_1, a0_1, d32_0_1, sx0_1)
             });
@@ -2900,17 +2945,17 @@ impl FastPrefillBody {
             let (mut v1_q, a1_0, pas1_0, m1_1, a1_1, d32_1_1, sx1_1) = b.weave_region("pf_co", |b| {
                 let p0_1: Vec<ValueId> = d32_0_1.iter().map(|&d| b.exp2_f32(d)).collect();
                 let pas0_1 = self.emit_sm_post_exp(b, m0_1, a0_1, p0_1, sx0_1, 1);
-                let (a1_0, pas1_0) = self.emit_sm_prep_tile(b, &s1, kb1, None, 0);
-                let (m1_1, dm1_1, d32_1_1, sx1_1) = self.emit_sm_pre_exp(b, &s1, kb1, None, 1);
+                let (a1_0, pas1_0) = self.emit_sm_prep_tile(b, &s1, kb_p1, None, 0);
+                let (m1_1, dm1_1, d32_1_1, sx1_1) = self.emit_sm_pre_exp(b, &s1, kb_p1, None, 1);
                 let a1_1 = b.exp2_f32(dm1_1);
                 let pas0 = [pas0_0, pas0_1];
                 let mut v1_q: [Option<Vec<ValueId>>; 4] = [None, None, None, None];
                 for sg in 0..4i32 {
                     let fvs = v0_q[sg as usize].take().unwrap();
                     if sg + 1 < 4 {
-                        v0_q[(sg + 1) as usize] = Some(self.load_v_sub_sg_at(b, slot, vbase_slot, 0, sg + 1));
+                        v0_q[(sg + 1) as usize] = Some(self.load_v_sub_sg_at(b, slot, vbase_p0, 0, sg + 1));
                     } else {
-                        v1_q[0] = Some(self.load_v_sub_sg_at(b, slot, vbase_slot, 1, 0));
+                        v1_q[0] = Some(self.load_v_sub_sg_at(b, slot, vbase_p1, 0, 0));
                     }
                     let e = (sg / 2) as usize;
                     let nt_base = ((sg % 2) * 4) as usize;
@@ -2927,7 +2972,7 @@ impl FastPrefillBody {
             });
             self.emit_rescale_pair_unlikely(b, a1_0, a1_1);
 
-            if let (Some(nxt), Some(kbase_nxt)) = (next_slot.filter(|_| !self.k_seed_vars.is_empty()), kbase_nxt_opt) {
+            if let (Some(nxt), Some(kbase_nxt)) = (next_slot.filter(|_| !self.k_seed_vars.is_empty()), kbase_nxt_p0) {
                 let fvs3 = b.weave_region("pf_co", |b| {
                     let p1_1: Vec<ValueId> = d32_1_1.iter().map(|&d| b.exp2_f32(d)).collect();
                     let pas1_1 = self.emit_sm_post_exp(b, m1_1, a1_1, p1_1, sx1_1, 1);
@@ -2936,10 +2981,10 @@ impl FastPrefillBody {
                     let mut fvs3_saved = Vec::new();
                     for sg in 0..2i32 {
                         let fvs = v1_q[sg as usize].take().unwrap();
-                        v1_q[(sg + 1) as usize] = Some(self.load_v_sub_sg_at(b, slot, vbase_slot, 1, sg + 1));
+                        v1_q[(sg + 1) as usize] = Some(self.load_v_sub_sg_at(b, slot, vbase_p1, 0, sg + 1));
                         if sg == 1 {
                             fvs2_saved = v1_q[2].take().unwrap();
-                            fvs3_saved = self.load_v_sub_sg_at(b, slot, vbase_slot, 1, 3);
+                            fvs3_saved = self.load_v_sub_sg_at(b, slot, vbase_p1, 0, 3);
                         }
                         let e = (sg / 2) as usize;
                         let nt_base = ((sg % 2) * 4) as usize;
@@ -2990,7 +3035,7 @@ impl FastPrefillBody {
                     for sg in 0..4i32 {
                         let fvs = v1_q[sg as usize].take().unwrap();
                         if sg + 1 < 4 {
-                            v1_q[(sg + 1) as usize] = Some(self.load_v_sub_sg_at(b, slot, vbase_slot, 1, sg + 1));
+                            v1_q[(sg + 1) as usize] = Some(self.load_v_sub_sg_at(b, slot, vbase_p1, 0, sg + 1));
                         }
                         let e = (sg / 2) as usize;
                         let nt_base = ((sg % 2) * 4) as usize;
@@ -3097,9 +3142,7 @@ impl FastPrefillBody {
 impl PipeBody for FastPrefillBody {
     fn stage(&mut self, b: &mut FnBuilder, _role: Role, key0: &amdgpu_dsl::I32, slot: &SlotIdx) {
         let r = self.kv.at(slot);
-        let kslot = b.bind_i32(r.base());
         let total_rows = if self.bn128 { 128 } else { 64 };
-        let slot_k_bytes = total_rows * self.krow;
         let nw = self.cfg.nw as i32;
         let rows_w = total_rows / nw;
         let kb = if self.bn128 {
@@ -3109,13 +3152,28 @@ impl PipeBody for FastPrefillBody {
             let t = b.bind_i32(key0.clone() >> 6);
             self.key_base(b, ev(t)).0
         };
+        let kslot = b.bind_i32(r.base());
         let koff = b.bind_i32((ev(kb) + ev(self.w) * rows_w) * ev(self.kstride));
-        let klds = b.bind_i32(ev(kslot) + ev(self.w) * (rows_w * self.krow));
-        let g0k = tdm_group0(b, self.pk, koff, Opnd::Val(klds));
         let voff = b.bind_i32((ev(kb) + ev(self.w) * rows_w) * ev(self.vstride));
-        let vlds = b.bind_i32(ev(kslot) + slot_k_bytes + ev(self.w) * (rows_w * self.vrow));
-        let g0v = tdm_group0(b, self.pv, voff, Opnd::Val(vlds));
         let (g1k, g1v) = (self.g1k, self.g1v);
+        let (klds, vlds) = if self.hi_off > 0 {
+            let half_nw = nw / 2;
+            let lg_half = half_nw.trailing_zeros() as i32;
+            let sub_k_bytes = 64 * self.krow;
+            let w_hi = b.bind_i32(ev(self.w) >> lg_half);
+            let w_sub = b.bind_i32(ev(self.w) & (half_nw - 1));
+            let k_l = b.bind_i32(ev(kslot) + ev(w_hi) * self.hi_off + ev(w_sub) * (rows_w * self.krow));
+            let v_l = b.bind_i32(ev(kslot) + ev(w_hi) * self.hi_off + sub_k_bytes + ev(w_sub) * (rows_w * self.vrow));
+            (k_l, v_l)
+        } else {
+            let slot_k_bytes = total_rows * self.krow;
+            (
+                b.bind_i32(ev(kslot) + ev(self.w) * (rows_w * self.krow)),
+                b.bind_i32(ev(kslot) + slot_k_bytes + ev(self.w) * (rows_w * self.vrow)),
+            )
+        };
+        let g0k = tdm_group0(b, self.pk, koff, Opnd::Val(klds));
+        let g0v = tdm_group0(b, self.pv, voff, Opnd::Val(vlds));
         r.write(b, |b| {
             b.tensor_load_to_lds(Opnd::Val(g0k), Opnd::Val(g1k), None, TdmCpol::default());
             b.tensor_load_to_lds(Opnd::Val(g0v), Opnd::Val(g1v), None, TdmCpol::default());
@@ -3138,7 +3196,7 @@ impl PipeBody for FastPrefillBody {
     fn prologue_compute(&mut self, b: &mut FnBuilder, _role: Role, t0: &TileIt) {
         if self.bn128 && self.tiles() == 2 {
             let n_seed_j = if self.cfg.nw == 4 { 4 } else { 1 };
-            let kbase0 = self.slot_kbase(b, &t0.cur);
+            let (kbase0, _, _, _) = self.slot_kv_pair(b, &t0.cur);
             self.k_seed_init.clear();
             for sj in 0..n_seed_j {
                 self.k_seed_init.extend(self.load_k_j_at(b, &t0.cur, kbase0, 0, sj));
@@ -3290,10 +3348,12 @@ pub fn build_prefill_fast(name: &str, cfg: FastPrefillCfg) -> Function {
     }
     // ---- LDS: 3-slot K | V ring (`135 KiB <= 160 KiB` on `BN=64`, `264 KiB <= 320 KiB` on `BN=128`!) + overlaid `O_PF` ----
     let bn128 = !cfg.fp8 && !cfg.sparse && bm >= 128;
+    let split_seg = bn128 && cfg.nw == 8;
     let krow_lds = if cfg.fp8 { 3 * 80 } else { 3 * 144 };
     let vrow_lds = vrow + 16;
     let sub_slot_bytes = (64 * krow_lds + 64 * vrow_lds) as i64;
-    let slot_bytes = if bn128 { 2 * sub_slot_bytes } else { sub_slot_bytes };
+    let hi_off: i32 = if split_seg { 64_128 } else { 0 };
+    let slot_bytes = if split_seg { hi_off as i64 + sub_slot_bytes } else if bn128 { 2 * sub_slot_bytes } else { sub_slot_bytes };
     let mut lds = LdsPlan::new();
     let kv = lds.ring("KV", slot_bytes, 3, Layout::Linear);
     let o_pf = lds.private("O_PF", (qt * 16 * 272) as i64, nw as u32, &[&kv]);
@@ -3478,6 +3538,7 @@ pub fn build_prefill_fast(name: &str, cfg: FastPrefillCfg) -> Function {
     let pf_bn = if bn128 { 128 } else { super::PF_BN };
     let k_lane_off = b.bind_i32(ev(m) * krow_lds + ev(g) * 32);
     let v_lane_off = b.bind_i32(((ev(lane) >> 4) * 8 + (ev(lane) & 7)) * vrow_lds + ((ev(lane) >> 3) & 1) * 16);
+    let w_par = split_seg.then(|| b.bind_i32(ev(w) & 1));
     let mut body = FastPrefillBody {
         cfg,
         kv,
@@ -3509,6 +3570,8 @@ pub fn build_prefill_fast(name: &str, cfg: FastPrefillCfg) -> Function {
         force_unmasked: false,
         k_seed_init: Vec::new(),
         k_seed_vars: Vec::new(),
+        hi_off,
+        w_par,
     };
     let state_sv;
     {
@@ -3582,6 +3645,7 @@ pub fn build_prefill_fast(name: &str, cfg: FastPrefillCfg) -> Function {
                 let mut pipe = Pipeline::new(Cadence::OneWindow, nkv, klen, pf_bn, Ext::c(4096));
                 pipe.slots = 3;
                 pipe.lazy_prologue = true;
+                pipe.scalar_exit = bn128 && !cfg.sparse;
                 pipe.body_sync = bn128 && qt == 2;
                 pipe.run(b, Role::All, &mut body);
                 b.wait_tensor(0);

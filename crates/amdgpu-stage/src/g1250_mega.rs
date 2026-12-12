@@ -1219,6 +1219,7 @@ pub fn mega_norm_stage_ex(
                 b.un(amdgpu_dsl::UnOp::RsqF32, m)
             })
             .collect();
+        let rstd_pk: Vec<ValueId> = rstd.iter().map(|&r| b.pack2(r, r)).collect();
         let lane = cx.lane.lane;
         let lane2 = b.bind_i32(ev(lane) & 1);
         let even_lane = b.cmp(CmpPred::Eq, CmpTy::I32, lane2, 0);
@@ -1252,6 +1253,7 @@ pub fn mega_norm_stage_ex(
             b.wait_lds(0);
             for (iv, v, vvalid, goff, w, xs_v) in st {
                 let wf = bf16x8_to_f32(b, w);
+                let wf_pk: [ValueId; 4] = std::array::from_fn(|p| b.pack2(wf[2 * p], wf[2 * p + 1]));
                 for rk in 0..2usize {
                     let r = b.bind_i32(ev(cx.wave) + 8 * rk as i32);
                     let tg = b.bind_i32(ev(cx.tile) * 16 + ev(r));
@@ -1262,9 +1264,14 @@ pub fn mega_norm_stage_ex(
                     }
                     let xf = bf16x8_to_f32(b, xs_v[rk]);
                     let mut y = [0; 8];
-                    for e in 0..8usize {
-                        let t = b.mul_f32(xf[e], rstd[rk]);
-                        y[e] = b.mul_f32(t, wf[e]);
+                    for p in 0..4usize {
+                        let xp = b.pack2(xf[2 * p], xf[2 * p + 1]);
+                        let tp = b.pk_mul_f32(xp, rstd_pk[rk]);
+                        let yp = b.pk_mul_f32(tp, wf_pk[p]);
+                        let u0 = b.frag2_lane(Opnd::Val(yp), 0);
+                        let u1 = b.frag2_lane(Opnd::Val(yp), 1);
+                        y[2 * p] = b.bitcast_f32(u0);
+                        y[2 * p + 1] = b.bitcast_f32(u1);
                     }
                     let packed = pack_bf16x8(b, &y);
                     let nb = b.bind_i32((ev(tg) * d + ev(goff)) * 2);

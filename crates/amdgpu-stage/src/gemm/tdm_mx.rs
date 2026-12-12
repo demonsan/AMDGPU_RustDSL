@@ -279,11 +279,13 @@ pub struct MxGemmCfg {
     pub xcd: bool,
     /// `_ph`: declarative `sched_pattern` hint on Quadrant 3 of `window_q4` so next-window seed `ds_load`s interleave across Q3 WMMAs instead of bunching at block end
     pub phase_q4: bool,
+    /// `_ov`: overlap `etdm` `tensor_store_from_lds` across the persistent tile boundary (`[store_0, store_1]` followed by `[carry_0, carry_1]`, retired before `slot 2` via `s_wait_tensorcnt 2` + barrier)
+    pub carry_ov: bool,
 }
 
 impl MxGemmCfg {
     pub fn new(kind: MxGemmKind, tile: MxTile) -> MxGemmCfg {
-        MxGemmCfg { kind, tile, slots: 2, split_k: false, batch: false, pad: true, lock: tile.clustered(), relax: false, ldahead: false, split: false, coop: false, seg_sep: false, bpre: false, persist: false, fused_splits: 0, sshuf: false, q4: false, etdm: false, carry: false, scale_row1: false, db: false, u4: false, f4_32x16: false, rs: false, fcp: false, xcd: false, phase_q4: false }
+        MxGemmCfg { kind, tile, slots: 2, split_k: false, batch: false, pad: true, lock: tile.clustered(), relax: false, ldahead: false, split: false, coop: false, seg_sep: false, bpre: false, persist: false, fused_splits: 0, sshuf: false, q4: false, etdm: false, carry: false, scale_row1: false, db: false, u4: false, f4_32x16: false, rs: false, fcp: false, xcd: false, phase_q4: false, carry_ov: false }
     }
     /// The A / B slots of the configuration each fit one 64 KB LDS segment and the ring has the 2 slots of the segment layout.
     pub fn seg_sep_ok(&self) -> bool {
@@ -386,6 +388,7 @@ impl MxGemmCfg {
             !self.carry || (self.etdm && self.persist && self.q4 && self.bpre && self.slots == 4 && self.etdm_chunks() == 2 && !self.split_k && !self.batch && self.fused_splits == 0),
             "MxGemmCfg: the cross-tile carry is the persistent q4 etdm bps kernel with a 4-slot ring and two staging chunks"
         );
+        assert!(!self.carry_ov || (self.carry && self.coop && self.tile.waves() == 4), "MxGemmCfg: carry_ov requires 4-wave cooperative carry");
         assert!(self.scratch_per_wave() * self.tile.waves() as i64 * if self.etdm { self.etdm_chunks() as i64 } else { 1 } <= self.ring_bytes(), "MxGemmCfg: the epilogue scratch ({} B) does not fit over the ring ({} B)", self.scratch_per_wave() * self.tile.waves() as i64, self.ring_bytes());
         assert!(!(self.split_k && self.batch), "MxGemmCfg: split-K and batch both use grid z");
         assert!(!self.bpre || (self.tile.bn % (16 * self.tile.waves()) == 0 && !self.seg_sep && (!self.coop || self.q4 || self.tile.waves() >= 4)), "MxGemmCfg: a pre-shuffled B tile splits into 16-row blocks over the waves (no `seg_sep`: the ring is already planar)");
@@ -1005,6 +1008,14 @@ impl PipeBody for MxGemmBody {
         if self.cfg.carry && matches!(slot.slot, Opnd::I32(1)) {
             self.stage_first_only(b, role, key, slot);
         } else {
+            if self.cfg.carry_ov && matches!(slot.slot, Opnd::I32(2)) {
+                let per_stage = if self.cfg.coop { 1 } else if self.cfg.kind.scaled() { 4 } else { 2 };
+                b.wait_tensor(2 * per_stage);
+                b.barrier();
+                if self.cfg.tile.clustered() {
+                    b.cluster_barrier();
+                }
+            }
             self.stage(b, role, key, slot);
         }
     }
@@ -2385,6 +2396,7 @@ pub fn build_mx_gemm(name: &str, cfg: MxGemmCfg, epi: G1250GemmEpi) -> Function 
     assert_eq!(cfg.split_k, epi.is_split(), "build_mx_gemm: split-K launches write FP32 partials (Fp32SplitK) or add into C (Bf16SplitKAtomic) and only they");
     assert!(!(cfg.batch && epi.is_split()), "build_mx_gemm: no split-K batch");
     assert!(cfg.fused_splits == 0 || epi == G1250GemmEpi::Fp32SplitK, "build_mx_gemm: the fused reduction is the Fp32SplitK form");
+    assert!(!cfg.carry_ov || epi == G1250GemmEpi::Bf16, "build_mx_gemm: carry_ov requires plain Bf16 epilogue");
     let abi = MxAbi::new(&cfg, epi);
     let (t, k) = (cfg.tile, cfg.kind);
     let (tm, tn, nw) = (t.tm(), t.tn(), t.waves());
@@ -3065,23 +3077,32 @@ pub fn build_mx_gemm(name: &str, cfg: MxGemmCfg, epi: G1250GemmEpi) -> Function 
     let carry_body = cfg.carry.then(|| body.clone());
     let (main, acc) = mainloop_stage(&mut b, body, pipe);
     main.emit(&mut b);
-    let overlap_etdm_carry = false;
+    let overlap_etdm_carry = cfg.carry_ov;
     // the dead rings become the epilogue scratch: every wave has left the last window (barrier) and the tensor ops drained (the pipeline's finish)
     b.wait_lds(0);
     b.barrier();
     if clustered {
         b.cluster_barrier(); // no peer multicast can still land in this workgroup's LDS
     }
-    if let (Some(cb), Some(vy)) = (carry_body.as_ref(), tile_var) {
-        // `carry`: issue the NEXT output tile's K slots 0 and 1 BEFORE `etdm` so its HBM -> LDS fill runs under `etdm`'s 256 `cvt`s + 64 `ds_store`s + 2 `tensor_store`s!
+    let emit_carry = |b: &mut FnBuilder, cb: &MxGemmBody, vy: VarId, unconditional: bool| {
         let ystep = b.let_(Op::KernargI32 { offset: abi.ystep.expect("ystep") });
         let tyk = b.let_(Op::KernargI32 { offset: abi.ty.expect("ty") });
-        let nyv = b.bind_i32(amdgpu_dsl::varx(vy) + ev(ystep));
-        let has_next = b.bind_cond(ev(nyv).lt(ev(tyk)));
+        let nyv = if unconditional {
+            // `vy` was already advanced by `ystep` and checked `< tyk` by `break_if(done)` right above!
+            b.add_i32(Opnd::Var(vy), Opnd::I32(0))
+        } else {
+            b.bind_i32(amdgpu_dsl::varx(vy) + ev(ystep))
+        };
+        let has_next = if unconditional {
+            let z0 = b.c_i32(0);
+            b.cmp(CmpPred::Eq, CmpTy::I32, z0, Opnd::I32(0))
+        } else {
+            b.bind_cond(ev(nyv).lt(ev(tyk)))
+        };
         let tym1 = b.add_i32(tyk, Opnd::I32(-1));
         let nyc = b.bind_i32(ev(nyv).min(ev(tym1)).max(0));
         let (a_org_n, b_org_n, sa_org_n, sb_org_n) = if cfg.fcp {
-            let (gxn, gyn) = fcp_coord(&mut b, nyc, wg_x, wg_y);
+            let (gxn, gyn) = fcp_coord(b, nyc, wg_x, wg_y);
             let row0n = b.mul_i32(gyn, Opnd::I32(t.bm));
             let col0n = b.mul_i32(gxn, Opnd::I32(t.bn));
             let rowa_n = b.bind_i32(ev(row0n) + ev(a_idx) * rpa);
@@ -3097,8 +3118,13 @@ pub fn build_mx_gemm(name: &str, cfg: MxGemmCfg, epi: G1250GemmEpi) -> Function 
         };
         for j in 0..2i32 {
             b.begin_if(Opnd::Val(has_next));
-            cb.issue_stage_ab(&mut b, &amdgpu_dsl::I32::c(j * k.k_slot()), &SlotIdx::new(j, Opnd::I32(CARRY_GEN + j)), a_org_n, b_org_n, sa_org_n, sb_org_n);
+            cb.issue_stage_ab(b, &amdgpu_dsl::I32::c(j * k.k_slot()), &SlotIdx::new(j, Opnd::I32(CARRY_GEN + j)), a_org_n, b_org_n, sa_org_n, sb_org_n);
             b.end_if();
+        }
+    };
+    if !overlap_etdm_carry {
+        if let (Some(cb), Some(vy)) = (carry_body.as_ref(), tile_var) {
+            emit_carry(&mut b, cb, vy, false);
         }
     }
     // the plain bf16 epilogue is the low-register fused gather + store (per block row); the other forms keep the hand-over of the gathered rows between their stages
@@ -3183,7 +3209,17 @@ pub fn build_mx_gemm(name: &str, cfg: MxGemmCfg, epi: G1250GemmEpi) -> Function 
         }
         let done = b.bind_cond(ev(ny).ge(ev(tyk)));
         b.break_if(done);
+        if overlap_etdm_carry {
+            // Only continuing tiles reach here: issue `[carry_0, carry_1]` (`slots 0..1` of `vy == ny`) BEHIND `[store_0, store_1]`
+            // so `younger_prev == 2` holds unconditionally and `s_wait_tensorcnt 2` before `slot 2` retires `[store_0, store_1]`!
+            if let Some(cb) = carry_body.as_ref() {
+                emit_carry(&mut b, cb, vy, true);
+            }
+        }
         b.end_loop();
+        if overlap_etdm_carry {
+            b.wait_tensor(0);
+        }
     }
     if cfg.phase_q4 {
         let qs = "reorder,limit=1000,wmmawar=32,msbtie";

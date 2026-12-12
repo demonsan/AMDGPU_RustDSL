@@ -103,6 +103,7 @@ def gemm_case(fam, case, M, N, K, tile, S=1, epi='', dotime=False, baseline=None
     opts = opts[2:] if (fused or atomic) else opts
     name_opts = opts
     opts = opts[:-4] if opts.endswith('_a14') else opts   # `_a14`: .p2align 14 (16 KiB .text alignment), same host contract
+    opts = opts[:-3] if opts.endswith('_ov') else opts    # `_ov`: overlapped cross-tile `etdm` `tensor_store_from_lds`, same host contract
     opts = opts[:-3] if opts.endswith('_ph') else opts    # `_ph`: declarative `sched_pattern` Q3 seed hint, same host contract
     opts = opts[:-3] if opts.endswith('_u4') else opts    # `_u4`: 4-slot static ring unroll, same host contract for K % 512 == 0
     fcp = opts.endswith('_fcp')

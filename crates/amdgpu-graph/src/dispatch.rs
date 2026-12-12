@@ -1249,7 +1249,10 @@ pub fn g1250_mla_decode_plan_ex(b: u64, qh: u64, ctx: u64, sparse: bool, two_src
     }
     g1250_mla_decode_name(qh, sparse, two_src, false)?;
     if g1250_mla_fast_decode_wins(b, qh, ctx, sparse) {
-        return g1250_mla_fast_plan_ex(b, qh, ctx, sparse, two_src, wgps, false);
+        let pages = ctx.div_ceil(G1250_MLA_PAGE);
+        let sp = g1250_mla_pick_splits(b, pages, sparse, wgps, true);
+        let use_p2 = !sparse && !two_src && qh == 64 && sp > 1 && pages.div_ceil(sp as u64) >= 16;
+        return g1250_mla_fast_plan_ex(b, qh, ctx, sparse, two_src, wgps, use_p2);
     }
     let qtiles = (qh.min(64) / 16).max(1) as u32;
     let hgroups = qh.div_ceil(64) as u32;
@@ -1491,6 +1494,32 @@ pub fn g1250_mla_fast_prefill_kernel(dtype: &str, causal: bool, sparse: bool, s:
     }
     let v = if s % 256 == 0 { "m32x8" } else { "bm128" };
     Some(format!("mla_prefill_g1250_{t}_{v}{}{}", if causal { "_causal" } else { "" }, if sparse { "_sparse" } else { "" }))
+}
+
+/// Occupancy-aware fast prefill selector (`wgps = 256`):
+/// * when `(s / 128) * b * h < wgps` (`s % 64 == 0`), chooses `_bm64` (`4` waves = `1` wave/SIMD, `64` queries/CTA);
+/// * when `(s / 256) * b * h < wgps`, or for `bf16` sparse / `a8w8` dense+causal (`s % 128 == 0`), chooses `_m32x4` (`4` waves = `1` wave/SIMD, `128` queries/CTA; e.g. `B=1, S=2048, H=16` `bf16` dense `41.35 -> 30.38 us`, `1.13x`);
+/// * otherwise falls back to [`g1250_mla_fast_prefill_kernel`] (`_m32x8` at `s % 256 == 0`, else `_bm128`).
+pub fn g1250_mla_fast_prefill_kernel_bh(dtype: &str, causal: bool, sparse: bool, b: u64, h: u64, s: u64, hd_qk: u64, hd_v: u64, wgps: u64) -> Option<String> {
+    let t = match dtype {
+        "fp8" | "a8w8" => "a8w8",
+        "bf16" => "bf16",
+        _ => return None,
+    };
+    if hd_qk != 192 || hd_v != 128 || b < 1 || h < 1 || s < 64 || s % 64 != 0 {
+        return None;
+    }
+    let tail = format!("{}{}", if causal { "_causal" } else { "" }, if sparse { "_sparse" } else { "" });
+    if (s / 128).saturating_mul(b).saturating_mul(h) < wgps {
+        return Some(format!("mla_prefill_g1250_{t}_bm64{tail}"));
+    }
+    if s % 128 != 0 {
+        return None;
+    }
+    if (t == "bf16" && sparse) || (t == "a8w8" && !sparse) || (s / 256).saturating_mul(b).saturating_mul(h) < wgps {
+        return Some(format!("mla_prefill_g1250_{t}_m32x4{tail}"));
+    }
+    g1250_mla_fast_prefill_kernel(dtype, causal, sparse, s, hd_qk, hd_v)
 }
 
 /// Whether the fast prefill (`_m32x8` / `_bm128`) beats the shipped 64-query kernel (MI450, `tools/mi450/g1250_fam_mla.py --fast-mla` and the `S` 1024 .. 8192, `H` 32 / 64 sweep, cold, fast / shipped):
@@ -1785,6 +1814,22 @@ pub fn g1250_moe_regime(m: u64) -> MoeRegime {
     if m <= G1250_MOE_SMALL_M {
         MoeRegime::Small
     } else if m <= G1250_MOE_LARGE_M {
+        MoeRegime::Medium
+    } else {
+        MoeRegime::Large
+    }
+}
+
+/// Expert-density-aware MoE regime selector for `EP` decode / speculative `MTP` batches (e.g. `c64, MTP7` under `DP8+EP8`: `m_local = 64`, `topk = 8` -> `512` pairs across `e_local = 32` experts = `16` rows/expert,
+/// or global `m = 512` across `e_local = 256` experts = `16` rows/expert, where `BM = 64` wastes `75%` of each tile on padding rows).
+pub fn g1250_moe_regime_for_shape(m: u64, e_local: u64, topk: u64) -> MoeRegime {
+    if e_local == 0 || topk == 0 {
+        return g1250_moe_regime(m);
+    }
+    let avg_rows = (m as u128 * topk as u128).div_ceil(e_local as u128);
+    if m <= G1250_MOE_SMALL_M || avg_rows <= 16 {
+        MoeRegime::Small
+    } else if m <= G1250_MOE_LARGE_M || avg_rows <= 32 {
         MoeRegime::Medium
     } else {
         MoeRegime::Large
@@ -2510,7 +2555,8 @@ mod g1250_mla_tests {
         assert_eq!(g1250_mla_decode_plan(2, 16, 16384, false).unwrap().kernel, "mla_decode_g1250_qh16_kvsplit");
         assert_eq!(g1250_mla_decode_plan(2, 16, 256, false).unwrap().kernel, "mla_decode_g1250_qh16_ih");
         assert_eq!(g1250_mla_decode_plan(8, 128, 1024, false).unwrap().kernel, "mla_decode_g1250_qh128_ih_kvsplit");
-        assert_eq!(g1250_mla_decode_plan(64, 64, 8192, false).unwrap().kernel, "mla_decode_g1250_qh64_ih_kvsplit");
+        assert_eq!(g1250_mla_decode_plan(64, 64, 8192, false).unwrap().kernel, "mla_decode_g1250_qh64_ih_p2_kvsplit");
+        assert_eq!(g1250_mla_decode_plan(64, 64, 2048, false).unwrap().kernel, "mla_decode_g1250_qh64_ih_kvsplit");
         // `M` (`B = 8, qh = 32, ctx = 16384`): the 32-way split (8 x 32 = 256 CTAs, 8 pages each) + `mla_reduce_g1250_d512_s32`: 26.6 us cold vs the vendor's 29.2 (1.10x; S = 16: 28.2 us, 1.04x)
         let m = g1250_mla_decode_plan(8, 32, 16384, false).unwrap();
         assert_eq!((m.kernel.as_str(), m.splits, m.pages_per_split, m.reduce.as_deref()), ("mla_decode_g1250_qh32_ih_kvsplit", 32, 8, Some("mla_reduce_g1250_d512_s32")));
@@ -2540,6 +2586,14 @@ mod g1250_mla_tests {
         assert_eq!(g1250_mla_fast_prefill_kernel("bf16", true, false, 4096, 192, 128).unwrap(), "mla_prefill_g1250_bf16_m32x8_causal");
         assert_eq!(g1250_mla_fast_prefill_kernel("fp8", false, true, 384, 192, 128).unwrap(), "mla_prefill_g1250_a8w8_bm128_sparse");
         assert!(g1250_mla_fast_prefill_kernel("bf16", false, false, 192, 192, 128).is_none() && g1250_mla_fast_prefill_kernel("bf16", false, false, 256, 128, 128).is_none());
+        assert_eq!(g1250_mla_fast_prefill_kernel_bh("bf16", false, false, 1, 16, 2048, 192, 128, 256).unwrap(), "mla_prefill_g1250_bf16_m32x4");
+        assert_eq!(g1250_mla_fast_prefill_kernel_bh("bf16", true, false, 1, 32, 512, 192, 128, 256).unwrap(), "mla_prefill_g1250_bf16_bm64_causal");
+        assert_eq!(g1250_mla_fast_prefill_kernel_bh("bf16", false, false, 2, 64, 2048, 192, 128, 256).unwrap(), "mla_prefill_g1250_bf16_m32x8");
+        assert_eq!(g1250_moe_regime_for_shape(64, 32, 8), MoeRegime::Small);
+        assert_eq!(g1250_moe_regime_for_shape(128, 32, 8), MoeRegime::Medium);
+        assert_eq!(g1250_moe_regime_for_shape(512, 32, 8), MoeRegime::Large);
+        assert_eq!(g1250_moe_regime_for_shape(512, 256, 8), MoeRegime::Small);
+        assert_eq!(g1250_moe_regime_for_shape(512, u64::MAX, u64::MAX), MoeRegime::Large);
     }
 
     #[test]

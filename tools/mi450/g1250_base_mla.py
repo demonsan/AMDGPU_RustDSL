@@ -226,19 +226,21 @@ def aiter_reduce(sets, B, H, S, ref, check):
 
 
 def aiter_v41(sets, a8w4, scale, splits, check):
-    """Open-source `aiter.ops.mla_sparse_prefill.mla_sparse_prefill_v41` baseline (`backend='asm'` for `a8w4`, `backend='opus'` for `a8w8`)."""
+    """Open-source `aiter.ops.mla_sparse_prefill.mla_sparse_prefill_v41` baseline (`backend='asm'` or `None`/`'opus'` depending on installed aiter release)."""
     from aiter.ops.mla_sparse_prefill import mla_sparse_prefill_v41
     from aiter.utility import dtypes
-    backend = 'asm' if a8w4 else 'opus'
-    fns, outs = [], []
-    for s in sets:
-        o = torch.empty_like(s['out'])
-        ukv = s['unified_kv'].view(dtypes.fp4x2) if a8w4 else s['unified_kv']
-        ukvs = s['unified_kv_scale']
-        fns.append(lambda s=s, o=o, ukv=ukv, ukvs=ukvs: mla_sparse_prefill_v41(
-            s['q'], s['q_scale'], ukv, ukvs, s['kv_indices_prefix'], s['kv_indptr_prefix'],
-            s['kv'], s['kv_scale'], s['kv_indices_extend'], s['kv_indptr_extend'],
-            s['attn_sink'], scale, out=o, num_kv_splits=splits, backend=backend,
-        ))
-        outs.append(o)
-    return pick([(f'aiter mla_sparse_prefill_v41 ({backend})', fns, lambda: outs[0])], 'mla_v41', check)
+    cands = []
+    for backend in (('asm', 'opus') if a8w4 else ('opus', None)):
+        fns, outs = [], []
+        for s in sets:
+            o = torch.empty_like(s['out'])
+            ukv = s['unified_kv'].view(dtypes.fp4x2) if a8w4 else s['unified_kv']
+            ukvs = s['unified_kv_scale']
+            fns.append(lambda s=s, o=o, ukv=ukv, ukvs=ukvs, bk=backend: mla_sparse_prefill_v41(
+                s['q'], s['q_scale'], ukv, ukvs, s['kv_indices_prefix'], s['kv_indptr_prefix'],
+                s['kv'], s['kv_scale'], s['kv_indices_extend'], s['kv_indptr_extend'],
+                s['attn_sink'], scale, out=o, num_kv_splits=splits, backend=bk,
+            ))
+            outs.append(o)
+        cands.append((f'aiter mla_sparse_prefill_v41 ({backend or "auto"})', fns, lambda outs=outs: outs[0]))
+    return pick(cands, 'mla_v41', check)

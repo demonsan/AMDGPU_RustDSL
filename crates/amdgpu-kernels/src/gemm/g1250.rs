@@ -98,6 +98,8 @@ pub struct GemmSpec {
     pub xcd: bool,
     /// `_ph`: declarative `sched_pattern` hint on Quadrant 3 of `window_q4`
     pub phase_q4: bool,
+    /// `_ov`: overlap `etdm` `tensor_store_from_lds` across the persistent tile boundary
+    pub carry_ov: bool,
     /// `_a14` (trailing): `.p2align 14` (`16 KiB` `.text` / kernel-entry alignment)
     pub a14: bool,
 }
@@ -149,6 +151,10 @@ pub fn gemm_spec_of(name: &str) -> Option<GemmSpec> {
     }
     let (tile, sfx) = best?;
     let (sfx, a14) = match sfx.strip_suffix("_a14") {
+        Some(s) => (s, true),
+        None => (sfx, false),
+    };
+    let (sfx, carry_ov) = match sfx.strip_suffix("_ov") {
         Some(s) => (s, true),
         None => (sfx, false),
     };
@@ -303,6 +309,9 @@ pub fn gemm_spec_of(name: &str) -> Option<GemmSpec> {
     if phase_q4 && !q4 {
         return None;
     }
+    if carry_ov && !(carry && coop && tile.waves() == 4) {
+        return None;
+    }
     if q4 && (ring < 3 || batch || epi.is_split() || k256 || k512 || matches!(family, Family::A16w16 | Family::A4w4) || tile.tm() % 2 != 0 || tile.tn() % 2 != 0) {
         return None;
     }
@@ -318,7 +327,7 @@ pub fn gemm_spec_of(name: &str) -> Option<GemmSpec> {
     if xcd && !((persist && tile.clustered() && !fcp && !batch && !epi.is_split()) || (batch && !persist && !tile.clustered())) {
         return None;
     }
-    let spec = GemmSpec { family, tile, epi, batch, ring, ldahead, split, mode2, xdl_nostall, coop, k256, k512, sshuf, q4, etdm, carry, seg, bpre, persist, fused, opt, u4, fcp, xcd, phase_q4, a14 };
+    let spec = GemmSpec { family, tile, epi, batch, ring, ldahead, split, mode2, xdl_nostall, coop, k256, k512, sshuf, q4, etdm, carry, seg, bpre, persist, fused, opt, u4, fcp, xcd, phase_q4, carry_ov, a14 };
     if batch && !small {
         // the larger batched tiles: the ring (2 slots of the slot's K) and the epilogue scratch must fit the 320 KiB of LDS
         let mut cfg = MxGemmCfg::new(gemm_kind(&spec), tile);
@@ -418,6 +427,7 @@ pub fn build_gemm(name: &str, s: GemmSpec) -> Function {
     cfg.fcp = s.fcp;
     cfg.xcd = s.xcd;
     cfg.phase_q4 = s.phase_q4;
+    cfg.carry_ov = s.carry_ov;
     cfg.fused_splits = s.fused;
     let mut f = finish(build_mx_gemm(name, cfg, s.epi));
     if s.persist {

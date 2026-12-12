@@ -309,12 +309,20 @@ fn the_fast_families_have_their_signature_instructions() {
     assert!(asm("mla_decode_sparse_g1250_qh64_ih_2src").contains("s_cselect_b64"));
     assert!(amdgpu_kernels::kernel_by_name("mla_decode_sparse_g1250_qh16_ih").is_none() && amdgpu_kernels::kernel_by_name("mla_decode_g1250_qh8_ih").is_none());
     assert!(amdgpu_kernels::kernel_by_name("mla_decode_g1250_qh128_ih_p2").is_none());
-    // prefill: 3-slot 128-key super-tile ring on bf16 (`6 * 45,056 = 270,336` B), 8 waves, the Q tiles share the fragment reads
+    // prefill: 3-slot 128-key super-tile ring on bf16 (`3 * (64,128 + 45,056) = 327,552` B on 8-wave `m32x8` with `97.0%` = `131,072 / 135,168` lockstep cross-`64 KiB`-segment offset separation; `6 * 45,056 = 270,336` B on 4-wave `m32x4`)
     let (b1, b2) = (asm("mla_prefill_g1250_bf16_bm128"), asm("mla_prefill_g1250_bf16_m32x8"));
     assert!(b1.contains("v_wmma_f32_16x16x32_bf16") && b1.contains("ds_load_tr16_b128") && b1.contains("v_permlane_xor_b32"), "{b1}");
     assert!(b2.matches("ds_load_tr16_b128").count() <= b1.matches("ds_load_tr16_b128").count() + 8 && b2.matches("v_wmma_f32_16x16x32_bf16").count() >= 2 * b1.matches("v_wmma_f32_16x16x32_bf16").count() - 8);
     let ring = |n: &str| amdgpu_kernels::kernel_by_name(n).unwrap().lds_bytes;
-    assert_eq!(ring("mla_prefill_g1250_bf16_m32x8"), 6 * (64 * 432 + 64 * 272));
+    let sub_bytes: usize = 64 * 432 + 64 * 272;
+    let hi_off: usize = 64_128;
+    let slot_stride: usize = hi_off + sub_bytes;
+    assert_eq!(ring("mla_prefill_g1250_bf16_m32x8"), (3 * slot_stride) as u32);
+    assert_eq!(ring("mla_prefill_g1250_bf16_m32x4"), (6 * sub_bytes) as u32);
+    let cross_seg_bytes: usize = (0..3)
+        .map(|s| (0..sub_bytes).filter(|&x| (s * slot_stride + x) / 65_536 != (s * slot_stride + hi_off + x) / 65_536).count())
+        .sum();
+    assert_eq!(cross_seg_bytes, 131_072);
     assert_eq!(amdgpu_kernels::kernel_by_name("mla_prefill_g1250_bf16_m32x8").unwrap().workgroup_size, 256);
     let a = asm("mla_prefill_g1250_a8w8_m32x8_causal_sparse");
     assert!(a.contains("v_wmma_f32_16x16x64_fp8_fp8") && a.contains("ds_load_tr8_b64") && a.contains("v_cvt_pk_fp8_f32"), "{a}");

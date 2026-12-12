@@ -622,3 +622,66 @@ fn the_families_have_their_signature_instructions() {
     let rt = asm("router_gemv_bf16_g1250_n256_k5120");
     assert!(rt.contains("buffer_load_b128") && !rt.contains("v_wmma") && !rt.contains("atomic"), "the router GEMV is wave-local and atomic-free (deterministic)");
 }
+
+#[test]
+fn persistent_carry_store_overlap_verifies() {
+    for name in [
+        "gemm_a8w8_mxfp8_g1250_256x256w4_c4x4_r4_la_co_bps_ps_q4_ssh_opt_etdm_carry_u4_ov",
+        "gemm_a8w4_mxfp_g1250_256x256w4_c4x4_r4_la_co_bps_ps_q4_ssh_opt_etdm_carry_fcp_u4_ov_a14",
+    ] {
+        let c = compile(name).unwrap_or_else(|e| panic!("{name}: {e}"));
+        let st = c.asm.find("tensor_store_from_lds").expect("tensor store");
+        let last_st = c.asm.rfind("tensor_store_from_lds").expect("last tensor store");
+        let k_drain = c.asm[..st].rfind("s_wait_tensorcnt 0x0").expect("K-loop drain");
+        assert_eq!(c.asm[k_drain..st].matches("tensor_load_to_lds").count(), 0, "{name}: stores issue before carried loads");
+        assert!(c.asm[last_st..].matches("tensor_load_to_lds").count() >= 2, "{name}: carried loads follow stores");
+        assert!(c.asm.contains(".private_segment_fixed_size: 0"), "{name}: 0 scratch");
+    }
+}
+
+#[test]
+#[should_panic(expected = "carry_ov requires 4-wave cooperative carry")]
+fn carry_ov_rejects_non_carry_cfg() {
+    use amdgpu_stage::gemm::tdm_mx::{MxGemmCfg, MxGemmKind, MxTile};
+    let mut cfg = MxGemmCfg::new(MxGemmKind::MxFp8, MxTile::T128X128);
+    cfg.carry_ov = true;
+    cfg.check();
+}
+
+#[test]
+#[should_panic(expected = "carry_ov requires 4-wave cooperative carry")]
+fn carry_ov_rejects_eight_wave_tile() {
+    use amdgpu_stage::gemm::tdm_mx::{MxGemmCfg, MxGemmKind, MxTile};
+    let mut cfg = MxGemmCfg::new(MxGemmKind::MxFp8, MxTile::T256X256W8_C4X4);
+    cfg.lock = false;
+    cfg.slots = 4;
+    cfg.relax = true;
+    cfg.coop = true;
+    cfg.bpre = true;
+    cfg.persist = true;
+    cfg.q4 = true;
+    cfg.sshuf = true;
+    cfg.etdm = true;
+    cfg.carry = true;
+    cfg.carry_ov = true;
+    cfg.check();
+}
+
+#[test]
+#[should_panic(expected = "carry_ov requires plain Bf16 epilogue")]
+fn carry_ov_rejects_non_bf16_epilogue() {
+    use amdgpu_stage::gemm::tdm_mx::{build_mx_gemm, G1250GemmEpi, MxGemmCfg, MxGemmKind, MxTile};
+    let mut cfg = MxGemmCfg::new(MxGemmKind::MxFp8, MxTile::T256X256W4_C4X4);
+    cfg.lock = false;
+    cfg.slots = 4;
+    cfg.relax = true;
+    cfg.coop = true;
+    cfg.bpre = true;
+    cfg.persist = true;
+    cfg.q4 = true;
+    cfg.sshuf = true;
+    cfg.etdm = true;
+    cfg.carry = true;
+    cfg.carry_ov = true;
+    let _ = build_mx_gemm("bad_carry_ov", cfg, G1250GemmEpi::BiasAddBf16 { has_residual: false });
+}

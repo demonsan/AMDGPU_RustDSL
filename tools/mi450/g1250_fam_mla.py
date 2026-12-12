@@ -21,7 +21,7 @@ FAST_SPARSE_QH = (32, 64, 128)
 P2 = False   # --p2: the two-pages-per-window fast dense decode `_ih_p2` (qh <= 64)
 
 
-def fast_decode_name(qh, split, sparse=False, two_src=False, allow_cluster=True, B=999):
+def fast_decode_name(qh, split, sparse=False, two_src=False, allow_cluster=True, B=999, pps=0):
     """(kernel name, head groups of the grid, is_fast): the fast kernel when `--fast-mla` / `--tdm-sparse` and one exists, else the shipped one."""
     kind = 'mla_decode_sparse_g1250' if sparse else 'mla_decode_g1250'
     sp_n = int(split) if isinstance(split, int) and not isinstance(split, bool) else (2 if split else 0)
@@ -47,7 +47,9 @@ def fast_decode_name(qh, split, sparse=False, two_src=False, allow_cluster=True,
                     return cand, 1, True
                 if have(m32_base + ('_kvsplit' if sp_n else '')):
                     return m32_base + ('_kvsplit' if sp_n else ''), 1, True
-        base = f'{kind}_qh{qh}_ih' + tdm + ('_p2' if P2 and not sparse and qh <= 64 else '') + dsuf + ('_2src' if two_src else '')
+        auto_p2 = (not sparse) and qh == 64 and not two_src and sp_n > 1 and pps >= 16 and '--no-p2' not in sys.argv and have(f'{kind}_qh64_ih_p2' + dsuf + ('_c' if use_c else '_kvsplit'))
+        use_p2 = (P2 and not sparse and qh <= 64) or auto_p2
+        base = f'{kind}_qh{qh}_ih' + tdm + ('_p2' if use_p2 else '') + dsuf + ('_2src' if two_src else '')
         if sp_n and allow_cluster and not sparse and '--fused-mla' in sys.argv and have(base + '_kvsplitf'):
             return base + '_kvsplitf', 1, True
         if use_c and have(base + '_c'):
@@ -78,8 +80,8 @@ def fast_prefill_name(fp8, causal, sparse, S, B=1, H=1):
         # When `(S // 128) * B * H < 256` (`e.g. T: B<=2, H=2; S: B=1, S=512, H=32 -> 128 < 256`), `bm64` (`4` waves, `1` wave/SIMD) saturates WGPs with 2x–4x less serial work per wave!
         if S % 64 == 0 and (S // 128) * B * H < 256 and have(f'mla_prefill_g1250_{t}_bm64{tail}'):
             return f'mla_prefill_g1250_{t}_bm64{tail}', 64, True
-        # For `bf16` sparse and `a8w8` dense/causal at large grids, `m32x4` (`4` waves = `1` wave/SIMD, `BM = 128`, `1,024` VGPRs) wins (`a8w8`: `1.16x / 1.41x` on `M`, `1.02x` on `L`; `bf16` sparse: `4.3x`)!
-        if ((not fp8 and sparse) or (fp8 and not sparse)) and S % 128 == 0 and have(f'mla_prefill_g1250_{t}_m32x4{tail}'):
+        # For `bf16` sparse, `a8w8` dense/causal at large grids, and under-occupied `bf16` grids (`(S // 256) * B * H < 256`, e.g. `B=1, S=2048, H=16` -> `1.12x`), `m32x4` (`4` waves = `1` wave/SIMD, `BM = 128`, `1,024` VGPRs) wins!
+        if ((not fp8 and sparse) or (fp8 and not sparse) or ((S // 256) * B * H < 256)) and S % 128 == 0 and have(f'mla_prefill_g1250_{t}_m32x4{tail}'):
             return f'mla_prefill_g1250_{t}_m32x4{tail}', 128, True
         if S % 128 == 0:
             bm = 256 if S % 256 == 0 else 128
@@ -183,7 +185,9 @@ def dense_kw(k, d, B, qh, split_out, splits, pps, scale, qs=None, ks=None):
 
 def dense_case(case, qh, B, ctx, dotime, split=0, reduce_variant=None, note0='', bsel=4):
     """split = 0: the single-CTA kernel; split = S: single-launch `_c` cluster=(S,1,1) when available, else `_kvsplit` + `reduce_variant`."""
-    name, hg, fast = fast_decode_name(qh, split, allow_cluster=(reduce_variant is None), B=B)
+    npg_est = -(-ctx // PAGE)
+    pps_est = -(-npg_est // split) if split else npg_est
+    name, hg, fast = fast_decode_name(qh, split, allow_cluster=(reduce_variant is None), B=B, pps=pps_est)
     if not sel(name):
         return None
     fused_c = name.endswith('_c')
@@ -981,6 +985,8 @@ def v41_case(case, N, Pc, Ps, topk, window, dotime, a8w4=True, splits=None, suff
 def fam_mla_v41(case, dotime, suffix=''):
     if not suffix and '--v41-suf' in sys.argv:
         suffix = sys.argv[sys.argv.index('--v41-suf') + 1]
+    elif not suffix and '--no-v41-fast' not in sys.argv and have('mla_v41_g1250_qh64_a8w4_fast'):
+        suffix = '_fast'
     if want(case, 'T'):
         v41_case('T', 3, 256, 3, 100, 128, dotime, a8w4=True, splits=1, suffix=suffix)          # partial CSA & SWA tiles + poisoned rows
         v41_case('T', 4, 512, 4, 200, 64, dotime, a8w4=True, splits=3, suffix=suffix)           # non-power-of-2 cluster=(3,1,1)
