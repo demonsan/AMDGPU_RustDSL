@@ -721,3 +721,120 @@ pub fn wait_credit(b: &mut FnBuilder, w: &Window, rank: impl Into<Opnd>, peer: V
     let slot = b.remote_ptr(slot, "mori war credit wait");
     spin_reach_u32(b, slot, epoch);
 }
+
+// ------------------------------------------------------------------------------------------------
+// CU-side xGMI P2P direct-push communication primitives (inspired by Plugin POC SP small-shape r19/r22):
+// - 16-byte system-coherent (`SC0 | SC1`, aux=17) MUBUF direct xGMI stores (`push16`)
+// - Exact W4-C1 system-scope release (`fence_system(wb=true)` -> `signal_store_u32`)
+// - System-coherent acquire (`spin_reach_u32` -> `fence_system(inv=true)` / `rx_bypass` loads)
+// - Zero SDMA queue lock / packet / doorbell overhead; works even when `MORI_ENABLE_SDMA=0`.
+// ------------------------------------------------------------------------------------------------
+
+/// High-throughput CTA-wide 16-byte (`b128`) CU copy from `src_ptr` to `dst_ptr` (`total_bytes`,
+/// 16-byte aligned). Uses 4x-unrolled pipelined `global_load_dwordx4 ... nt` reads and
+/// `global_store_dwordx4 ... sc0 sc1` (`CachePolicy::SYSTEM`, Plugin POC `push16`) remote xGMI P2P writes.
+pub fn cu_copy_b128(
+    b: &mut FnBuilder,
+    src_ptr: ValueId,
+    dst_ptr: ValueId,
+    total_bytes: ValueId,
+    tid: ValueId,
+    nthreads: i32,
+    remote_dst: bool,
+) {
+    let dst_pol = if remote_dst { CachePolicy::SYSTEM } else { CachePolicy::NONE };
+    let v0 = b.bind_i32(ev(tid) << 4);
+    let step_1 = nthreads * 16;
+    let step_4 = step_1 * 4;
+    // Fast 4x-unrolled full-block loop (`off + step_4 <= total_bytes`: 64B/thread in flight, zero tail check!)
+    let iv = b.begin_loop(&[(DType::I32, Opnd::I32(0))]);
+    let off = iv[0];
+    let end4 = b.add_i32(Opnd::Var(off), step_4);
+    let can4 = b.cmp(CmpPred::Le, CmpTy::I32, end4, total_bytes);
+    let not4 = not_i1(b, can4);
+    b.break_if(not4);
+    let o0 = b.add_i32(Opnd::Var(off), v0);
+    let mut xs = [o0; 4];
+    let mut ds = [o0; 4];
+    for k in 0..4usize {
+        let ok = if k == 0 { o0 } else { b.add_i32(o0, (k as i32) * step_1) };
+        let sp = b.ptr_add(src_ptr, ok);
+        let sp = b.remote_ptr(sp, "mori cu copy src4");
+        let dp = b.ptr_add(dst_ptr, ok);
+        let dp = b.remote_ptr(dp, "mori cu copy dst4");
+        xs[k] = b.load_global_c(sp, 0, MemTy::B128, CachePolicy::NT);
+        ds[k] = dp;
+    }
+    for k in 0..4usize {
+        b.store_global_c(ds[k], 0, xs[k], MemTy::B128, false, dst_pol);
+    }
+    b.set_var(off, end4);
+    b.end_loop();
+
+    // Tail loop (wave-uniform 4 KiB steps for remaining `< step_4` bytes; exact for all 4 KiB-aligned chunks!)
+    let tv = b.begin_loop(&[(DType::I32, Opnd::Var(off))]);
+    let toff = tv[0];
+    let tend = b.add_i32(Opnd::Var(toff), step_1);
+    let tcan = b.cmp(CmpPred::Le, CmpTy::I32, tend, total_bytes);
+    let tnot = not_i1(b, tcan);
+    b.break_if(tnot);
+    let cur = b.add_i32(Opnd::Var(toff), v0);
+    let sp = b.ptr_add(src_ptr, cur);
+    let sp = b.remote_ptr(sp, "mori cu copy src tail");
+    let dp = b.ptr_add(dst_ptr, cur);
+    let dp = b.remote_ptr(dp, "mori cu copy dst tail");
+    let x = b.load_global_c(sp, 0, MemTy::B128, CachePolicy::NT);
+    b.store_global_c(dp, 0, x, MemTy::B128, false, dst_pol);
+    b.set_var(toff, tend);
+    b.end_loop();
+}
+
+/// W4-C1 exact system-scope release store: `buffer_wbl2 sc0 sc1` + `s_waitcnt vmcnt(0)` ->
+/// system-scope `global_store_dword ... sc0 sc1` publishing `val` to `remote_flag_ptr`.
+/// Caller must ensure all CTA waves have retired their `push16` stores (`wait_vm(0)` + `barrier()`).
+pub fn cu_release_signal_u32(b: &mut FnBuilder, remote_flag_ptr: ValueId, val: impl Into<Opnd>) {
+    b.fence_system_release();
+    signal_store_u32(b, remote_flag_ptr, val);
+}
+
+/// System-scope acquire wait: spins on `local_flag_ptr` until `(i32)(*ptr - target) >= 0`,
+/// then optionally invalidates L1/L2 (`buffer_inv sc0 sc1`) so subsequent reads see fresh peer data.
+pub fn cu_acquire_signal_u32(b: &mut FnBuilder, local_flag_ptr: ValueId, target: impl Into<Opnd>, inv_cache: bool) {
+    spin_reach_u32(b, local_flag_ptr, target);
+    if inv_cache {
+        b.fence_system_acquire();
+    }
+}
+
+/// Wave-0 parallel cross-rank all-to-all barrier over LSA flags at `start_off[0..world_size]`:
+/// flushes prior writes (`fence_system_release`), signals all `P` ranks (`lanes 0..P-1`),
+/// waits for all `P` ranks to reach `epoch`, and optionally invalidates caches (`inv_after`).
+pub fn cu_all_to_all_barrier(
+    b: &mut FnBuilder,
+    w: &Window,
+    rank: ValueId,
+    world_size: ValueId,
+    start_off: ValueId,
+    epoch: ValueId,
+    tid: ValueId,
+    inv_after: bool,
+) {
+    b.fence_system_release();
+    let lt = b.cmp(CmpPred::Lt, CmpTy::U32, tid, world_size);
+    let amask = b.ballot(lt).0;
+    with_mask_lo(b, amask, |b| {
+        let r4 = b.shl_i32(rank, 2);
+        let pb = w.lsa_ptr(b, tid, start_off);
+        let ps = b.ptr_add(pb, r4);
+        let ps = b.remote_ptr(ps, "mori cu barrier arrival store");
+        signal_store_u32(b, ps, epoch);
+        let t4 = b.shl_i32(tid, 2);
+        let sb = w.lsa_ptr(b, rank, start_off);
+        let ss = b.ptr_add(sb, t4);
+        let ss = b.remote_ptr(ss, "mori cu barrier arrival wait");
+        spin_reach_u32(b, ss, epoch);
+    });
+    if inv_after {
+        b.fence_system_acquire();
+    }
+}

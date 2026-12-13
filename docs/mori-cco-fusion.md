@@ -2,7 +2,7 @@
 
 本文档总结 `AMDGPU_RustDSL` 在 MI355X（`gfx950` / CDNA4）上原生支持节点内通算融合（`GEMM + All-to-All` 与 `All-to-All + GEMM`）的**完整使用方法**与 **Profile 驱动的性能优化方法论**。
 
-核心设计原则：**零改动 Mori 上游源码、零 LLVM CodeGen 依赖、零 FlyDSL 依赖**，全部 38 个设备内核通过 `amdc gpu-verify --strict` 形式化验证（0 error, 0 unproven），在 8× MI355X 上覆盖 P=8（Llama-3.1-70B / 405B）与 P=4（MiniMax-M3）全部 **13 / 13** 个形态均超越 Mori FlyDSL。
+核心设计原则：**零改动 Mori 上游源码、零 LLVM CodeGen 依赖、零 FlyDSL 依赖**，全部 47 个设备内核（38 个 SDMA + 9 个 CU xGMI P2P 直推）通过 `amdc gpu-verify --strict` 形式化验证（0 error, 0 unproven）。在大 M 形态（P=8 Llama-3.1-70B / 405B、P=4 MiniMax-M3）上 **13 / 13** 全面超越 Mori FlyDSL；在无 SDMA（`MORI_ENABLE_SDMA=0`）与小/中 M 序列并行（SP，`M = 64..2048`）形态上，原生 CU xGMI P2P 零拷贝直推比 SDMA 再提速 **1.05×–1.73×**。
 
 ---
 
@@ -27,13 +27,16 @@ Device (RustDSL -> 原生 gfx950 ISA)
   ├─ L2 Mori CCO 设备原语库 (crates/amdgpu-stage/src/mori_cco.rs)
   │    MoriCcoAbi、Window::lsa_ptr、SdmaCtx::{load_queue, put, put_loaded,
   │    put_chunks_sole_producer, quiet_queue, signal_slot, remote_signal_slot}、
-  │    wrap-safe spin_reach_u32、WAR credit、per-peer spin-lock
+  │    CU xGMI P2P 原语 (cu_copy_b128、cu_release_signal_u32、cu_acquire_signal_u32、
+  │    cu_all_to_all_barrier)、wrap-safe spin_reach_u32、WAR credit、per-peer spin-lock
   └─ 内核族 (crates/amdgpu-kernels/src/comm/)
        ├─ phases.rs      : 6 个单 block 控制/回退 phase 内核
-       ├─ gemm_a2a.rs    : 4-wave FP8 PTPC GEMM+A2A (256x256 / 128x256)
-       ├─ gemm_a2a_8w.rs : 8-wave 半 tile 乒乓 GEMM+A2A (405B 高 K 形态)
-       ├─ a2a_gemm_8w.rs : 8-wave 半 tile 乒乓 A2A+GEMM (默认主力)
-       └─ a2a_gemm.rs    : 4-wave FP8 PTPC A2A+GEMM (备选 waves=4)
+       ├─ gemm_a2a.rs    : 4-wave FP8 PTPC GEMM+A2A (SDMA, 256x256 / 128x256)
+       ├─ gemm_a2a_8w.rs : 8-wave 半 tile 乒乓 GEMM+A2A (SDMA, 405B 高 K 形态)
+       ├─ gemm_a2a_cu.rs : 4-wave 零拷贝 epilogue push16 GEMM+A2A (CU xGMI P2P, 64x128/128x256/256x256)
+       ├─ a2a_gemm_8w.rs : 8-wave 半 tile 乒乓 A2A+GEMM (SDMA 默认主力)
+       ├─ a2a_gemm.rs    : 4-wave FP8 PTPC A2A+GEMM (SDMA 备选 waves=4)
+       └─ a2a_gemm_cu.rs : 专用 Push CTA + 单 `seg==1` acquire A2A+GEMM (CU xGMI P2P, 64x128/128x256/256x256)
 ```
 
 ### 1.1 为什么不通过 bitcode 链接 Mori C++ 设备函数？
@@ -54,12 +57,21 @@ Device (RustDSL -> 原生 gfx950 ISA)
 - 多卡运行时设置以下环境变量：
 
 ```bash
-export MORI_ENABLE_SDMA=1          # 必须开启，否则 SDMA put 静默为空操作
+export MORI_ENABLE_SDMA=1          # 开启 SDMA 传输（若设为 0，transport="auto" 自动无感切换至纯 CU xGMI P2P 模式）
 export MORI_SOCKET_IFNAME=lo       # 单机多卡使用环回接口即可
 export AMDGPU_JIT_AMDC=/path/to/target/release/amdc
 export AMDGPU_JIT_CLANG=/opt/rocm/llvm/bin/clang
 export PYTHONPATH=/path/to/AMDGPU_RustDSL/python
 ```
+
+### 2.1.1 双传输模式：`transport="auto" | "sdma" | "cu"`
+
+`RustGemmA2AOp` 与 `RustA2aGemmOp` 均支持 `transport` 参数（默认 `"auto"`）：
+- **`transport="cu"`**：纯 CU xGMI P2P 直推，不申请任何 SDMA 队列（`sdma_queue_count=0`），完全无需 `MORI_ENABLE_SDMA=1`，支持 `M` 为 64 的倍数（含 `64×128` 小 shape SP 专精 tile）。
+- **`transport="sdma"`**：强制使用 SDMA 硬件引擎（适合大 M 带宽受限形态）。
+- **`transport="auto"`**（推荐默认）：
+  - 当环境未开启 SDMA 或 `N` 不满足 256 对齐时，自动走 CU；
+  - 当 SDMA 可用时，`GEMM+A2A` 对 `M <= 1024` 选 CU、`M >= 2048` 选 SDMA；`A2A+GEMM` 对 `M <= 1024`（以及 `chunks >= 4` 或 `chunks=None` 时的 `M <= 2048`）选 CU、更大 M 选 SDMA。
 
 > **重要提示 — `CCO_UNCACHED_WINDOW`**：Mori CCO 默认分配 uncached 对称窗口（`CCO_UNCACHED_WINDOW=1`）。若外部显式设 `CCO_UNCACHED_WINDOW=0`，`RustA2aGemmOp` 会主动拒绝 `acquire="none"`，强制使用默认 `acquire="inv"`（含 system release/acquire fence），避免读到 L2 残留旧数据。
 
@@ -220,12 +232,41 @@ with Communicator.init(world, rank, UniqueId.from_bytes(uid[0]), per_rank_vmm=(4
 | P=4 (MiniMax-M3) | `M3_M4096` | `4096×6144×6144` | c2 | 189.4 µs | **188.5 µs** | 189.8 µs | **1.005×** |
 | P=4 (MiniMax-M3) | `M3_M8192` | `8192×6144×6144` | c4 | 310.7 µs | **309.8 µs** | 310.4 µs | **1.003×** |
 
+### 4.3 CU xGMI P2P 直推模式（无 SDMA & 小/中 M SP 场景，4× / 8× MI355X）
+
+参考 Plugin POC SP-QKV 小 shape 方案，CU 直推路径在 `crates/amdgpu-stage/src/mori_cco.rs` 与 `gemm_a2a_cu.rs` / `a2a_gemm_cu.rs` 中实现：
+- **`gemm_a2a_cu`（零拷贝 epilogue `push16`）**：GEMM CTA 在 epilogue 中直接通过 `global_store_dwordx4 ... sc0 sc1`（`CachePolicy::SYSTEM`）将结果按 `dest = (bx * BN) / shard_n` 零拷贝直推至对端 `w.lsa_ptr(dest, my_recv_slot)`，省去本地 staging 写 + SDMA 读的整趟 HBM 往返与门铃延迟；末 CTA 执行 `cu_all_to_all_barrier` 并推进 `epoch`。
+- **`a2a_gemm_cu`（专用 XCD 均衡 Push CTA + 单 `seg == 1` acquire）**：`(P - 1) * chunks` 个专用 Push CTA 使用 4× 展开 `global_load_dwordx4 ... nt` + `global_store_dwordx4 ... sc0 sc1` 直推对端 `recv[rank]` 并按 W4-C1 顺序（`buffer_wbl2 sc0 sc1` → `signal_store_u32`）写对端 per-`(chunk, src)` u32 信号；GEMM CTA 在 `t = 0` 立即计算本地 `seg == 0`，随后在 `seg = 1..P-1` 边界自旋等待信号，且**仅在 `seg == 1` 执行一次 `buffer_inv sc0 sc1`**（一次性失效 `epoch - 1` 残留的 `recv` 缓存行，彻底避免 `seg = 2..P-1` 重复失效把共享 B 权重踢出 L2；8 卡 `M=256/512` 实测分别节省 `-15.4 µs` 与 `-31.2 µs`）。
+- **单波 CU 留白选 tile**：`GEMM+A2A` 在 `M <= 512` 且 `(M/64)*(N/128) <= 256` 时选用 `64×128`，超出则切 `128×256` 减半 B 访存；`A2A+GEMM` 为并发 Push CTA 预留 CU 余量（`<= 128` GEMM CTA 才选 `64×128`，否则切 `128×256` 避免溢出第二波）。
+
+实测数据（Crusoe 046，5 轮 CUDA Graph 中位数，含 `MORI_ENABLE_SDMA=0` 纯 CU 验证与 10× 连续随机刷新压测，`rel <= 0.0051` 全部 `OK`）：
+
+| 算子 | 形状 (`M×N×K`) | 4× CU (`MORI_ENABLE_SDMA=0/1`) | 4× SDMA | 4× `SDMA/CU` | 8× CU | 8× SDMA | 8× `SDMA/CU` |
+|---|---|---:|---:|---:|---:|---:|---:|
+| `GEMM+A2A` | `64×4096×4096` (`64×128`) | **25.90 µs** | n/a | — | **26.25 µs** | n/a | — |
+| `GEMM+A2A` | `128×4096×4096` (`64×128`) | **28.33 µs** | 48.95 µs | **1.73×** | **28.04 µs** | 47.41 µs | **1.69×** |
+| `GEMM+A2A` | `256×4096×4096` (`64×128`) | **33.94 µs** | 53.18 µs | **1.57×** | **31.24 µs** | 50.94 µs | **1.63×** |
+| `GEMM+A2A` | `512×4096×4096` (`64×128`) | **48.32 µs** | 66.77 µs | **1.38×** | **39.43 µs** | 60.04 µs | **1.52×** |
+| `GEMM+A2A` | `1024×4096×4096` (`128×256`) | **77.34 µs** | 84.90 µs | **1.10×** | **59.29 µs** | 66.09 µs | **1.11×** |
+| `GEMM+A2A` | `1024×8192×4096` (`128×256`) | **132.30 µs** | 138.91 µs | **1.05×** | **96.79 µs** | 102.73 µs | **1.06×** |
+| `GEMM+A2A` | `2048×8192×4096` (`auto→SDMA`) | 323.61 µs | **226.80 µs** | 0.70× | 253.43 µs | **151.21 µs** | 0.60× |
+| `A2A+GEMM` | `64×4096×4096` (`64×128`) | **32.82 µs** | n/a | — | **34.81 µs** | n/a | — |
+| `A2A+GEMM` | `128×4096×4096` (`64×128`) | **33.92 µs** | n/a | — | **36.46 µs** | n/a | — |
+| `A2A+GEMM` | `256×4096×4096` (`64×128`) | **37.81 µs** | 58.22 µs | **1.54×** | **40.15 µs** | 67.91 µs | **1.69×** |
+| `A2A+GEMM` | `512×4096×4096` (`128×256`) | **48.47 µs** | 64.83 µs | **1.34×** | **48.98 µs** | 73.98 µs | **1.51×** |
+| `A2A+GEMM` | `1024×4096×4096` (`128×256`) | **60.54 µs** | 78.18 µs | **1.29×** | **56.83 µs** | 87.14 µs | **1.53×** |
+| `A2A+GEMM` | `256×4096×8192` (`64×128`) | **59.38 µs** | 87.62 µs | **1.48×** | **62.14 µs** | 100.46 µs | **1.62×** |
+| `A2A+GEMM` | `512×4096×8192` (`128×256`) | **77.73 µs** | 99.21 µs | **1.28×** | **78.52 µs** | 108.01 µs | **1.38×** |
+| `A2A+GEMM` | `1024×4096×8192` (`128×256`) | **99.17 µs** | 120.28 µs | **1.21×** | **90.52 µs** | 124.38 µs | **1.37×** |
+| `A2A+GEMM` | `2048×4096×8192` (`256×256`) | **157.70 µs** | 166.84 µs | **1.06×** | **130.28 µs** | 162.36 µs | **1.25×** |
+| `A2A+GEMM` | `2048×8192×8192` (`256×256`, c4) | — | — | — | **136.80 µs** | 148.6 µs (Mori) | **1.086×** |
+
 ---
 
 ## 5. 验证与复现命令
 
 ```bash
-# 1. Rust 单测、4 层 DAG 不变量检查、与严格 GPU 语义形式化验证 (全部 38 个内核)
+# 1. Rust 单测、4 层 DAG 不变量检查、与严格 GPU 语义形式化验证 (全部 47 个内核: 38 SDMA + 9 CU)
 cargo test -p amdgpu-dsl --lib
 cargo test -p amdgpu-codegen --test mori_l4_prims
 cargo test -p amdgpu-stage
@@ -234,7 +275,18 @@ amdc gpu-verify \
   mori_a2a_sdma_drain mori_a2a_sdma_scatter \
   mori_a2a_gemm_arm mori_a2a_gemm_push mori_a2a_gemm_barrier0 mori_a2a_gemm_barrier1 \
   gemm_a2a_fp8_256x256_fused_1k gemm_a2a_fp8_256x256_8w_fused_1k gemm_a2a_fp8_128x256_fused_1k \
-  a2a_gemm_fp8_256x256_8w_tile_1k a2a_gemm_fp8_256x256_8w_seg_1k --strict
+  gemm_a2a_fp8_64x128_cu_1k gemm_a2a_fp8_128x256_cu_1k gemm_a2a_fp8_256x256_cu_1k \
+  a2a_gemm_fp8_256x256_8w_tile_1k a2a_gemm_fp8_256x256_8w_seg_1k \
+  a2a_gemm_fp8_64x128_cu_1k a2a_gemm_fp8_128x256_cu_1k a2a_gemm_fp8_256x256_cu_1k --strict
+
+# 2. 纯 CU (MORI_ENABLE_SDMA=0) 与 CU vs SDMA 小/中 M SP 校验和基准
+HIP_VISIBLE_DEVICES=0,1,2,3 MORI_ENABLE_SDMA=0 MORI_SOCKET_IFNAME=lo \
+  python3 -m torch.distributed.run --standalone --nproc_per_node=4 \
+  python/tests/test_mori_cu_comm.py
+
+MORI_ENABLE_SDMA=1 MORI_SOCKET_IFNAME=lo \
+  python3 -m torch.distributed.run --standalone --nproc_per_node=8 \
+  python/tests/test_mori_cu_comm.py
 
 # 2. 8 卡 / 4 卡精度校验 + 5 轮 CUDA Graph A/B 基准
 MORI_ENABLE_SDMA=1 MORI_SOCKET_IFNAME=lo \
