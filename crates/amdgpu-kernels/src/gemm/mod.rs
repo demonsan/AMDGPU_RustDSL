@@ -551,7 +551,8 @@ impl skeleton_v4::V4Slots for GemmSlots {
     let mut lds = LdsPlan::new();
     let slots = if cfg.depth3 { 3 } else { 2 };
     assert!(!cfg.depth3 || (matches!(cfg.scales, Scales::RowCol | Scales::None) || (cfg.scales == Scales::Block128 && cfg.moe.is_none())) && cfg.conv.is_none(), "depth3: unit-scale plain GEMMs");
-    let a_bytes = cta_m / 8 * 1056;
+    let a_swz = cfg.elem == Elem::Fp4 && cfg.moe.is_none() && cfg.conv.is_none();
+    let a_bytes = if a_swz { cta_m * 128 } else { cta_m / 8 * 1056 };
     // mixed precision: a_images padded A images per slot (the 128-byte pieces of the 256-element K tile)
     let nimg = cfg.elem.a_images() as i64;
     let a_s = lds.ring("A", nimg * a_bytes, slots, amdgpu_tile::Layout::Linear);
@@ -572,10 +573,13 @@ impl skeleton_v4::V4Slots for GemmSlots {
     let tk: Option<Shared> = None;
     lds.commit(b);
 
-    // ---- operand reads: the 16-row blocks of the wave (padded A: a 16-row block = two 1056-byte blocks of 8 rows; B 2048 bytes) ----
+    // ---- operand reads: the 16-row blocks of the wave (Fp4: XOR-swizzled unpadded 2048B blocks -> ZERO A-read LDS bank conflicts!) ----
     let view = ComposedLayout::new(Swizzle::none(), smem_block());
-    let a_view = ComposedLayout::new(Swizzle::none(), make_layout(tup![tup![8, 2], 128], tup![tup![128, 1056], 1]));
-    let a_blk = 2112;
+    let (a_view, a_blk) = if a_swz {
+        (ComposedLayout::new(Swizzle::cute(3, 4, 3), make_layout(tup![16, 128], tup![128, 1])), 2048i64)
+    } else {
+        (ComposedLayout::new(Swizzle::none(), make_layout(tup![tup![8, 2], 128], tup![tup![128, 1056], 1])), 2112i64)
+    };
     let a_place: Vec<i64> = (0..wave_m / 16).map(|i| a_blk * i).collect();
     let b_place: Vec<i64> = (0..wave_n / 16).map(|j| 2048 * j).collect();
     // ---- DMA (A row-major into the padded image, B preshuffled), wave parts of M0, CTA origins ----
@@ -634,6 +638,19 @@ impl skeleton_v4::V4Slots for GemmSlots {
             let zero = { let z = b.c_i32(0); b.read_first_lane(z) };
             conv_rt = Some(ConvRt { cfg: cc, rows, di, h, w, c, zero });
             Dma { issues: out, pitch: 1056, gather: true }
+        }
+        None if a_swz => {
+            // XOR-swizzled A-tile DMA (chunk ^ (row % 8)): 100% coalesced 128B rows, zero LDS bank conflicts on ds_read_b128,
+            // unpadded 1024B pitch so 4 consecutive DMAs share one M0 (`imm = 0, 1024, 2048, 3072`)!
+            let issues_n = (cta_m * 128 / 1024 / 4) as i32;
+            let k_swz = b.bind_i32(((lane.lane() & 7) ^ lane.lane().lshr(3)) << 4);
+            let mut out = Vec::with_capacity(issues_n as usize);
+            for q in 0..issues_n {
+                let r = b.bind_i32((lane.wave() * issues_n + q) * 8 + lane.lane().lshr(3));
+                let g = b.bind_i32(ev(r) * ev(ka_v) + ev(k_swz) - 1024 * (q % 4));
+                out.push((g, 1024 * q));
+            }
+            Dma { issues: out, pitch: 1024, gather: false }
         }
         None => dma_plan_rows_pad(b, &ctx, &s_tid, cta_m, &a_glob, 8192, 4),
         Some(mc) => {
@@ -905,7 +922,7 @@ impl skeleton_v4::V4Slots for GemmSlots {
         a_rd_x: (1..nimg).map(|k| { let mut h = a_rd.clone(); h.bases = h.bases.iter().map(|x| b.let_i32(x.clone() + (k * a_bytes) as i32)).collect(); h }).collect(),
         a_hi: a_bytes as i32,
         w4_shift: (cfg.elem == Elem::Bf16W4).then(|| b.bind_i32((lane.lane().lshr(5)) << 3)),
-        a_rd, b_rd, zero4, acc: Vec::new(), staged: None, rv: None, npre_done: 0, stamp: stamp_ctx, unit, mx32, bs128, conv: conv_rt.map(|c| Box::new(c) as Box<dyn amdgpu_stage::gemm::body::ConvSource>), pending: Default::default(), defer_stage: Default::default(), zb, odd_by: std::cell::Cell::new(0), tail_shifted: std::cell::Cell::new(false), sc_dma,
+        a_rd, b_rd, zero4, acc: Vec::new(), staged: None, rv: None, npre_done: 0, stamp: stamp_ctx, unit, mx32, bs128, conv: conv_rt.map(|c| Box::new(c) as Box<dyn amdgpu_stage::gemm::body::ConvSource>), pending: Default::default(), defer_stage: Default::default(), shuf_prefetched: Default::default(), zb, odd_by: std::cell::Cell::new(0), tail_shifted: std::cell::Cell::new(false), sc_dma,
     };
         // MoE: everything after this runs only for tiles below num_valid_ids[0] (closed at the end of the epilogue)
     if let Some(mc) = &moe_cx {

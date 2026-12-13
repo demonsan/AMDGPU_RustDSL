@@ -513,7 +513,7 @@ pub fn build(name: &str, cfg: A2aGemmCfg) -> Function {
             a_org: a_row_org, b_org, a_wave, b_wave, rsrc_a, rsrc_b, rsrc_sfa, rsrc_sfb,
             a_rd_x: Vec::new(), a_hi: a_bytes as i32, w4_shift: None, a_rd, b_rd, zero4,
             acc: Vec::new(), staged: None, rv: None, npre_done: 0, stamp: None, unit,
-            mx32: None, bs128: None, conv: None, pending: Default::default(), defer_stage: Default::default(), zb: None,
+            mx32: None, bs128: None, conv: None, pending: Default::default(), defer_stage: Default::default(), shuf_prefetched: Default::default(), zb: None,
             odd_by: std::cell::Cell::new(0), tail_shifted: std::cell::Cell::new(false), sc_dma: None,
         };
         let mut pipe = Pipeline::new(Cadence::RegStaged, kb_v, k_v, 128, Ext::ka(36));

@@ -143,9 +143,11 @@ pub struct Body {
     pub zb: Option<ValueId>,
     /// `Elem::Fp8Bs`: the block products of the tile waiting for their scaled accumulation (`bs_fma`)
     pub pending: std::cell::RefCell<Vec<(VarId, ValueId, VarId, VarId)>>,
-    /// `Elem::Fp4`: deferred `(key0, slot)` from `stage()` interleaved in 4-DMA m0-groups across `compute_tile`'s 128 MFMAs
-    /// (prevents 16-DMA burst TA FIFO overflow!)
+    /// `Elem::Fp4`: deferred `(key0, slot)` from `stage()` interleaved across `compute_tile`'s 128 MFMAs
     pub defer_stage: std::cell::RefCell<Option<(I32, SlotIdx)>>,
+    /// Shuffled `Mx32` scales prefetched in even tile `BB3` (`slot == 0`) for pair `(t+2, t+3)`, retired for free
+    /// by odd tile `BB4`'s top `wait_vm(0)`, and installed at the end of `BB4` with ZERO extra `vmcnt` waits!
+    pub shuf_prefetched: std::cell::RefCell<Option<(Vec<ValueId>, Vec<ValueId>)>>,
     /// register-staged tile: initial values (tile 0) and the loop variables: B fragments, A fragments, A scales, B scale
     pub staged: Option<(Vec<ValueId>, Vec<ValueId>, Vec<ValueId>, Vec<ValueId>)>,
     pub rv: Option<(Vec<VarId>, Vec<VarId>, Vec<VarId>, Vec<VarId>)>,
@@ -280,11 +282,7 @@ impl Body {
             return b.bitcast_i32(v);
         }
         match &self.mx32 {
-            Some(mx) if mx.shuf.is_some() => {
-                let s = mx.shuf.as_ref().unwrap().borrow().expect("shift of the last scale load");
-                let w = b.bitcast_i32(v);
-                b.bind_i32(ev(w).lshr(ev(s)))
-            }
+            Some(mx) if mx.shuf.is_some() => b.bitcast_i32(v),
             Some(mx) => {
                 let lo = b.frag2_lane(v, 0);
                 let hi = b.frag2_lane(v, 1);
@@ -358,7 +356,29 @@ impl Body {
             let _ = me.a_s.at(&t.next).off_v(b);
             let _ = me.b_s.at(&t.next).off_v(b);
         }
+        // Shuffled scales (Fp4): issue the 16 dword scale loads for pair `(t+2, t+3)` before `tile_stage` in EVEN tile `BB3` (slot == 0)
+        // so they have the full 128 MFMAs of BB3 to hide HBM latency, `BB4`'s top `wait_vm(0)` retires them for free,
+        // and `BB4` installs them after `tile_stage` with ZERO `vmcnt(15..0)` waits!
+        let is_shuf = me.mx32.as_ref().is_some_and(|m| m.shuf.is_some());
+        let slot_id = Self::slot_of(t);
+        if is_shuf && t.staged && slot_id == 0 {
+            let pref = me.load_scales(b, ox(t.it) + 2, &t.next);
+            *me.shuf_prefetched.borrow_mut() = Some(pref);
+        }
         me.tile_stage(b, t, phase, roles).emit(b);
+        if is_shuf && t.staged && slot_id == 1 {
+            if let Some((sa, sb)) = me.shuf_prefetched.borrow_mut().take() {
+                let (_, _, sav, sbv) = me.rv.clone().expect("state bound");
+                for (i, v) in sa.iter().enumerate() {
+                    let w = me.scale_word(b, *v);
+                    b.set_var(sav[i], w);
+                }
+                for (j, v) in sb.iter().enumerate() {
+                    let w = me.scale_word(b, *v);
+                    b.set_var(sbv[j], w);
+                }
+            }
+        }
     }
     /// Stage `mma.blockscale_tile`: the MMAs of the register tile; when `t.staged`, each fragment is reloaded from tile t+1 right after its last
     /// use (first half of the B fragments with every A fragment, then the B halves are reloaded; second half, after which every A fragment is
@@ -373,10 +393,13 @@ impl Body {
             let next = t.staged.then(|| (self.a_rd.at(b, &self.a_s.at(&t.next)), self.b_rd.at(b, &self.b_s.at(&t.next))));
             // mixed precision: the other A images of t + 1
             let next_hi: Vec<amdgpu_tile::LdsSlotPart> = if t.staged { self.a_rd_x.iter().map(|p| p.at(b, &self.a_s.at(&t.next))).collect() } else { Vec::new() };
-            // the scales of t+1 are read FIRST (before the fragment reloads queue up behind them) and installed at the end (partial lgkm waits)
-            // shuffled scales: t + 1 odd shares t's pair dword (already installed): no load
-            let same_pair = self.mx32.as_ref().is_some_and(|m| m.shuf.is_some()) && Self::slot_of(t) == 0;
-            let early = (t.staged && !same_pair).then(|| self.load_scales(b, ox(t.it) + 1, &t.next));
+            let is_shuf = self.mx32.as_ref().is_some_and(|m| m.shuf.is_some());
+            let slot_id = Self::slot_of(t);
+            let early = if is_shuf && t.staged && (slot_id == 0 || slot_id == 1) {
+                None
+            } else {
+                t.staged.then(|| self.load_scales(b, ox(t.it) + 1, &t.next))
+            };
             ((next, next_hi), early)
         });
         let (next, next_hi) = next;
