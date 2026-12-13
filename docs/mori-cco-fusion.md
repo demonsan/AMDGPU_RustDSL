@@ -2,7 +2,7 @@
 
 本文档总结 `AMDGPU_RustDSL` 在 MI355X（`gfx950` / CDNA4）上原生支持节点内通算融合（`GEMM + All-to-All` 与 `All-to-All + GEMM`）的**完整使用方法**与 **Profile 驱动的性能优化方法论**。
 
-核心设计原则：**零改动 Mori 上游源码、零 LLVM CodeGen 依赖、零 FlyDSL 依赖**，全部 47 个设备内核（38 个 SDMA + 9 个 CU xGMI P2P 直推）通过 `amdc gpu-verify --strict` 形式化验证（0 error, 0 unproven）。在大 M 形态（P=8 Llama-3.1-70B / 405B、P=4 MiniMax-M3）上 **13 / 13** 全面超越 Mori FlyDSL；在无 SDMA（`MORI_ENABLE_SDMA=0`）与小/中 M 序列并行（SP，`M = 64..2048`）形态上，原生 CU xGMI P2P 零拷贝直推比 SDMA 再提速 **1.05×–1.73×**。
+核心设计原则：**零改动 Mori 上游源码、零 LLVM CodeGen 依赖、零 FlyDSL 依赖**，全部 52 个设备内核（38 个节点内 SDMA + 9 个节点内 CU xGMI P2P 直推 + 5 个跨节点 RDMA）通过 `amdc gpu-verify --strict` 形式化验证（0 error, 0 unproven）。在大 M 形态（P=8 Llama-3.1-70B / 405B、P=4 6144/9216 形态）上 **13 / 13** 全面超越 Mori FlyDSL；在无 SDMA（`MORI_ENABLE_SDMA=0`）与小/中 M 序列并行（SP，`M = 64..2048`）形态上，原生 CU xGMI P2P 零拷贝直推比 SDMA 再提速 **1.05×–1.73×**；跨节点 GPUDirect RDMA 已在 2 节点 × 8 卡（16× MI355X）8 轨 AMD Pollara AINIC（`ionic_0..ionic_7`）集群上完成全链路真机验证。
 
 ---
 
@@ -24,13 +24,13 @@ Device (RustDSL -> 原生 gfx950 ISA)
   │    Op::RemotePtr (计入 Ledger::remote_view)、VGPR PtrLo/PtrHi/PtrCat、
   │    gfx950 s_sleep / ExecFromMask (含 EXEC 边界常量 VGPR 缓存失效)、
   │    带 cpol!=0 的全局读 DCE 保护与 sched/order.rs 保序
-  ├─ L2 Mori CCO 设备原语库 (crates/amdgpu-stage/src/mori_cco.rs)
-  │    MoriCcoAbi、Window::lsa_ptr、SdmaCtx::{load_queue, put, put_loaded,
-  │    put_chunks_sole_producer, quiet_queue, signal_slot, remote_signal_slot}、
-  │    CU xGMI P2P 原语 (cu_copy_b128、cu_release_signal_u32、cu_acquire_signal_u32、
-  │    cu_all_to_all_barrier)、wrap-safe spin_reach_u32、WAR credit、per-peer spin-lock
+  ├─ L2 Mori CCO 设备原语库 (crates/amdgpu-stage/src/{mori_cco.rs, mori_rdma.rs})
+  │    MoriCcoAbi、Window::lsa_ptr、SdmaCtx、CU xGMI P2P 原语 (cu_copy_b128、
+  │    cu_release_signal_u32、cu_acquire_signal_u32、cu_all_to_all_barrier)、
+  │    跨节点 RDMA 原语 (MoriRdmaAbi、IbgdaWin、ProxyCtx KIWI LL8 环、IonicEndpoint IBGDA)
   └─ 内核族 (crates/amdgpu-kernels/src/comm/)
        ├─ phases.rs      : 6 个单 block 控制/回退 phase 内核
+       ├─ rdma_ops.rs    : 5 个跨节点 RDMA 内核 (ccoProxy Put+Signal / Hybrid Barrier / Hier-A2A + Ionic IBGDA)
        ├─ gemm_a2a.rs    : 4-wave FP8 PTPC GEMM+A2A (SDMA, 256x256 / 128x256)
        ├─ gemm_a2a_8w.rs : 8-wave 半 tile 乒乓 GEMM+A2A (SDMA, 405B 高 K 形态)
        ├─ gemm_a2a_cu.rs : 4-wave 零拷贝 epilogue push16 GEMM+A2A (CU xGMI P2P, 64x128/128x256/256x256)
@@ -207,7 +207,7 @@ with Communicator.init(world, rank, UniqueId.from_bytes(uid[0]), per_rank_vmm=(4
 
 ## 4. 8× MI355X 实测性能（5 轮 CUDA Graph 中位数，13 / 13 全胜）
 
-测试环境：Crusoe `crsuse2-m2m-v3-046`（8× MI355X / `gfx950`），`python/tests/bench_mori_fused.py --rounds 5`，所有结果与精确 FP32 参考对比 `relL2 = 1.65e-3 .. 1.71e-3`（含回放后清零再校验及 5× 连续全新随机输入防陈旧数据压力测试）。
+测试环境：单节点 8× MI355X（`gfx950`），`python/tests/bench_mori_fused.py --rounds 5`，所有结果与精确 FP32 参考对比 `relL2 = 1.65e-3 .. 1.71e-3`（含回放后清零再校验及 5× 连续全新随机输入防陈旧数据压力测试）。
 
 ### 4.1 `GEMM + A2A`（FP8 PTPC，7 / 7 超越）
 
@@ -239,7 +239,7 @@ with Communicator.init(world, rank, UniqueId.from_bytes(uid[0]), per_rank_vmm=(4
 - **`a2a_gemm_cu`（专用 XCD 均衡 Push CTA + 单 `seg == 1` acquire）**：`(P - 1) * chunks` 个专用 Push CTA 使用 4× 展开 `global_load_dwordx4 ... nt` + `global_store_dwordx4 ... sc0 sc1` 直推对端 `recv[rank]` 并按 W4-C1 顺序（`buffer_wbl2 sc0 sc1` → `signal_store_u32`）写对端 per-`(chunk, src)` u32 信号；GEMM CTA 在 `t = 0` 立即计算本地 `seg == 0`，随后在 `seg = 1..P-1` 边界自旋等待信号，且**仅在 `seg == 1` 执行一次 `buffer_inv sc0 sc1`**（一次性失效 `epoch - 1` 残留的 `recv` 缓存行，彻底避免 `seg = 2..P-1` 重复失效把共享 B 权重踢出 L2；8 卡 `M=256/512` 实测分别节省 `-15.4 µs` 与 `-31.2 µs`）。
 - **单波 CU 留白选 tile**：`GEMM+A2A` 在 `M <= 512` 且 `(M/64)*(N/128) <= 256` 时选用 `64×128`，超出则切 `128×256` 减半 B 访存；`A2A+GEMM` 为并发 Push CTA 预留 CU 余量（`<= 128` GEMM CTA 才选 `64×128`，否则切 `128×256` 避免溢出第二波）。
 
-实测数据（Crusoe 046，5 轮 CUDA Graph 中位数，含 `MORI_ENABLE_SDMA=0` 纯 CU 验证与 10× 连续随机刷新压测，`rel <= 0.0051` 全部 `OK`）：
+实测数据（8× MI355X 节点，5 轮 CUDA Graph 中位数，含 `MORI_ENABLE_SDMA=0` 纯 CU 验证与 10× 连续随机刷新压测，`rel <= 0.0051` 全部 `OK`）：
 
 | 算子 | 形状 (`M×N×K`) | 4× CU (`MORI_ENABLE_SDMA=0/1`) | 4× SDMA | 4× `SDMA/CU` | 8× CU | 8× SDMA | 8× `SDMA/CU` |
 |---|---|---:|---:|---:|---:|---:|---:|
@@ -296,4 +296,51 @@ MORI_ENABLE_SDMA=1 MORI_SOCKET_IFNAME=lo \
 HIP_VISIBLE_DEVICES=0,1,2,3 MORI_ENABLE_SDMA=1 MORI_SOCKET_IFNAME=lo \
   python3 -m torch.distributed.run --standalone --nproc_per_node=4 \
   python/tests/bench_mori_fused.py --rounds 5
+```
+
+---
+
+## 6. 跨节点 RDMA 通信扩展（`mori_rdma.rs` / `rdma_ops.rs` / `mori_rdma.py`）
+
+为支持多节点 MI355X 集群（覆盖 **Rail-Only** 与 **Full-Mesh** 两种网络拓扑），在 `crates/amdgpu-stage/src/mori_rdma.rs` 与 `crates/amdgpu-kernels/src/comm/rdma_ops.rs` 中原生实现了 Mori CCO scale-out 的两套跨节点设备传输：
+
+1. **`ProxyCtx`（`ccoProxy` KIWI SPSC LL8 GPU→Host-Proxy RDMA）**：
+   - 数据面全程 **GPUDirect RDMA 零拷贝**（对称 GPU HBM 窗口通过 `ibv_reg_dmabuf_mr` 注册），控制面通过主机内存 RC QP 驱动，**无需 `amd-peermem` 或 dmabuf CQ 环**，可直接运行于 8 轨 AMD Pollara AINIC（`ionic_0..ionic_7`）及主流 RoCEv2 集群。
+   - 原生发射 64B LL8 环行（`4× global_store_dwordx4 ... sc0 sc1`）支持 `put`（1 行）、`put_signal`（2 行，同 QP 融合 RDMA Write + `WindowSignalSet`/`WindowSignalAdd`）、`signal`、`put_value` 与 `flush`（`atomic_add_u64` ticket + `flushDone` 等待）。
+2. **`IonicEndpoint`（`ccoGda` Direct GPU-to-NIC Pensando Ionic IBGDA）**：
+   - 原生发射 64B 大端 `ionic_v1_wqe`（`IONIC_V2_OP_RDMA_WRITE=0x21`、`RDMA_READ=0x02`、`ATOMIC_FA=0x05`，末 dword `fence_system_release` + `sc0 sc1` 发布 `COLOR`/`SIG` 标志）、64-bit 门铃写与 `IONIC_CCQE` / 环形 `ionic_v1_cqe` 完成轮询。
+
+### 6.1 2 节点 RoCEv2 网络拓扑探查结果（Node A ↔ Node B）
+
+遵循 `ROCm/mori` `cluster-network-topology` 方法论（同次分配正对照 + IP/RDMA 双层分离判定）：
+- **网卡配置**：每节点 8× 400 Gb/s AMD Pollara AINIC（`ionic_0..ionic_7`，IPv6 ULA RoCEv2，global GID index 1）。因测试节点间一侧 netdev MTU=1500、另一侧 MTU=9000，QP 协商使用 `MORI_IB_PATH_MTU=1024`。
+- **IPv6 层 8×8 矩阵**：**64 / 64 `OK`**（全互联路由）。
+- **RDMA 层判定（`ib_write_bw -x 1 -m 1024`）**：
+  - **同号网卡（Same-Rail `ionic_i ↔ ionic_i`）**：**8 / 8 全部 `OK`**（`64.61 – 71.25 Gb/s` 单 QP 实测带宽）。
+  - **跨号网卡（Cross-Rail `ionic_0 ↔ ionic_1`）**：`status 12 (RETRY_EXC_ERR)` → 典型 **IP Full-Mesh、RDMA Rail-Only** 拓扑。
+
+### 6.2 2 节点 × 8 卡（16× MI355X）真机实测结果（`python/tests/test_mori_rdma_2node.py`）
+
+全部 5 个跨节点 RDMA 内核通过 `amdc gpu-verify --strict`（**0 error, 0 unproven**），`verify_mori_rdma_abi()` 校验 **37 / 37** 个结构体字段精确一致。在 2 节点 × 8 卡（16× MI355X，8 轨 Pollara `ionic_0..ionic_7`）上全部通过 5× 连续随机刷新逐字节零误差校验（`bad=0`）：
+
+| 测试项 | 规模 | 实测延迟 | 单轨单向 RDMA 带宽 | 8 轨聚合单向 / 双向带宽 |
+|---|---|---:|---:|---:|
+| P2P 双向同轨 RDMA `Put+Signal` | `4 KiB` | **16.63 µs** | 1.97 Gb/s | 15.8 / 31.5 Gb/s |
+| P2P 双向同轨 RDMA `Put+Signal` | `64 KiB` | **23.19 µs** | 22.61 Gb/s | 180.9 / 361.8 Gb/s |
+| P2P 双向同轨 RDMA `Put+Signal` | `1 MiB` | **138.32 µs** | 60.64 Gb/s | 485.2 / 970.3 Gb/s |
+| P2P 双向同轨 RDMA `Put+Signal` | `16 MiB` | **1992.15 µs** | **67.37 Gb/s** | **539.0 / 1078.0 Gb/s**（~96% 线速） |
+| 16-GPU 两阶段混合全局屏障（CUDA Graph） | 16 GPUs | **21.43 µs** | — | — |
+| 16-GPU 单核分级 All-to-All (`hier_a2a`, Graph) | `slab=4 KiB` (`32 KiB`/轨) | **29.77 µs** | 8.80 Gb/s | 2.20 GB/s/GPU algbw |
+| 16-GPU 单核分级 All-to-All (`hier_a2a`, Graph) | `slab=256 KiB` (`2 MiB`/轨) | **289.66 µs** | 57.92 Gb/s | 14.48 GB/s/GPU algbw |
+| 16-GPU 单核分级 All-to-All (`hier_a2a`, Graph) | `slab=2 MiB` (`16 MiB`/轨, `512 MiB` 集群总交换) | **2122.25 µs** | **63.24 Gb/s** | **15.81 GB/s/GPU algbw**（~94% 线速） |
+
+> **两阶段零拷贝设计要点**：`mori_rdma_proxy_hier_a2a` 在 Stage 1 通过节点内 xGMI `cu_copy_b128` 将发往远端同轨对端的 8 份分片直接聚拢至连续的 `stage[rnode][0..7]`，Stage 2 由每张卡的 Pollara AINIC 一次连续 `put_signal` 直写对端 `recv[my_node*8 ..]`，**彻底消除 Stage 3 二次搬运**，同时天然兼容 Rail-Only 与 Full-Mesh 拓扑。
+
+```bash
+# 2 节点 x 8 卡跨节点 RDMA 校验与基准 (Node 0 & Node 1 分别执行)
+GLOO_SOCKET_IFNAME=ens3 MORI_SOCKET_IFNAME=ens3 MORI_IB_GID_INDEX=1 \
+MORI_IB_PATH_MTU=1024 MORI_ENABLE_DMABUF_REG=1 \
+  torchrun --nnodes=2 --nproc_per_node=8 --node_rank=<0|1> \
+  --master_addr=<NODE0_IP> --master_port=29735 \
+  python/tests/test_mori_rdma_2node.py
 ```

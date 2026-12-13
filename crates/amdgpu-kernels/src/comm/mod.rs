@@ -7,11 +7,13 @@ pub mod gemm_a2a;
 pub mod gemm_a2a_8w;
 pub mod gemm_a2a_cu;
 pub mod phases;
+pub mod rdma_ops;
 
 use amdgpu_dsl::Function;
 
 pub fn by_name(name: &str) -> Option<Function> {
     phases::by_name(name)
+        .or_else(|| rdma_ops::by_name(name))
         .or_else(|| gemm_a2a_cu::by_name(name))
         .or_else(|| gemm_a2a_8w::by_name(name))
         .or_else(|| gemm_a2a::by_name(name))

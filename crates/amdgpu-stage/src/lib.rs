@@ -22,6 +22,7 @@ pub mod g1250_moe;
 pub mod g1250_rows;
 pub mod gemm;
 pub mod mori_cco;
+pub mod mori_rdma;
 pub mod pipeline;
 pub mod stage;
 pub mod templates;
