@@ -1,6 +1,6 @@
 //! GEMM MMA helpers: the scaled / unscaled MFMA blocks on loop-carried operands and the deferred block-scale updates.
 
-use amdgpu_dsl::{FnBuilder, Op, Opnd, ValueId, VarId};
+use amdgpu_dsl::{FnBuilder, Opnd, ValueId, VarId};
 use amdgpu_tile::ev;
 use amdgpu_tile::mma::TiledMma;
 use super::formats::Elem;
@@ -162,18 +162,15 @@ pub fn mma_blocks(b: &mut FnBuilder, mma: &TiledMma, elem: Elem, unit: Option<Va
     Vec::new()
 }
 
-/// The deferred block-scale updates: acc += t (sa sb) lane by lane.
+/// The deferred block-scale updates: acc += t (sa sb) using packed `v_pk_fma_f32` (2x f32/inst) with cached `(sa, sb)` scale pairs.
 pub fn bs_fma(b: &mut FnBuilder, pending: &[(VarId, ValueId, VarId, VarId)]) {
+    let mut scales: std::collections::HashMap<(VarId, VarId), ValueId> = std::collections::HashMap::new();
     for &(acc, t, sa, sb) in pending {
-        let (fa, fb) = (b.bitcast_f32(Opnd::Var(sa)), b.bitcast_f32(Opnd::Var(sb)));
-        let s = b.mul_f32(fa, fb);
-        for r in 0..4u8 {
-            let tl = b.frag4_lane(t, r);
-            let tl = b.bitcast_f32(tl);
-            let al = b.frag4_lane(Opnd::Var(acc), r);
-            let al = b.bitcast_f32(al);
-            let f = b.let_(Op::FmaF32(Opnd::Val(tl), Opnd::Val(s), Opnd::Val(al)));
-            b.var_set_lane(acc, r, f);
-        }
+        let s2 = *scales.entry((sa, sb)).or_insert_with(|| {
+            let (fa, fb) = (b.bitcast_f32(Opnd::Var(sa)), b.bitcast_f32(Opnd::Var(sb)));
+            let s = b.mul_f32(fa, fb);
+            b.frag2_dup(s)
+        });
+        b.var_pk_fma(acc, 0, t, s2);
     }
 }

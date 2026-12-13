@@ -56,9 +56,14 @@ pub fn dispatched_names() -> BTreeSet<String> {
     for b in [1u64, 64] {
         for h in [16u64, 128] {
             for ctx in [2048u64, u64::MAX] {
-                let (hp, _) = mla_config(b, h, ctx);
-                for p in [1, 16] {
-                    n.insert(format!("mla_decode_bf16_{}p{p}", if hp { "hp_" } else { "" }));
+                let (form, _) = amdgpu_graph::dispatch::mla_plan(b, h, ctx);
+                for p in [1, 16, 64] {
+                    let prefix = match form {
+                        "dv4" => "dv4_",
+                        "hp" => "hp_",
+                        _ => "",
+                    };
+                    n.insert(format!("mla_decode_bf16_{prefix}p{p}"));
                 }
             }
         }
@@ -90,7 +95,7 @@ pub fn dispatched_names() -> BTreeSet<String> {
             n.insert(format!("gemm_splitk_reduce_s{s}"));
         }
     }
-    for k in ["gemm_a16w16_bf16", "gemm_a16w16_bf16_128", "gemm_a8w8_rowcol_fp8", "gemm_a8w8_rowcol_fp8_128", "gemm_a4w4_mxfp4", "gemm_a16w4_mxfp4", "gemm_a8w4_mxfp_128"] {
+    for k in ["gemm_a16w16_bf16", "gemm_a16w16_bf16_128", "gemm_a8w8_rowcol_fp8", "gemm_a8w8_rowcol_fp8_128", "gemm_a8w8_i8_32_splitk_lc", "gemm_a8w8_rowcol_fp8_32_splitk_lc", "gemm_a8w8_blockscale_32_splitk_lc", "gemm_a4w4_mxfp4", "gemm_a16w4_mxfp4", "gemm_a8w4_mxfp_128"] {
         n.insert(k.into());
     }
     n

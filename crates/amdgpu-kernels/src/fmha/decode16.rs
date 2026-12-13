@@ -92,7 +92,8 @@ fn pa_decode16_gen(name: &str, page: i32, kt: i32, kvm: u8, mtp: bool, fused: bo
     #[allow(non_snake_case)]
     let LKT = kt.trailing_zeros() as i32;
     #[allow(non_snake_case)]
-    let NKB = (kt / 16) as usize;    let mut b = FnBuilder::new(name, 256);
+    let NKB = (kt / 16) as usize;
+    let mut b = FnBuilder::new(name, 256);
     b.compile_profile(CompileProfile::Gemm);
     for (n, i) in [("ptr_po", 0u32), ("ptr_q", 1), ("ptr_k", 2), ("ptr_v", 3), ("ptr_bt", 4), ("ptr_cl", 5), ("ptr_plse", 12)] {
         b.arg(n, DType::Ptr, 16 * i, 8);
@@ -239,13 +240,14 @@ fn pa_decode16_gen(name: &str, page: i32, kt: i32, kvm: u8, mtp: bool, fused: bo
 
 
     // ---- Q^T fragments (B operand of 16x16x32: lane = head column, k = d 32 c + 8 g + 0..7) ----
+    let direct_k_pipe = !fp8 && !blocked && !mtp && page == 16 && KT == 32;
     let q_vo = b.bind_i32((ev(qrow) * ev(hq) + ev(head)) * ROW + (ev(grp) << 4));
     let c0 = b.c_i32(0);
     let qf: Vec<ValueId> = (0..4).map(|c| b.buffer_load_b128(r_q, q_vo, c0, (64 * c) as u32)).collect();
 
-    // ---- private LDS: per wave K (16 KB) + V (16 KB), as decode.rs ----
+    // ---- private LDS: per wave K (8 KB) + V (8 KB) = 16 KB/wave = 64 KB/CTA (2 CTAs/CU = 8 waves/CU) ----
     let mut lds = LdsPlan::new();
-    // K and V in separate private regions (their DMAs complete separately: QK waits for K only)
+    // K and V in separate private regions (their DMAs complete separately: QK overlaps with DMA V(t), PV overlaps with DMA K(t+1)!)
     let kreg = lds.private("K", (KT * krow) as i64, 4, &[]);
     let vreg = lds.private("V", (KT * ROW) as i64, 4, &[]);
     // fp8: the staged fp8 V rows (converted into the bf16 V tile)
@@ -258,7 +260,7 @@ fn pa_decode16_gen(name: &str, page: i32, kt: i32, kvm: u8, mtp: bool, fused: bo
     // last-arriver: the broadcast ticket (thread 0's old counter value)
     let tk = lastc.then(|| lds.tile("TK", 16, amdgpu_tile::Layout::Linear));
     lds.commit(&mut b);
-    // fused: this wave's slice of EPI (O at 8 KB w + 512 col + 4 d, LSE at 32 KB + 64 w + 4 col)
+    // fused: this wave's slice of EPI (O at 8 KB w + 512 col + 4 d, LSE at 32 KB + 8 KB w + 4 col)
     let epi_o = fused.then(|| b.bind_i32((ev(wv) << 13) + (ev(j) << 9) + (ev(grp) << 4)));
     let epi_l = fused.then(|| b.bind_i32((ev(wv) << 13) + (ev(j) << 2) + EPI_L));
     let me = kreg.mine(wv);
@@ -324,6 +326,241 @@ fn pa_decode16_gen(name: &str, page: i32, kt: i32, kvm: u8, mtp: bool, fused: bo
     };
     let any = b.bind_cond(ev(ntile).gt(0));
     b.begin_if(Opnd::Val(any));
+    let (m_v, l_v, ov, zf) = if direct_k_pipe {
+        // ---- Fast path (bf16 page=16 KT=32|64): Ping-Pong K/V Software Pipeline with SMEM `bt` (ZERO `vmcnt(0)` in loop!) ----
+        // `DMA V(t)` overlaps with `QK(t) + softmax(t)`; `DMA K(t+1)` overlaps with `PV(t)`!
+        // `KT=32`: 64 KB/CTA (`wait_vm(8)`, 2 CTAs/CU); `KT=64`: 128 KB/CTA (`wait_vm(16)` = 16 KB/wave in flight + 50% less softmax!).
+        let np: usize = NKB; // 2 pages (KT=32) or 4 pages (KT=64)
+        let n_dma: u8 = (4 * np) as u8;
+        let k_voffs: Vec<ValueId> = (0..4i32)
+            .map(|i| {
+                let kk = b.bind_i32(kk_of(i));
+                b.bind_i32(ev(kk) * ev(hkrow) + ev(hk) * ROW + ((ev(l16) ^ (ev(kk) & 15)) << 4))
+            })
+            .collect();
+        let v_voffs: Vec<ValueId> = (0..4i32)
+            .map(|i| {
+                let kk = b.bind_i32(kk_of(i));
+                b.bind_i32(ev(kk) * ev(hkrow) + ev(hk) * ROW + ((ev(l16) ^ ((ev(kk) & 7) << 1)) << 4))
+            })
+            .collect();
+        let k_m0s: Vec<ValueId> = (0..(4 * np) as i32).map(|i| b.bind_i32(mbase.clone() + (i << 10))).collect();
+        let v_m0s: Vec<ValueId> = (0..(4 * np) as i32).map(|i| b.bind_i32(vbase0.clone() + (i << 10))).collect();
+        let k_rbase = b.bind_i32(mbase.clone());
+        let kr_abs: Vec<ValueId> = (0..4usize).map(|c| b.bind_i32(ev(kr[c]) + ev(k_rbase))).collect();
+        let v_rbase = b.bind_i32(vbase0.clone() + ev(vr));
+        let r0m = b.bind_i32(((ev(grp) << 2) + ev(l16).lshr(2)) & 7);
+        let vgran: Vec<ValueId> = (0..8i32)
+            .map(|db| { let g = b.bind_i32((ev(r0m) ^ db) << 5); b.bind_i32(ev(v_rbase) + ev(g)) })
+            .collect();
+
+        let page_cap = b.bind_i32(((ev(k_hi) - 1).max(0).lshr(4)).min(ev(maxp) - 1).max(0));
+        let pg_cap = b.bind_i32((ev(npages) - 1).max(0));
+        let bt_row_ptr = b.ptr_add(p_bt, bt_so);
+        let issue_bt_pages = |b: &mut FnBuilder, page_base: amdgpu_dsl::I32| -> Vec<ValueId> {
+            (0..np as i32)
+                .map(|blk| {
+                    let pidx = b.bind_i32((page_base.clone() + blk).min(ev(page_cap)).max(0));
+                    let off = b.bind_i32(ev(pidx) << 2);
+                    let ptr = b.ptr_add(bt_row_ptr, off);
+                    b.let_(Op::LoadScalar { base: Opnd::Val(ptr), byte_off: 0 })
+                })
+                .collect()
+        };
+        let resolve_pg_so = |b: &mut FnBuilder, pg_u: ValueId| -> ValueId {
+            let pg_i = b.bitcast_i32(pg_u);
+            let pg = b.bind_i32(ev(pg_i).max(0).min(ev(pg_cap)));
+            let so = b.bind_i32(ev(pg) * ev(pgstride));
+            b.read_first_lane(so)
+        };
+
+        // Prologue: retire `qf[0..3]` ONCE before the loop (`wait_vm(0)`) so `waits.rs` NEVER emits `vmcnt(3..0)` inside the loop!
+        b.wait_vm(0);
+        let p_lo = b.bind_i32(ev(k_lo).lshr(4));
+        let pv0 = issue_bt_pages(&mut b, ev(p_lo));
+        let so0: Vec<ValueId> = pv0.iter().map(|&p| resolve_pg_so(&mut b, p)).collect();
+        me.write(&mut b, Opnd::I32(0), |b| {
+            for blk in 0..np {
+                for i in 0..4usize {
+                    b.buffer_load_lds_b128(r_k, k_voffs[i], so0[blk], k_m0s[blk * 4 + i], 0);
+                }
+            }
+        });
+
+        let mut p_inits: Vec<(DType, Opnd)> = vec![
+            (DType::I32, Opnd::I32(0)),
+            (DType::F32, Opnd::Val(m_init)),
+            (DType::F32, Opnd::Val(l_init)),
+        ];
+        p_inits.extend(so0.iter().map(|&s| (DType::I32, Opnd::Val(s))));
+        p_inits.extend((0..8 + np).map(|_| (DType::Frag4, Opnd::Val(zero4)))); // ov[0..8] + sv_[0..np]
+        let p_vars = b.begin_loop(&p_inits);
+        let (it, m_v, l_v) = (p_vars[0], p_vars[1], p_vars[2]);
+        let v_so: Vec<VarId> = p_vars[3..3 + np].to_vec();
+        let ov: Vec<VarId> = p_vars[3 + np..11 + np].to_vec();
+        let sv_: Vec<VarId> = p_vars[11 + np..11 + 2 * np].to_vec();
+        let itx = amdgpu_dsl::varx(it);
+        let zf = b.c_f32(0.0);
+
+        // Step 1: issue `DMA V(it)` (`4*np` DMAs into `vreg`) -> `wait_vm(4*np)` retires `K(it)` while ALL `V(it)` DMAs stay in flight!
+        let key_t = { let v = b.bind_i32(ev(k_lo) + (itx.clone() << LKT)); b.read_first_lane(v) };
+        let so_c: Vec<ValueId> = v_so.iter().map(|&vs| b.add_i32(Opnd::Var(vs), 0i32)).collect();
+        mev.write(&mut b, Opnd::Var(it), |b| {
+            for blk in 0..np {
+                for i in 0..4usize {
+                    b.buffer_load_lds_b128(r_v, v_voffs[i], so_c[blk], v_m0s[blk * 4 + i], 0);
+                }
+            }
+        });
+        b.wait_vm(n_dma);
+
+        // Step 2: `QK(it)` (overlapped with `DMA V(it)`!) + `softmax(it)` + SMEM `bt(it+1)`
+        let mut units = amdgpu_dsl::units::Units::new();
+        units.capture(&mut b, "decode16.qk", |b| {
+            me.read_back(b, Opnd::Var(it), |b| {
+                if np == 2 {
+                    let kfs: Vec<ValueId> = (0..4usize)
+                        .flat_map(|c| (0..2i32).map(move |blk| (c, blk)))
+                        .map(|(c, blk)| {
+                            let a = if blk == 0 { kr_abs[c] } else { b.bind_i32(ev(kr_abs[c]) + 16 * ROW) };
+                            b.load_lds_b128(a)
+                        })
+                        .collect();
+                    for c in 0..4usize {
+                        for blk in 0..2usize {
+                            b.var_mfma(sv_[blk], kind, kfs[c * 2 + blk], qf[c], c == 0);
+                        }
+                    }
+                } else {
+                    // KT=64 (np=4): preload per d-chunk (4 ds_read_b128 -> 4 MFMA) to stay well under 128 VGPRs while keeping partial lgkmcnt!
+                    for c in 0..4usize {
+                        let kfs: Vec<ValueId> = (0..np as i32)
+                            .map(|blk| {
+                                let a = if blk == 0 { kr_abs[c] } else { b.bind_i32(ev(kr_abs[c]) + blk * 16 * ROW) };
+                                b.load_lds_b128(a)
+                            })
+                            .collect();
+                        for blk in 0..np {
+                            b.var_mfma(sv_[blk], kind, kfs[blk], qf[c], c == 0);
+                        }
+                    }
+                }
+            });
+        });
+        let (_, (p, pvn)) = units.capture(&mut b, "decode16.softmax", |b| {
+            let pvn = issue_bt_pages(b, ev(p_lo) + (itx.clone() << 1) + 2);
+            let key0 = b.bind_i32(ev(key_t) + (ev(grp) << 2));
+            let part = b.bind_cond((ev(key_t) + KT).gt(ev(kmax)));
+            b.begin_if(Opnd::Val(part));
+            for blk in 0..np {
+                for r in 0..4u8 {
+                    let x = b.frag4_lane(Opnd::Var(sv_[blk]), r);
+                    let x = b.bitcast_f32(x);
+                    let keep = b.bind_cond((ev(key0) + (16 * blk as i32 + r as i32)).lt(ev(kmax)));
+                    let y = b.let_(Op::Select { ty: DType::F32, cond: Opnd::Val(keep), a: Opnd::Val(x), b: Opnd::Val(neg_inf) });
+                    b.var_set_lane(sv_[blk], r, y);
+                }
+            }
+            b.end_if();
+            let mut s: Vec<ValueId> = Vec::with_capacity(4 * np);
+            for blk in 0..np {
+                for r in 0..4u8 {
+                    let x = b.frag4_lane(Opnd::Var(sv_[blk]), r);
+                    s.push(b.bitcast_f32(x));
+                }
+            }
+            let mut mx = s[0];
+            for pair in s[1..].chunks(2) {
+                mx = if pair.len() == 2 { b.max3_f32(mx, pair[0], pair[1]) } else { b.max_f32(mx, pair[0]) };
+            }
+            let mt = group4(b, mx, true);
+            let mt = b.mul_f32(mt, csc);
+            let thr = b.c_f32(8.0);
+            let mlim = b.add_f32(Opnd::Var(m_v), thr);
+            let grow = b.cmp_lt_f32(mlim, mt);
+            let grow = b.any_lane(grow);
+            b.begin_if(Opnd::Val(grow));
+            {
+                let mn = b.max_f32(Opnd::Var(m_v), mt);
+                let dm = b.sub_f32(Opnd::Var(m_v), mn);
+                let alpha = b.exp2_f32(dm);
+                for v in &ov {
+                    for r in 0..4u8 {
+                        let x = b.frag4_lane(Opnd::Var(*v), r);
+                        let x = b.bitcast_f32(x);
+                        let y = b.mul_f32(x, alpha);
+                        b.var_set_lane(*v, r, y);
+                    }
+                }
+                let l2 = b.mul_f32(Opnd::Var(l_v), alpha);
+                b.set_var(l_v, l2);
+                b.set_var(m_v, mn);
+            }
+            b.end_if();
+            let nm = b.sub_f32(zf, Opnd::Var(m_v));
+            let p: Vec<ValueId> = s
+                .iter()
+                .map(|x| {
+                    let t = b.let_(Op::FmaF32(Opnd::Val(*x), Opnd::Val(csc), Opnd::Val(nm)));
+                    b.exp2_f32(t)
+                })
+                .collect();
+            let mut ps = p[0];
+            for x in &p[1..] {
+                ps = b.add_f32(ps, *x);
+            }
+            let l_new = b.add_f32(Opnd::Var(l_v), ps);
+            b.set_var(l_v, l_new);
+            (p, pvn)
+        });
+        amdgpu_stage::weave::Weaver::new(units).plan_label("decode16.qk_sm").seq().emit(&mut b);
+
+        // Step 3: `kreg` is done + `bt(it+1)` SMEM is done (`wait_lds(0)`) -> pure SALU resolve `son`
+        // -> IMMEDIATELY issue `DMA K(it+1)` (`4*np` DMAs) -> `wait_vm(4*np)` retires `V(it)` while ALL `K(it+1)` DMAs stay in flight!
+        b.wait_lds(0);
+        let it1 = b.bind_i32(itx.clone() + 1);
+        let son: Vec<ValueId> = pvn.iter().map(|&p| resolve_pg_so(&mut b, p)).collect();
+        me.write(&mut b, Opnd::Val(it1), |b| {
+            for blk in 0..np {
+                for i in 0..4usize {
+                    b.buffer_load_lds_b128(r_k, k_voffs[i], son[blk], k_m0s[blk * 4 + i], 0);
+                }
+            }
+        });
+        b.wait_vm(n_dma);
+
+        // Step 4: `PV(it)` (reads `V(it)` from `vreg`, overlapped with `DMA K(it+1)`!)
+        mev.read_back(&mut b, Opnd::Var(it), |b| {
+            for t in 0..np / 2 {
+                let w: Vec<ValueId> = [(2 * t, 0usize), (2 * t, 2), (2 * t + 1, 0), (2 * t + 1, 2)]
+                    .iter()
+                    .map(|&(blk, r)| b.cvt_pk_bf16_f32(p[4 * blk + r], p[4 * blk + r + 1]))
+                    .collect();
+                let pf = b.pack4(w[0], w[1], w[2], w[3]);
+                let vfs: Vec<ValueId> = (0..8usize)
+                    .map(|db| {
+                        let a0 = if t == 0 { vgran[db] } else { b.bind_i32(ev(vgran[db]) + (32 * t as i32) * ROW) };
+                        let a1 = b.bind_i32(ev(a0) + 16 * ROW);
+                        b.load_lds_tr_b16x2(a0, a1)
+                    })
+                    .collect();
+                for db in 0..8usize {
+                    b.var_mfma(ov[db], kind, vfs[db], pf, false);
+                }
+            }
+        });
+        b.wait_lds(0);
+
+        for blk in 0..np {
+            b.set_var(v_so[blk], son[blk]);
+        }
+        b.set_var(it, it1);
+        let done = b.bind_cond(ev(it1).ge(ev(ntile)));
+        b.break_if(done);
+        b.end_loop();
+        b.wait_vm(0);
+        (m_v, l_v, ov, zf)
+    } else {
     let vars = b.begin_loop(&inits);
     let (it, m_v, l_v) = (vars[0], vars[1], vars[2]);
     let ov: Vec<VarId> = vars[3..11].to_vec();
@@ -667,6 +904,8 @@ fn pa_decode16_gen(name: &str, page: i32, kt: i32, kvm: u8, mtp: bool, fused: bo
     let done = b.bind_cond(ev(it1).ge(ev(ntile)));
     b.break_if(done);
     b.end_loop();
+    (m_v, l_v, ov, zf)
+    };
     // ---- the split's partial: O / l (fp32, 4 consecutive d per lane and block) and LSE ----
     let lv = l_v_val(&mut b, l_v);
     let l_tot = group4(&mut b, lv, false);
@@ -921,9 +1160,10 @@ fn pa_decode16_gen(name: &str, page: i32, kt: i32, kvm: u8, mtp: bool, fused: bo
         b.buffer_store_b128(r_o, o_vo, c0, 0, f4);
     }
     let mut f = b.finish();
-    if lastc {
-        // W6 (docs/w6-laggards.md §6): the list scheduler with reordering on the last-arriver form (the split shapes: +1.6 .. +3.9 %); the fused
-        // form stays unscheduled (-0.4 .. -1.6 %)
+    if direct_k_pipe {
+        // Keep forward-order `ds_read`s for partial `lgkmcnt` overlap with MFMAs (disables `ldshoist` reversal)
+        f.sched_opts = Some(if lastc { "hoist=0 reorder".to_string() } else { "hoist=0".to_string() });
+    } else if lastc {
         f.sched_opts = Some("reorder".to_string());
     }
     f

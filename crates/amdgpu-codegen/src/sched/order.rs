@@ -21,8 +21,11 @@ fn fence_then(f: Fence, x: &Effects, alu_across: bool) -> bool {
     match f {
         Fence::SetPrio => true,
         Fence::Barrier | Fence::Nop => !alu_across || x.mem.is_some(),
-        // An explicit wait only constrains what was issued before it.
-        Fence::WaitLgkm(_) | Fence::WaitVm(_) | Fence::WaitBoth(..) => false,
+        // An explicit `wait_vm(N)` retires `buffer_load ... lds` DMAs (wave-private LDS regions have no `s_barrier`),
+        // so subsequent LDS accesses (`ds_read` / `ds_write`) must never be hoisted above `wait_vm`.
+        // Similarly, `wait_lgkm(N)` retires prior `ds_read`s before a subsequent LDS write (`ds_write`) reuses the slot.
+        Fence::WaitVm(_) | Fence::WaitBoth(..) => matches!(&x.mem, Some(m) if m.space == Space::Lds),
+        Fence::WaitLgkm(_) => matches!(&x.mem, Some(m) if m.space == Space::Lds && m.write),
         Fence::None => false,
     }
 }

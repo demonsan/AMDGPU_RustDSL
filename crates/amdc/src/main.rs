@@ -565,10 +565,12 @@ fn main() -> ExitCode {
                         _ => { usage(); ExitCode::from(2) }
                     }
                 }                (Some("mla"), Some(b), Some(h), _) => {
-                    // amdc dispatch mla <B> <H> [--ctx C]: (head-parallel form?, splits) of the MLA decode; C = the largest context (the block table's capacity); omitted = unknown
+                    // amdc dispatch mla <B> <H> [--ctx C]: (form = dv4|hp|pw, hp?, splits) of the MLA decode; C = largest context (omitted = unknown)
                     let ctx = args.windows(2).find(|w| w[0] == "--ctx").and_then(|w| w[1].parse::<u64>().ok()).unwrap_or(u64::MAX);
-                    let (hp, s) = amdgpu_graph::dispatch::mla_config(b, h, ctx);
-                    println!("{{\"hp\":{hp},\"splits\":{s}}}");
+                    let (form, s) = amdgpu_graph::dispatch::mla_plan(b, h, ctx);
+                    let hp = form == "hp";
+                    let dv4 = form == "dv4";
+                    println!("{{\"form\":\"{form}\",\"hp\":{hp},\"dv4\":{dv4},\"splits\":{s}}}");
                     ExitCode::SUCCESS
                 }
                 (Some("bwd_causal"), _, _, _) => {

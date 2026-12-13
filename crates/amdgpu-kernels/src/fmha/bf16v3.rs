@@ -404,7 +404,9 @@ pub fn fmha_fwd_bf16_v3_d(name: &str, causal: bool, split: bool, dqk: i32) -> Fu
     let pair = dqk == 192 && !split && !name.contains("_np");
     // `_q128`: the 128-row / 64-key-tile form (mid-size causal grids, `dispatch`)
     let small = name.ends_with("_q128");
-    fmha_fwd_bf16_v3_o(name, causal, split, dqk, V3Opts { fresh2: pair, pair192: pair, small, pv_early: false, single: false })
+    // Enable region-limited reorder on hd128 causal paired form (`m_phase` + `kv_stage` reordered, `rewait`: +2.1% at 8192^2, +1.7% at 2048^2!)
+    let region_reorder = causal && dqk == 128 && !split && !small;
+    fmha_fwd_bf16_v3_o(name, causal, split, dqk, V3Opts { fresh2: pair, pair192: pair, small, kt64: false, pv_early: false, single: false, no_pair: false, region_reorder })
 }
 
 /// Build options of `fmha_fwd_bf16_v3_d` (A/B variants).
@@ -416,10 +418,16 @@ pub struct V3Opts {
     pub pair192: bool,
     /// 128 query rows (two groups of 2 waves) x 64-key tiles: 64 KB (hd192 80 KB) of LDS, two workgroups per CU
     pub small: bool,
+    /// 256 query rows (two groups of 4 waves) x 64-key tiles: 64 KB (hd192 96 KB) LDS, ~180 VGPRs, half causal/mask/prologue overhead!
+    pub kt64: bool,
     /// PV(t) in the softmax phase as one Free phase with the exps (`Body::pv_early`)
     pub pv_early: bool,
     /// one group of 8 waves (`Cadence::OneWindow`, 64-key tiles, 3-slot rings): softmax(t) + {exp(t), QK(t + 1), PV(t)} per window (`Body::window`)
     pub single: bool,
+    /// disable causal q-tile pairing (1 pass instead of 2)
+    pub no_pair: bool,
+    /// force region-limited reorder on m_phase + kv_stage
+    pub region_reorder: bool,
 }
 
 /// `fmha_fwd_bf16_v3_d` with build options.
@@ -431,22 +439,13 @@ pub fn fmha_fwd_bf16_v3_o(name: &str, causal: bool, split: bool, dqk: i32, opts:
     // geometry: 256 query rows (two groups of 4 waves) x 128-key tiles, or (`opts.small`) 128 rows (two groups of 2 waves) x 64-key tiles:
     // half the LDS (two workgroups per CU) and twice the q tiles, for grids that leave CUs idle
     // (`opts.single`: 256 rows, all 8 waves one group (they stage K and V together), 64-key tiles in 3-slot rings)
-    let (qr, kt, wpg) = if opts.small { (128i32, 64i32, 2i32) } else if opts.single { (QR, 64, 8) } else { (QR, KT, 4) };
+    let (qr, kt, wpg) = if opts.small { (128i32, 64i32, 2i32) } else if opts.single { (QR, 64, 8) } else if opts.kt64 { (QR, 64, 4) } else { (QR, KT, 4) };
     let (qr_lg, kt_lg) = (qr.trailing_zeros() as i32, kt.trailing_zeros() as i32);
     let nthreads = if opts.single { 512 } else { 2 * wpg * 64 };
     let mut b = FnBuilder::new(name, nthreads as u32);
-    // the `_vs128` policy (full reordering list scheduler) + ldsink / wsink / ldahead32: measured +6.6 % / +7.7 % / +6.7 % (8192², 2048², 1024²)
-    // over the Gemm profile
-    // (causal, also the causal key-split form: the Gemm profile measured faster (955 vs 915 TF/s at 8192², 350 vs 328 _ks S=2 at 4096²);
-    // the non-causal _ks form gains on Vs128: 660 vs 618 TF/s at 4096² S=1 - its earlier HW fault was the in-flight WAW backend bug, fixed)
-    // (hd192 causal: the Gemm profile runs out of VGPRs - Vs128 for every hd192 form)
-    let vs_policy = !causal || dqk == 192;
+    let vs_policy = !causal || dqk == 192 || opts.kt64 || opts.region_reorder;
     b.compile_profile(if vs_policy { CompileProfile::Vs128 } else { CompileProfile::Gemm });
-    // hd192 (not the paired causal form, not the key split): the whole-kernel reordering list scheduler runs out of VGPRs (peak 277 > 256: three 16-dword accumulators live over the loop; the shipped
-    // code was the unscheduled fallback). Region-limited scheduling instead: waits recomputed everywhere (`rewait`), the list scheduler only on the K / V DMA issue and the matrix phase (the softmax phase, the
-    // pressure peak, keeps its emission order): causal q128 B1 H16 2048^2 64.7 -> 56.4 us (-13 %), B2 H32 4096^2 625 -> 590; non-causal B1 H16 2048^2 73.1 -> 71.7, B2 H32 4096^2 684 -> 672
-    // (the whole-kernel `rewait` alone is 7 % slower: the gain is the region reorder)
-    let hd192_regions = dqk == 192 && !split && !(causal && opts.pair192);   // (`pair192` is set for the non-causal form too; only the causal one pairs)
+    let hd192_regions = opts.region_reorder || (dqk == 192 && !split && !(causal && opts.pair192));
     if hd192_regions {
         b.declare_region("m_phase", false, "reorder");
         b.declare_region("kv_stage", false, "reorder");
@@ -488,7 +487,7 @@ pub fn fmha_fwd_bf16_v3_o(name: &str, causal: bool, split: bool, dqk: i32, opts:
     b.ka_is(416, sq.clone() * hh.clone() * rowb.clone());
     b.ka_is(464, sq.clone() * Ext::c(4));
     // causal: the vendor's pairing (two q tiles per CTA); hd192 causal runs one q tile per CTA (the second pass's registers do not fit)
-    let pair = causal && (!hd192 || opts.pair192);
+    let pair = causal && !opts.no_pair && (!hd192 || opts.pair192);
     b.grid_is(0, if pair { sq.clone().ceil_div(qr as i64).ceil_div(2) } else { sq.clone().ceil_div(qr as i64) });
     b.grid_is(1, hh.clone());
     if split {

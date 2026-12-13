@@ -20,9 +20,10 @@ def mla_decode(q, kv_cache, block_table, context_lens, out, *, scale=None, strea
         raise ValueError("mla_decode: q / kv_cache rows of 576 (512 + 64)")
     # the largest context the block table can address picks the form (short context at a small batch: head-parallel)
     plan = dispatch("mla", B, H, "--ctx", rbt.shape[1] * P)
-    hp, S = bool(plan["hp"]), int(plan["splits"])
-    name = f"mla_decode_bf16_{'hp_' if hp else ''}p{P}"
-    parts = S if hp else 4 * S
+    dv4, hp, S = bool(plan.get("dv4", False)), bool(plan["hp"]), int(plan["splits"])
+    tag = "dv4_" if dv4 else ("hp_" if hp else "")
+    name = f"mla_decode_bf16_{tag}p{P}"
+    parts = S if (hp or dv4) else 4 * S
     po, pl = B * H * parts * 512 * 4, B * H * parts * 4
     wpo, wpl = _Raw(_workspace("mla_po", po), po), _Raw(_workspace("mla_plse", pl), pl)
     sc = float(scale) if scale is not None else 1.0 / math.sqrt(576)

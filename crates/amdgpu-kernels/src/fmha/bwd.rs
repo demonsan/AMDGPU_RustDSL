@@ -64,7 +64,8 @@ fn args(b: &mut FnBuilder) -> Args {
     Args { p, scale: b.let_(Op::KernargF32 { offset: 144 }), sq: ki(b, 10), sk: ki(b, 11), hq: ki(b, 12), hkn: ki(b, 13) }
 }
 
-/// Dot[b, h, q] = sum_d dO[b, q, h, d] O[b, q, h, d]. Grid (ceil(SQ / 256), H, B), one row per thread.
+/// Dot[b, h, q] = sum_d dO[b, q, h, d] O[b, q, h, d]. Grid (ceil(SQ / 256), H, B), 256 threads = 32 groups of 8 threads,
+/// 8 consecutive threads read one contiguous 256-byte row (100% coalesced, 2 x b128 per thread) and reduce via 3 bpermute XOR hops.
 pub fn fmha_bwd_dot(name: &str) -> Function {
     let mut b = FnBuilder::new(name, 256);
     b.compile_profile(CompileProfile::Gemm);
@@ -75,36 +76,62 @@ pub fn fmha_bwd_dot(name: &str) -> Function {
     let a = args(&mut b);
     let (qt, h, bat) = (b.let_(Op::WorkgroupIdX), b.let_(Op::WorkgroupIdY), b.let_(Op::WorkgroupIdZ));
     let tid = b.let_(Op::WorkitemId);
-    let row = b.bind_i32((ev(qt) << 8) + ev(tid));
-    let live = b.bind_cond(ev(row).lt(ev(a.sq)));
-    let rc = b.bind_i32(ev(row).min(ev(a.sq) - 1));
+    let lane = b.bind_i32(ev(tid) & 63);
+    let grp = b.bind_i32(ev(tid).lshr(3)); // 0..31 (32 row-groups per CTA)
+    let l8 = b.bind_i32(ev(tid) & 7);      // 0..7 (8 threads per 256B row: 32B/thread = 2 x b128)
+    let is_l0 = b.bind_cond(ev(l8).lt(1));
     let nrow = { let v = b.bind_i32((ev(bat) + 1) * ev(a.sq) * ev(a.hq) * ROW); b.read_first_lane(v) };
     let (r_do, r_o) = (b.buffer_desc_dyn(a.p[3], nrow), b.buffer_desc_dyn(a.p[9], nrow));
-    let vo = b.bind_i32(((ev(bat) * ev(a.sq) + ev(rc)) * ev(a.hq) + ev(h)) * ROW);
-    let c0 = b.c_i32(0);
-    let mut acc = b.c_f32(0.0);
-    for c in 0..(ROW / 16) {
-        let x = b.buffer_load_b128(r_do, vo, c0, (16 * c) as u32);
-        let y = b.buffer_load_b128(r_o, vo, c0, (16 * c) as u32);
-        for w in 0..4u8 {
-            let (xw, yw) = (b.frag4_lane(x, w), b.frag4_lane(y, w));
-            for hi in [false, true] {
-                let f = |b: &mut FnBuilder, v: ValueId| {
-                    let u = b.bitcast_i32(v);
-                    let s = if hi { b.bind_i32(ev(u) & (0xffff_0000u32 as i32)) } else { b.bind_i32(ev(u) << 16) };
-                    b.bitcast_f32(s)
-                };
-                let (xf, yf) = (f(&mut b, xw), f(&mut b, yw));
-                acc = b.let_(Op::FmaF32(Opnd::Val(xf), Opnd::Val(yf), Opnd::Val(acc)));
-            }
-        }
-    }
     let nl = { let v = b.bind_i32((ev(bat) + 1) * ev(a.hq) * ev(a.sq) << 2); b.read_first_lane(v) };
     let r_dot = b.buffer_desc_dyn(a.p[5], nl);
+    let c0 = b.c_i32(0);
     let big = b.c_i32(0x7fff_fff0);
-    let lo = b.bind_i32(((ev(bat) * ev(a.hq) + ev(h)) * ev(a.sq) + ev(row)) << 2);
-    let lo = b.let_(Op::Select { ty: DType::I32, cond: Opnd::Val(live), a: Opnd::Val(lo), b: Opnd::Val(big) });
-    b.buffer_store_f32(r_dot, lo, c0, 0, acc);
+    let bp_addrs: [ValueId; 3] = [
+        b.bind_i32((ev(lane) ^ 1) << 2),
+        b.bind_i32((ev(lane) ^ 2) << 2),
+        b.bind_i32((ev(lane) ^ 4) << 2),
+    ];
+    let col_off = b.bind_i32(ev(l8) << 4); // 16B per lane -> 8 lanes cover 128B (chunk 0) and +128B (chunk 1)
+    let base_row = b.bind_i32((ev(qt) << 8) + ev(grp));
+    let batch_q_off = { let v = b.bind_i32(ev(bat) * ev(a.sq)); b.read_first_lane(v) };
+    let dot_bh_off = { let v = b.bind_i32((ev(bat) * ev(a.hq) + ev(h)) * ev(a.sq)); b.read_first_lane(v) };
+    // 8 rows per group (stride 32 rows): pre-issue loads for 2 rows at a time to hide HBM latency
+    for pass in 0..8i32 {
+        let row = b.bind_i32(ev(base_row) + 32 * pass);
+        let live = b.bind_cond(ev(row).lt(ev(a.sq)));
+        let rc = b.bind_i32(ev(row).min(ev(a.sq) - 1));
+        let vo = b.bind_i32(((ev(batch_q_off) + ev(rc)) * ev(a.hq) + ev(h)) * ROW + ev(col_off));
+        let x0 = b.buffer_load_b128(r_do, vo, c0, 0);
+        let y0 = b.buffer_load_b128(r_o, vo, c0, 0);
+        let x1 = b.buffer_load_b128(r_do, vo, c0, 128);
+        let y1 = b.buffer_load_b128(r_o, vo, c0, 128);
+        let mut acc = b.c_f32(0.0);
+        for (x, y) in [(x0, y0), (x1, y1)] {
+            for w in 0..4u8 {
+                let (xw, yw) = (b.frag4_lane(x, w), b.frag4_lane(y, w));
+                for hi in [false, true] {
+                    let f = |b: &mut FnBuilder, v: ValueId| {
+                        let u = b.bitcast_i32(v);
+                        let s = if hi { b.bind_i32(ev(u) & (0xffff_0000u32 as i32)) } else { b.bind_i32(ev(u) << 16) };
+                        b.bitcast_f32(s)
+                    };
+                    let (xf, yf) = (f(&mut b, xw), f(&mut b, yw));
+                    acc = b.let_(Op::FmaF32(Opnd::Val(xf), Opnd::Val(yf), Opnd::Val(acc)));
+                }
+            }
+        }
+        // 8-lane XOR butterfly reduction (zero LDS!)
+        for &ba in &bp_addrs {
+            let ai = b.bitcast_i32(acc);
+            let peer = b.bpermute(ba, ai);
+            let pf = b.bitcast_f32(peer);
+            acc = b.add_f32(acc, pf);
+        }
+        let lo_raw = b.bind_i32((ev(dot_bh_off) + ev(row)) << 2);
+        let lo_l = b.let_(Op::Select { ty: DType::I32, cond: Opnd::Val(live), a: Opnd::Val(lo_raw), b: Opnd::Val(big) });
+        let lo = b.let_(Op::Select { ty: DType::I32, cond: Opnd::Val(is_l0), a: Opnd::Val(lo_l), b: Opnd::Val(big) });
+        b.buffer_store_f32(r_dot, lo, c0, 0, acc);
+    }
     b.finish()
 }
 
@@ -368,6 +395,7 @@ pub fn fmha_bwd_dkdv(name: &str, causal: bool) -> Function {
     let (r_k, r_v) = (b.buffer_desc_dyn(a.p[1], kbytes), b.buffer_desc_dyn(a.p[2], kbytes));
     let (r_dk, r_dv) = (b.buffer_desc_dyn(a.p[7], dkbytes), b.buffer_desc_dyn(a.p[8], dkbytes));
     // K / V fragments (B operands: lane = key, k = d 16 c + 8 h)
+    // K and V fragments stay in VGPRs (64 VGPRs; zero extra VMEM in loop!).
     let k_vo = b.bind_i32(((ev(bat) * ev(a.sk) + ev(key_c)) * ev(a.hkn) + ev(hkv)) * ROW + (ev(half) << 4));
     let kf: Vec<ValueId> = (0..8).map(|c| b.buffer_load_b128(r_k, k_vo, c0, (32 * c) as u32)).collect();
     let vf: Vec<ValueId> = (0..8).map(|c| b.buffer_load_b128(r_v, k_vo, c0, (32 * c) as u32)).collect();
@@ -411,7 +439,6 @@ pub fn fmha_bwd_dkdv(name: &str, causal: bool) -> Function {
             });
         }
     };
-    // read offsets: Q / dO rows as A (row l % 32, chunk (2 c + h) ^ (l % 16)); Q^T / dO^T by tr_b16 (row 8 r + 4 h + s / 4, dims 32 e + ..)
     let rr: Vec<ValueId> = (0..8).map(|c| b.bind_i32(lane.j() * ROW + (((ev(half) + 2 * c) ^ (lane.lane() & 15)) << 4))).collect();
     let tr: Vec<Vec<ValueId>> = (0..4)
         .map(|e| {
@@ -445,7 +472,9 @@ pub fn fmha_bwd_dkdv(name: &str, causal: bool) -> Function {
     let o_vo = b.let_(Op::Select { ty: DType::I32, cond: Opnd::Val(live), a: Opnd::Val(o_vo), b: Opnd::Val(big) });
 
     let mut inits: Vec<(DType, Opnd)> = vec![(DType::I32, Opnd::I32(0))];
-    inits.extend((0..12).map(|_| (DType::Frag16, Opnd::Val(zero16))));
+    // Reuse a SINGLE pair of 32x32 scratch accumulators `tmp_vars[0..2]` for S (Phase 1) then dP (Phase 2),
+    // keeping total VGPR + AGPR <= 256 so `fmha_bwd_dkdv` runs at 2 CTAs/CU = 8 waves/CU (2x occupancy)!
+    inits.extend((0..10).map(|_| (DType::Frag16, Opnd::Val(zero16))));
     let any = b.bind_cond(ev(npair).gt(0));
     b.begin_if(Opnd::Val(any));
     stage(&mut b, qt0, 0, Opnd::I32(0));
@@ -453,8 +482,7 @@ pub fn fmha_bwd_dkdv(name: &str, causal: bool) -> Function {
     let it = vars[0];
     let dkv: Vec<VarId> = vars[1..5].to_vec();
     let dvv: Vec<VarId> = vars[5..9].to_vec();
-    let s_vars: Vec<VarId> = vars[9..11].to_vec();
-    let dp_vars: Vec<VarId> = vars[11..13].to_vec();
+    let tmp_vars: Vec<VarId> = vars[9..11].to_vec();
     for v in dkv.iter().chain(dvv.iter()) {
         b.pin_agpr(*v);
     }
@@ -464,34 +492,26 @@ pub fn fmha_bwd_dkdv(name: &str, causal: bool) -> Function {
         let qbase = qs.base as i32 + slot * KT * ROW;
         let dbase = ds_.base as i32 + slot * KT * ROW;
         let (qsl, dsl) = (qs.at(&SlotIdx::new(slot, Opnd::Var(it))), ds_.at(&SlotIdx::new(slot, Opnd::Var(it))));
-        // S = Q K^T, dP = dO V^T (2 blocks of 32 queries; C lane = key, values = queries 32 sb + 8 (r / 4) + 4 h + r % 4)
-        // S and dP interleaved: 4 independent accumulator chains (c outer)
-        b.weave_region_begin("dkdv_sdp_mma");
+        let ldb = b.bind_i32((lane.wave() << 9) + (ev(half) << 4) + (lds_ld.base as i32 + slot * 4 * 2 * KT * 4));
+        let ldsl = lds_ld.at(&SlotIdx::new(slot, Opnd::Var(it)));
+
+        // ---- Phase 1: S = Q K^T -> mask -> P (bf16 packed `p[0..16]`) -> dV += dO^T P ----
+        b.weave_region_begin("dkdv_s_mma");
         for c in 0..8usize {
             qsl.read(b, |b| {
                 for sb in 0..2usize {
                     let ad = b.bind_i32(ev(rr[c]) + qbase + sb as i32 * 32 * ROW);
                     let x = b.load_lds_b128(ad);
-                    b.var_mfma(s_vars[sb], kind, x, kf[c], c == 0);
-                }
-            });
-            dsl.read(b, |b| {
-                for sb in 0..2usize {
-                    let ad = b.bind_i32(ev(rr[c]) + dbase + sb as i32 * 32 * ROW);
-                    let x = b.load_lds_b128(ad);
-                    b.var_mfma(dp_vars[sb], kind, x, vf[c], c == 0);
+                    b.var_mfma(tmp_vars[sb], kind, x, kf[c], c == 0);
                 }
             });
         }
         b.weave_region_end();
-        // P = exp2(csc S - lse2[q]) (masked 0), dS = P (dP - Dot[q]); the per-query LSE / Dot: 4 consecutive queries per load
-        b.weave_region_begin("dkdv_softmax_pack");
+
+        b.weave_region_begin("dkdv_p_pack");
         let q0 = b.bind_i32(ev(tile) * KT + (ev(half) << 2));
-        // the lane's visible query offsets relative to q0: [dlo, qhi) (causal: key <= q + SK - SQ; all: q < SQ)
         let qhi = b.bind_i32(ev(a.sq) - ev(q0));
         let dlo = b.bind_i32(ev(key) - ev(qoff) - ev(q0));
-        // the masks only on the tiles that need them (uniform branch): the tail tile (queries past SQ) and, causal, the tiles below the wave's
-        // diagonal; masked S = -inf in place (P = 0, dS = 0), the other tiles carry no per-element compare / select
         let tail = b.bind_i32((ev(tile) * KT + (KT - 1)).ge(ev(a.sq)).select_i32(1, 0));
         let diag = if causal { b.bind_i32((ev(tile) * KT).lt(ev(kmax_w) - ev(qoff)).select_i32(1, 0)) } else { b.bind_i32(amdgpu_dsl::I32::c(0)) };
         let partial = b.bind_cond((ev(tail) + ev(diag)).gt(0));
@@ -499,7 +519,7 @@ pub fn fmha_bwd_dkdv(name: &str, causal: bool) -> Function {
         for sb in 0..2usize {
             for r in 0..16u8 {
                 let cst = 32 * sb as i32 + 8 * (r as i32 / 4) + (r as i32 % 4);
-                let s = b.frag16_lane(Opnd::Var(s_vars[sb]), r);
+                let s = b.frag16_lane(Opnd::Var(tmp_vars[sb]), r);
                 let s = b.bitcast_f32(s);
                 let in_q = b.bind_cond(amdgpu_dsl::I32::c(cst).lt(ev(qhi)));
                 let y = b.let_(Op::Select { ty: DType::F32, cond: Opnd::Val(in_q), a: Opnd::Val(s), b: Opnd::Val(neg_inf) });
@@ -509,76 +529,103 @@ pub fn fmha_bwd_dkdv(name: &str, causal: bool) -> Function {
                 } else {
                     y
                 };
-                b.var_set_lane(s_vars[sb], r, y);
+                b.var_set_lane(tmp_vars[sb], r, y);
             }
         }
         b.end_if();
-        // the LSE / Dot of the lane's queries from this wave's staged copy (16-byte LDS reads: queries 32 sb + 8 g + 4 h .. + 3)
-        let ld_rd: Vec<(ValueId, ValueId)> = {
-            let ldb = b.bind_i32((lane.wave() << 9) + (ev(half) << 4) + (lds_ld.base as i32 + slot * 4 * 2 * KT * 4));
-            lds_ld.at(&SlotIdx::new(slot, Opnd::Var(it))).read(b, |b| {
-                (0..8i32)
-                    .map(|i| {
-                        let (sb, g) = (i / 4, i % 4);
-                        let a0 = b.bind_i32(ev(ldb) + (32 * sb + 8 * g) * 4);
-                        let a1 = b.bind_i32(ev(ldb) + KT * 4 + (32 * sb + 8 * g) * 4);
-                        (b.load_lds_b128(a0), b.load_lds_b128(a1))
-                    })
-                    .collect()
-            })
-        };
-        // P / dS packed to bf16 pairs as soon as a group of 4 values is done (word 8 sb + 2 g + u / 2): fewer live registers
         let mut p: Vec<ValueId> = Vec::with_capacity(16);
-        let mut dsv: Vec<ValueId> = Vec::with_capacity(16);
-        for sb in 0..2usize {
-            for g in 0..4usize {
-                let mut pg: Vec<ValueId> = Vec::with_capacity(4);
-                let mut dg: Vec<ValueId> = Vec::with_capacity(4);
-                let qq = b.bind_i32(ev(q0) + (32 * sb + 8 * g) as i32);
-                // the 4 consecutive queries of this value group (4-aligned; queries past SQ read 0 or the next head's: masked anyway)
-                let (lv, dv) = ld_rd[4 * sb + g];
-                for u in 0..4usize {
-                    let r = (4 * g + u) as u8;
-                    let qv = b.bind_i32(ev(qq) + u as i32);
-                    let lse = { let x = b.frag4_lane(lv, u as u8); b.bitcast_f32(x) };
-                    let dot = { let x = b.frag4_lane(dv, u as u8); b.bitcast_f32(x) };
-                    let s = b.frag16_lane(Opnd::Var(s_vars[sb]), r);
-                    let s = b.bitcast_f32(s);
-                    // P = exp2(csc S - log2(e) lse): one mul + one fma per value (the masks were applied to S above)
-                    let nlse2 = b.mul_f32(lse, nl2e);
-                    let x = b.let_(Op::FmaF32(Opnd::Val(s), Opnd::Val(csc), Opnd::Val(nlse2)));
-                    let pv = b.exp2_f32(x);
-                    let _ = qv;
-                    let dp = b.frag16_lane(Opnd::Var(dp_vars[sb]), r);
-                    let dp = b.bitcast_f32(dp);
-                    let y = b.sub_f32(dp, dot);
-                    pg.push(pv);
-                    dg.push(b.mul_f32(pv, y));
-                }
-                for k in 0..2usize {
-                    p.push(b.cvt_pk_bf16_f32(pg[2 * k], pg[2 * k + 1]));
-                    dsv.push(b.cvt_pk_bf16_f32(dg[2 * k], dg[2 * k + 1]));
+        ldsl.read(b, |b| {
+            for sb in 0..2usize {
+                for g in 0..4usize {
+                    let a0 = b.bind_i32(ev(ldb) + ((32 * sb + 8 * g) * 4) as i32);
+                    let lv = b.load_lds_b128(a0);
+                    let mut pg: Vec<ValueId> = Vec::with_capacity(4);
+                    for u in 0..4usize {
+                        let r = (4 * g + u) as u8;
+                        let lse = { let x = b.frag4_lane(lv, u as u8); b.bitcast_f32(x) };
+                        let s = b.frag16_lane(Opnd::Var(tmp_vars[sb]), r);
+                        let s = b.bitcast_f32(s);
+                        let nlse2 = b.mul_f32(lse, nl2e);
+                        let x = b.let_(Op::FmaF32(Opnd::Val(s), Opnd::Val(csc), Opnd::Val(nlse2)));
+                        pg.push(b.exp2_f32(x));
+                    }
+                    p.push(b.cvt_pk_bf16_f32(pg[0], pg[1]));
+                    p.push(b.cvt_pk_bf16_f32(pg[2], pg[3]));
                 }
             }
-        }
+        });
         b.weave_region_end();
-        // dV^T += dO^T P, dK^T += Q^T dS: 4 steps of 16 queries x 4 blocks of 32 d (A by tr_b16 from the dO / Q tiles)
-        b.weave_region_begin("dkdv_dv_dk_mma");
-        for (sl, base, src, acc) in [(&dsl, dbase, &p, &dvv), (&qsl, qbase, &dsv, &dkv)] {
-            sl.read(b, |b| {
-                for t in 0..4usize {
-                    let (sb, tt) = (t / 2, t % 2);
-                    let w0 = 8 * sb + 4 * tt;
-                    let bf = b.frag4(src[w0], src[w0 + 1], src[w0 + 2], src[w0 + 3]);
-                    for e in 0..4usize {
-                        let a0 = b.bind_i32(ev(tr[e][0]) + base + (32 * sb as i32 + 16 * tt as i32) * ROW);
-                        let a1 = b.bind_i32(ev(tr[e][1]) + base + (32 * sb as i32 + 16 * tt as i32) * ROW);
-                        let af = b.load_lds_tr_b16x2(a0, a1);
-                        b.var_mfma(acc[e], kind, af, bf, false);
-                    }
+
+        b.weave_region_begin("dkdv_dv_mma");
+        dsl.read(b, |b| {
+            for t in 0..4usize {
+                let (sb, tt) = (t / 2, t % 2);
+                let w0 = 8 * sb + 4 * tt;
+                let bf = b.frag4(p[w0], p[w0 + 1], p[w0 + 2], p[w0 + 3]);
+                for e in 0..4usize {
+                    let a0 = b.bind_i32(ev(tr[e][0]) + dbase + (32 * sb as i32 + 16 * tt as i32) * ROW);
+                    let a1 = b.bind_i32(ev(tr[e][1]) + dbase + (32 * sb as i32 + 16 * tt as i32) * ROW);
+                    let af = b.load_lds_tr_b16x2(a0, a1);
+                    b.var_mfma(dvv[e], kind, af, bf, false);
+                }
+            }
+        });
+        b.weave_region_end();
+
+        // ---- Phase 2: dP = dO V^T (reusing `tmp_vars[0..2]`!) -> dS -> dK += Q^T dS ----
+        b.weave_region_begin("dkdv_dp_mma");
+        for c in 0..8usize {
+            dsl.read(b, |b| {
+                for sb in 0..2usize {
+                    let ad = b.bind_i32(ev(rr[c]) + dbase + sb as i32 * 32 * ROW);
+                    let x = b.load_lds_b128(ad);
+                    b.var_mfma(tmp_vars[sb], kind, x, vf[c], c == 0);
                 }
             });
         }
+        b.weave_region_end();
+
+        b.weave_region_begin("dkdv_ds_pack");
+        let mut dsv: Vec<ValueId> = Vec::with_capacity(16);
+        ldsl.read(b, |b| {
+            for sb in 0..2usize {
+                for g in 0..4usize {
+                    let a1 = b.bind_i32(ev(ldb) + KT * 4 + ((32 * sb + 8 * g) * 4) as i32);
+                    let dv = b.load_lds_b128(a1);
+                    let mut dg: Vec<ValueId> = Vec::with_capacity(4);
+                    for u in 0..4usize {
+                        let r = (4 * g + u) as u8;
+                        let dot = { let x = b.frag4_lane(dv, u as u8); b.bitcast_f32(x) };
+                        let dp = b.frag16_lane(Opnd::Var(tmp_vars[sb]), r);
+                        let dp = b.bitcast_f32(dp);
+                        let pw = p[8 * sb + 2 * g + (u / 2)];
+                        let pu = b.bitcast_i32(pw);
+                        let pbits = if u % 2 == 0 { b.bind_i32(ev(pu) << 16) } else { b.bind_i32(ev(pu) & (0xffff_0000u32 as i32)) };
+                        let pv = b.bitcast_f32(pbits);
+                        let y = b.sub_f32(dp, dot);
+                        dg.push(b.mul_f32(pv, y));
+                    }
+                    dsv.push(b.cvt_pk_bf16_f32(dg[0], dg[1]));
+                    dsv.push(b.cvt_pk_bf16_f32(dg[2], dg[3]));
+                }
+            }
+        });
+        b.weave_region_end();
+
+        b.weave_region_begin("dkdv_dk_mma");
+        qsl.read(b, |b| {
+            for t in 0..4usize {
+                let (sb, tt) = (t / 2, t % 2);
+                let w0 = 8 * sb + 4 * tt;
+                let bf = b.frag4(dsv[w0], dsv[w0 + 1], dsv[w0 + 2], dsv[w0 + 3]);
+                for e in 0..4usize {
+                    let a0 = b.bind_i32(ev(tr[e][0]) + qbase + (32 * sb as i32 + 16 * tt as i32) * ROW);
+                    let a1 = b.bind_i32(ev(tr[e][1]) + qbase + (32 * sb as i32 + 16 * tt as i32) * ROW);
+                    let af = b.load_lds_tr_b16x2(a0, a1);
+                    b.var_mfma(dkv[e], kind, af, bf, false);
+                }
+            }
+        });
         b.weave_region_end();
     });
     b.end_loop();
@@ -616,8 +663,7 @@ pub fn fmha_bwd_dkdv(name: &str, causal: bool) -> Function {
     b.end_if();
     }
     let mut f = b.finish();
-    // the Vs128 profile + ldsink / wsink / ldahead32 tokens: dkdv 585 -> 407 us at B1 H16 4096² (same run; Gemm profile + tokens alone 1065 vs 1072,
-    // Vs128 alone slower)
     f.sched_opts = Some("ldsink=1,wsink,ldahead32=1".to_string());
     f
 }
+

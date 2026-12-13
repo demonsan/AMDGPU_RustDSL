@@ -225,10 +225,11 @@ def mla():
     for (b, h, ctx) in [(1, 128, 8192), (8, 128, 4096), (32, 16, 2048), (4, 16, 16384), (1, 16, 2048), (4, 16, 4096), (16, 16, 1024), (1, 32, 2048), (4, 16, 8192), (64, 16, 4096), (2, 16, 3072), (8, 32, 4096), (12, 48, 2048), (128, 16, 4096)]:   # + the v9.2 B128 H16 row
         def build(side, b=b, h=h, ctx=ctx):
             p = side.dispatch('mla', b, h, '--ctx', ctx)
-            hp, s = p['hp'], p['splits']
+            dv4, hp, s = bool(p.get('dv4', False)), bool(p['hp']), p['splits']
             page = 64
-            k = f'mla_decode_bf16_{"hp_" if hp else ""}p{page}'
-            return Run([k, 'attn_combine_bf16_hd512', 'attn_combine_bf16_hd512_sm'], ['{host:mla_host}', '{co:%s}' % k, '{co:attn_combine_bf16_hd512}', str(b), str(h), str(ctx), str(page), str(s)], dict(MLAHP=1 if hp else 0))
+            tag = 'dv4_' if dv4 else ('hp_' if hp else '')
+            k = f'mla_decode_bf16_{tag}p{page}'
+            return Run([k, 'attn_combine_bf16_hd512', 'attn_combine_bf16_hd512_sm'], ['{host:mla_host}', '{co:%s}' % k, '{co:attn_combine_bf16_hd512}', str(b), str(h), str(ctx), str(page), str(s)], dict(MLAHP=1 if hp else 0, MLADV4=1 if dv4 else 0))
         vco = f'{HSA}/mla/mla_dec_stage1_bf16_a16w16_subQ16_mqa16.co'
         def vend(side, b=b, h=h, ctx=ctx, vco=vco):
             # the dispatch plan of the new commit gives S; the vendor kernel keeps NS = S (its H = 16 form)
@@ -292,7 +293,9 @@ GEMM_KINDS = [  # dispatch kind, host family of ours
 
 def _tile(kernel):
     """(tileM, tileN) of a GEMM kernel by its name (the grid of vendor_gemm_host is (N / tileN, M / tileM))."""
-    if kernel.endswith(('_64', '_64_splitk')):
+    if '_32_splitk' in kernel or kernel.endswith('_32'):
+        return 32, 128
+    if kernel.endswith(('_64', '_64_splitk', '_64_splitk_lc')):
         return 64, 128
     if kernel.endswith(('_128', '_128_splitk')) or kernel.startswith('gemm_a8w8_blockscale'):
         return 128, 128

@@ -58,9 +58,11 @@ fn make(family: &'static str, rule: &'static str, kernels: Vec<String>, splits: 
     Composition { family, kernels, splits, tile, rule, facts }
 }
 
-/// The CTA tile (rows, columns) of a GEMM kernel by its name: `_64*` 64 x 128, `_128*` and the block-scale base 128 x 128, else 256 x 256.
+/// The CTA tile (rows, columns) of a GEMM kernel by its name: `_32*` 32 x 128, `_64*` 64 x 128, `_128*` and the block-scale base 128 x 128, else 256 x 256.
 pub fn gemm_tile(kernel: &str) -> (u32, u32) {
-    if kernel.ends_with("_64") || kernel.ends_with("_64_splitk") {
+    if kernel.ends_with("_32") || kernel.ends_with("_32_splitk") || kernel.ends_with("_32_splitk_lc") {
+        (32, 128)
+    } else if kernel.ends_with("_64") || kernel.ends_with("_64_splitk") || kernel.ends_with("_64_splitk_lc") {
         (64, 128)
     } else if kernel.ends_with("_128") || kernel.ends_with("_128_splitk") || kernel.starts_with("gemm_a8w8_blockscale") {
         (128, 128)
@@ -362,8 +364,11 @@ mod tests {
     fn a_gemm_composition_names_the_kernels_the_tile_and_the_splits() {
         let c = gemm("fp8_blockscale", 64, 8192, 8192, 256).unwrap();
         assert_eq!(c.family, "gemm");
-        assert_eq!(c.tile, Some((64, 128)));
-        assert!(c.kernels[0].ends_with("_64_splitk") && c.kernels.len() == 2 && c.splits > 1, "{c:?}");
+        assert_eq!(c.tile, Some((32, 128)));
+        assert!(c.kernels[0].ends_with("_32_splitk_lc") && c.kernels.len() == 1 && c.splits > 1, "{c:?}");
+        let c2 = gemm("fp8_blockscale", 128, 4096, 8192, 256).unwrap();
+        assert_eq!(c2.tile, Some((64, 128)));
+        assert!(c2.kernels[0].ends_with("_64_splitk") && c2.kernels.len() == 2 && c2.splits > 1, "{c2:?}");
         assert!(gemm("nope", 1, 1, 1, 256).is_none());
     }
 

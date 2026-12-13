@@ -46,6 +46,8 @@ def tile_of_name(n):
 
 
 def our_tile(kernel):
+    if '_32_splitk' in kernel or kernel.endswith('_32'):
+        return 32, 128
     if kernel.endswith(('_64', '_64_splitk', '_64_splitk_lc')):
         return 64, 128
     if kernel.endswith(('_128', '_128_splitk')) or kernel.startswith('gemm_a8w8_blockscale'):

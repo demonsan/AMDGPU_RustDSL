@@ -143,6 +143,9 @@ pub struct Body {
     pub zb: Option<ValueId>,
     /// `Elem::Fp8Bs`: the block products of the tile waiting for their scaled accumulation (`bs_fma`)
     pub pending: std::cell::RefCell<Vec<(VarId, ValueId, VarId, VarId)>>,
+    /// `Elem::Fp4`: deferred `(key0, slot)` from `stage()` interleaved in 4-DMA m0-groups across `compute_tile`'s 128 MFMAs
+    /// (prevents 16-DMA burst TA FIFO overflow!)
+    pub defer_stage: std::cell::RefCell<Option<(I32, SlotIdx)>>,
     /// register-staged tile: initial values (tile 0) and the loop variables: B fragments, A fragments, A scales, B scale
     pub staged: Option<(Vec<ValueId>, Vec<ValueId>, Vec<ValueId>, Vec<ValueId>)>,
     pub rv: Option<(Vec<VarId>, Vec<VarId>, Vec<VarId>, Vec<VarId>)>,
@@ -377,11 +380,58 @@ impl Body {
             ((next, next_hi), early)
         });
         let (next, next_hi) = next;
+        let taken_defer = self.defer_stage.borrow_mut().take();
+        let (deferred_dmas, defer_slot): (Vec<Vec<(ValueId, ValueId, ValueId, ValueId, u32, bool)>>, Option<SlotIdx>) = if let Some((key_n2, slot_n2)) = taken_defer {
+            let _ = self.a_s.at(&slot_n2).off_v(b);
+            let _ = self.b_s.at(&slot_n2).off_v(b);
+            let ka = { let v = b.bind_i32(key_n2.clone() + ev(self.a_org)); b.read_first_lane(v) };
+            let kb = { let v = b.bind_i32((key_n2 << 4) + ev(self.b_org)); b.read_first_lane(v) };
+            let mut groups: Vec<Vec<(ValueId, ValueId, ValueId, ValueId, u32, bool)>> = Vec::new();
+            for (is_b, (sh, dma, rsrc, wave, so)) in [
+                (false, (&self.a_s, &self.a_dma, self.rsrc_a, self.a_wave, ka)),
+                (true, (&self.b_s, &self.b_dma, self.rsrc_b, self.b_wave, kb)),
+            ] {
+                let o = sh.at(&slot_n2).off_v(b);
+                let sbase = b.bind_i32(o + sh.base as i32 + ev(wave));
+                let mut m0s: Vec<(i32, ValueId)> = Vec::new();
+                let mut by_grp: Vec<(i32, Vec<(ValueId, ValueId, ValueId, ValueId, u32, bool)>)> = Vec::new();
+                for &(g, lds) in dma.issues.iter() {
+                    let grp = dma.group(lds);
+                    let m0 = if let Some(x) = m0s.iter().find(|x| x.0 == grp) {
+                        x.1
+                    } else {
+                        let v = b.bind_i32(ev(sbase) + dma.act(lds).0);
+                        let v = b.read_first_lane(v);
+                        m0s.push((grp, v));
+                        v
+                    };
+                    let item = (rsrc, g, so, m0, dma.act(lds).1, is_b);
+                    if let Some(e) = by_grp.iter_mut().find(|x| x.0 == grp) {
+                        e.1.push(item);
+                    } else {
+                        by_grp.push((grp, vec![item]));
+                    }
+                }
+                // Split each 4-DMA m0-group into 2 pairs of 2 DMAs (8 pairs total, spaced across the FIRST 8 of 16 mma units
+                // so TA FIFO never bursts AND all 16 DMAs enjoy ~1024 cycles of HBM latency hiding before the next wait_vm(0)!)
+                for (_, v) in by_grp {
+                    for chunk in v.chunks(2) {
+                        groups.push(chunk.to_vec());
+                    }
+                }
+            }
+            (groups, Some(slot_n2))
+        } else {
+            (Vec::new(), None)
+        };
+        let dma_stride = if deferred_dmas.is_empty() { 0 } else { 1 };
         // MMAs of the register tile with the in-place reloads of t+1 (into `u`)
         let body = |b: &mut FnBuilder, u: &mut Units| {
             // bf16 (two dependent K-half MFMAs per block): the blocks of a PAIR of rows form one unit (first halves of all, then second
             // halves), so a block's second MFMA issues 8 MFMAs after its first (4 per row left 120 s_nops of MFMA dependency stalls)
             let rows_per_unit = if self.params.elem == Elem::Bf16 && nm % 2 == 0 { 2 } else if self.params.elem == Elem::Bf16W4 { nm } else { 1 };
+            let mut mma_idx = 0usize;
+            let mut dma_grp_idx = 0usize;
             for (lo, hi) in [(0, half), (half, nn)] {
                 for i0 in (0..nm).step_by(rows_per_unit) {
                     let rows = i0..i0 + rows_per_unit;
@@ -403,6 +453,19 @@ impl Body {
                             self.pending.borrow_mut().extend(p);
                         });
                     }
+                    if !deferred_dmas.is_empty() && dma_grp_idx < deferred_dmas.len() && (mma_idx % dma_stride == 0) {
+                        let sn2 = defer_slot.as_ref().unwrap();
+                        let grp = &deferred_dmas[dma_grp_idx];
+                        let gi = dma_grp_idx;
+                        u.capture(b, format!("ab.inter.{gi}"), |b| {
+                            for &(rsrc, g, so, m0, imm, is_b) in grp {
+                                let sh = if is_b { &self.b_s } else { &self.a_s };
+                                sh.at(sn2).write(b, |b| b.load_buffer_lds(rsrc, g, so, m0, imm, 4));
+                            }
+                        });
+                        dma_grp_idx += 1;
+                    }
+                    mma_idx += 1;
                     for i in rows {
                         if let (true, Some((ar, _))) = (lo == half, &next) {
                             // in-place reload: the ds_reads write the variable's own AGPRs (coalesced set_var)
@@ -426,6 +489,28 @@ impl Body {
                             b.set_var(bv[j], v);
                         });
                     }
+                }
+                // For large Block128 wave tiles (e.g. MoE stage 1 64x128 = 32 acc = 128 VGPRs), flush the first half's
+                // `bs_fma` before issuing the second half's MFMAs so `t` stays <= 16 blocks (64 VGPRs) and total VGPRs <= 256!
+                if lo == 0 && self.params.elem == Elem::Fp8Bs && nm * nn > 16 {
+                    let pend: Vec<_> = self.pending.borrow_mut().drain(..).collect();
+                    if !pend.is_empty() {
+                        u.capture(b, "bs.fma.h0", |b| bs_fma(b, &pend));
+                    }
+                }
+            }
+            if !deferred_dmas.is_empty() {
+                let sn2 = defer_slot.as_ref().unwrap();
+                while dma_grp_idx < deferred_dmas.len() {
+                    let grp = &deferred_dmas[dma_grp_idx];
+                    let gi = dma_grp_idx;
+                    u.capture(b, format!("ab.inter.{gi}"), |b| {
+                        for &(rsrc, g, so, m0, imm, is_b) in grp {
+                            let sh = if is_b { &self.b_s } else { &self.a_s };
+                            sh.at(sn2).write(b, |b| b.load_buffer_lds(rsrc, g, so, m0, imm, 4));
+                        }
+                    });
+                    dma_grp_idx += 1;
                 }
             }
         };
@@ -554,6 +639,11 @@ impl Body {
 
 impl PipeBody for Body {
     fn stage(&mut self, b: &mut FnBuilder, _role: Role, key0: &I32, slot: &SlotIdx) {
+        if self.params.elem == Elem::Fp4 && self.params.wave_m >= 128 && self.rv.is_some() && self.conv.is_none() {
+            // Defer tile t+2's 16 DMAs into `compute_tile` (4 bursts of 4 DMAs spaced across 128 MFMAs -> eliminates TA FIFO overflow!)
+            *self.defer_stage.borrow_mut() = Some((key0.clone(), slot.clone()));
+            return;
+        }
         self.stage_now(b, key0, slot);
     }
     fn prologue_stores(&mut self, b: &mut FnBuilder, _role: Role) {

@@ -203,7 +203,8 @@ impl GemmConfig {
     /// The fused-MoE stage `st` (128-row tiles = block_m 128; stage 1: 256 interleaved gate / up B rows = 128 output columns per CTA).
     pub fn moe(elem: Elem, scales: Scales, st: MoeStage) -> GemmConfig {
         let cta_n = if matches!(st, MoeStage::Up { .. }) { 256 } else { 128 };
-        GemmConfig { cta_m: 128, cta_n, lds_epilogue: false, scales, elem, moe: Some(st), ..GemmConfig::v4() }
+        let acc_agpr = if scales == Scales::Block128 { 0 } else { GemmConfig::v4().acc_agpr };
+        GemmConfig { cta_m: 128, cta_n, acc_agpr, lds_epilogue: false, scales, elem, moe: Some(st), ..GemmConfig::v4() }
     }
     /// Implicit-GEMM bf16 convolution (`ConvCfg`) on the bf16 GEMM configuration.
     pub fn conv(cc: ConvCfg, cta: i64) -> GemmConfig {
@@ -278,6 +279,9 @@ pub fn by_name(name: &str) -> Option<Function> {
         "gemm_a8w8_i8_64" => Some(gemm_mxfp8_bs("gemm_a8w8_i8_64", GemmConfig { elem: Elem::I8, cta_m: 64, depth3: true, ..GemmConfig::a8w8_rowcol_128() })),
         "gemm_a8w8_i8_64_splitk" => Some(gemm_mxfp8_bs("gemm_a8w8_i8_64_splitk", GemmConfig { elem: Elem::I8, cta_m: 64, depth3: true, ..GemmConfig::a8w8_rowcol_128() }.splitk())),
         "gemm_a8w8_i8_64_splitk_lc" => Some(gemm_mxfp8_bs("gemm_a8w8_i8_64_splitk_lc", GemmConfig { elem: Elem::I8, cta_m: 64, depth3: true, ..GemmConfig::a8w8_rowcol_128() }.splitk_lc())),
+        "gemm_a8w8_i8_32_splitk_lc" => Some(gemm_mxfp8_bs("gemm_a8w8_i8_32_splitk_lc", GemmConfig { elem: Elem::I8, cta_m: 32, depth3: true, lds_epilogue: false, pre_sync_mmas: 1, mid_sync_mmas: 0, ..GemmConfig::a8w8_rowcol_128() }.splitk_lc())),
+        "gemm_a8w8_rowcol_fp8_32_splitk_lc" => Some(gemm_mxfp8_bs("gemm_a8w8_rowcol_fp8_32_splitk_lc", GemmConfig { cta_m: 32, depth3: true, lds_epilogue: false, pre_sync_mmas: 1, mid_sync_mmas: 0, ..GemmConfig::a8w8_rowcol_128() }.splitk_lc())),
+        "gemm_a8w8_blockscale_32_splitk_lc" => Some(gemm_mxfp8_bs("gemm_a8w8_blockscale_32_splitk_lc", GemmConfig { cta_m: 32, depth3: true, lds_epilogue: false, pre_sync_mmas: 1, mid_sync_mmas: 0, ..GemmConfig::a8w8_blockscale() }.splitk_lc())),
         // (fp8 per-token: 256x7168x4096 22.98 (128) -> 13.60 us, 1024x4096x8192 51.6 -> 46.0)
         "gemm_a8w8_rowcol_fp8_64" => Some(gemm_mxfp8_bs("gemm_a8w8_rowcol_fp8_64", GemmConfig { cta_m: 64, depth3: true, ..GemmConfig::a8w8_rowcol_128() })),
         "gemm_a8w8_rowcol_fp8_64_splitk" => Some(gemm_mxfp8_bs("gemm_a8w8_rowcol_fp8_64_splitk", GemmConfig { cta_m: 64, depth3: true, ..GemmConfig::a8w8_rowcol_128() }.splitk())),
@@ -886,7 +890,7 @@ impl skeleton_v4::V4Slots for GemmSlots {
     // depth3 + Block128: the scale DMA voffsets (wave 0: A row of the CTA per lane, lane 0 the B block; others out of range) and the lane's
     // read offset (4 (wm wave_m + lane % 16), + 64 per m block)
     let sc_dma = (cfg.depth3 && cfg.scales == Scales::Block128).then(|| {
-        assert!(cta_m == 64 && cta_n == 128, "depth3 blockscale: 64 x 128 CTAs");
+        assert!((cta_m == 64 || cta_m == 32) && cta_n == 128, "depth3 blockscale: 64x128 or 32x128 CTAs");
         let big = b.c_i32(0x7fff_fff0);
         let w0 = b.bind_cond(lane.wave().eq(0));
         let va = { let v = b.bind_i32(((ev(by) << lg_m) + lane.lane()).min(ev(m_v) - 1) * ev(kb_v) << 2); b.let_(Op::Select { ty: DType::I32, cond: Opnd::Val(w0), a: Opnd::Val(v), b: Opnd::Val(big) }) };
@@ -901,7 +905,7 @@ impl skeleton_v4::V4Slots for GemmSlots {
         a_rd_x: (1..nimg).map(|k| { let mut h = a_rd.clone(); h.bases = h.bases.iter().map(|x| b.let_i32(x.clone() + (k * a_bytes) as i32)).collect(); h }).collect(),
         a_hi: a_bytes as i32,
         w4_shift: (cfg.elem == Elem::Bf16W4).then(|| b.bind_i32((lane.lane().lshr(5)) << 3)),
-        a_rd, b_rd, zero4, acc: Vec::new(), staged: None, rv: None, npre_done: 0, stamp: stamp_ctx, unit, mx32, bs128, conv: conv_rt.map(|c| Box::new(c) as Box<dyn amdgpu_stage::gemm::body::ConvSource>), pending: Default::default(), zb, odd_by: std::cell::Cell::new(0), tail_shifted: std::cell::Cell::new(false), sc_dma,
+        a_rd, b_rd, zero4, acc: Vec::new(), staged: None, rv: None, npre_done: 0, stamp: stamp_ctx, unit, mx32, bs128, conv: conv_rt.map(|c| Box::new(c) as Box<dyn amdgpu_stage::gemm::body::ConvSource>), pending: Default::default(), defer_stage: Default::default(), zb, odd_by: std::cell::Cell::new(0), tail_shifted: std::cell::Cell::new(false), sc_dma,
     };
         // MoE: everything after this runs only for tiles below num_valid_ids[0] (closed at the end of the epilogue)
     if let Some(mc) = &moe_cx {
@@ -1124,6 +1128,84 @@ fn lastc_epilogue(b: &mut FnBuilder, plan: &amdgpu_layout::OffsetPlan, ctx: &Ctx
         let sb = rowcol.then(|| { let o = b.bind_i32(ev(col) << 2); b.buffer_load_b128(scl.1, o, 0i32, 0) });
         // the row quads of the block that hold real rows: nq = ceil((M - row0) / 4), at most wave_m / 4 (the winner only runs with row0 < M)
         let row0 = b.bind_i32((ev(by) << lg_m) + ev(wm) * wave_m as i32);
+        if wave_m == 16 {
+            // Unrolled 4-quad parallel reduce: all 4 quads' loads + `sa` scales stay in flight together (ONE L2 latency instead of 4-8 serial waits!)
+            let q_rows: Vec<ValueId> = (0..4i32).map(|q| b.bind_i32(ev(row0) + 4 * q + ev(rr))).collect();
+            let q_live: Vec<ValueId> = q_rows.iter().map(|&r| b.bind_cond(ev(r).lt(ev(m_v)))).collect();
+            let q_vo: Vec<ValueId> = (0..4usize)
+                .map(|q| {
+                    let e0 = b.bind_i32((ev(q_rows[q]) * ev(n_v) + ev(col)) << 2);
+                    b.let_(Op::Select { ty: DType::I32, cond: Opnd::Val(q_live[q]), a: Opnd::Val(e0), b: Opnd::Val(big) })
+                })
+                .collect();
+            let sas: Vec<ValueId> = if sb.is_some() {
+                (0..4usize)
+                    .map(|q| {
+                        let ra = b.bind_i32(ev(q_rows[q]) << 2);
+                        let ra = b.let_(Op::Select { ty: DType::I32, cond: Opnd::Val(q_live[q]), a: Opnd::Val(ra), b: Opnd::Val(big) });
+                        b.buffer_load_f32(scl.0, ra, 0i32, 0)
+                    })
+                    .collect()
+            } else {
+                Vec::new()
+            };
+            let st: Vec<(DType, Opnd)> = std::iter::once((DType::I32, Opnd::I32(0))).chain((0..16).map(|_| (DType::F32, Opnd::Val(zf)))).collect();
+            let v = b.begin_loop(&st);
+            let si = amdgpu_dsl::varx(v[0]);
+            b.assume_trusted(v[0], Ext::c(0), Ext::sym("S") - Ext::c(1), "split counter: starts at 0, steps by 4, the loop exits once s + 4 >= S");
+            let mut xs: Vec<Vec<ValueId>> = Vec::with_capacity(4);
+            for u in 0..4i32 {
+                let su = b.bind_i32(si.clone() + u);
+                let lv = b.bind_cond(ev(su).lt(ev(s_v)));
+                let so = { let x = b.bind_i32(ev(su) * ev(slice4)); b.read_first_lane(x) };
+                let mut qx = Vec::with_capacity(4);
+                for q in 0..4usize {
+                    let vu = b.let_(Op::Select { ty: DType::I32, cond: Opnd::Val(lv), a: Opnd::Val(q_vo[q]), b: Opnd::Val(big) });
+                    b.buf_consume("ws", Opnd::Val(su));
+                    let x = b.buffer_load_c(r_ws, Some(Opnd::Val(vu)), so, 0, amdgpu_dsl::MemTy::B128, sc1);
+                    b.tile_end();
+                    qx.push(x);
+                }
+                xs.push(qx);
+            }
+            for q in 0..4usize {
+                for r in 0..4u8 {
+                    let idx = 1 + 4 * q + r as usize;
+                    let mut a = Opnd::Var(v[idx]);
+                    for u in 0..4usize {
+                        let f = b.frag4_lane(Opnd::Val(xs[u][q]), r);
+                        let f = b.bitcast_f32(f);
+                        a = Opnd::Val(b.add_f32(a, f));
+                    }
+                    b.set_var(v[idx], a);
+                }
+            }
+            let n1 = b.bind_i32(si + 4);
+            b.set_var(v[0], n1);
+            let dn = b.bind_cond(ev(n1).ge(ev(s_v)));
+            b.break_if(dn);
+            b.end_loop();
+            let sb_f: Vec<ValueId> = match sb {
+                Some(sbv) => (0..4u8).map(|r| { let c = b.frag4_lane(Opnd::Val(sbv), r); b.bitcast_f32(c) }).collect(),
+                None => Vec::new(),
+            };
+            for q in 0..4usize {
+                let mut y: Vec<ValueId> = (0..4).map(|r| { let z0 = b.c_f32(0.0); b.add_f32(Opnd::Var(v[1 + 4 * q + r]), z0) }).collect();
+                if !sb_f.is_empty() {
+                    let sa = sas[q];
+                    for (r, yv) in y.iter_mut().enumerate() {
+                        let s = b.mul_f32(sa, sb_f[r]);
+                        *yv = b.mul_f32(*yv, s);
+                    }
+                }
+                let w0 = b.cvt_pk_bf16_f32(y[0], y[1]);
+                let w1 = b.cvt_pk_bf16_f32(y[2], y[3]);
+                let f2 = b.frag2(w0, w1);
+                let oo = b.bind_i32((ev(q_rows[q]) * ev(n_v) + ev(col)) << 1);
+                let oo = b.let_(Op::Select { ty: DType::I32, cond: Opnd::Val(q_live[q]), a: Opnd::Val(oo), b: Opnd::Val(big) });
+                b.buffer_store_b64(r_out, oo, 0i32, 0, f2);
+            }
+        } else {
         let rows = b.bind_i32((ev(m_v) - ev(row0)).min(wave_m as i32).max(1));
         let nq = { let v = b.bind_i32((ev(rows) + 3).lshr(2)); b.read_first_lane(v) };
         let qv = b.begin_loop(&[(DType::I32, Opnd::I32(0))]);
@@ -1188,6 +1270,7 @@ fn lastc_epilogue(b: &mut FnBuilder, plan: &amdgpu_layout::OffsetPlan, ctx: &Ctx
         let qd = b.bind_cond(ev(q1).ge(ev(nq)));
         b.break_if(qd);
         b.end_loop();
+        }
         // the counter back to 0 for the next launch (lane 0)
         let zc = b.c_i32(0);
         b.buffer_store_c(r_cnt, Some(Opnd::Val(cvo)), c0, 0, zc, amdgpu_dsl::MemTy::B32, false, sc1);

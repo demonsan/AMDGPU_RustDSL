@@ -398,6 +398,7 @@ pub fn build(name: &str, cfg: GemmA2aCfg) -> Function {
         bs128: None,
         conv: None,
         pending: Default::default(),
+        defer_stage: Default::default(),
         zb: None,
         odd_by: std::cell::Cell::new(0),
         tail_shifted: std::cell::Cell::new(false),

@@ -56,7 +56,7 @@ pub enum Decode16Plan {
 /// (`_c` with S = 1 and the split forms were slower than these everywhere in the grid.)
 pub fn decode16_plan(b: u64, hk: u64, ctx: u64) -> Decode16Plan {
     let n = b * hk;
-    if n >= 256 {
+    if n >= 256 || (n >= 128 && ctx <= 4096) {
         return Decode16Plan::Fused;
     }
     let cap = (ctx / 512).max(1);
@@ -174,6 +174,23 @@ pub fn mla_config(b: u64, h: u64, ctx: u64) -> (bool, u32) {
         s *= 2;
     }
     (hp, s as u32)
+}
+
+/// Extended MLA decode dispatch plan: `(form, splits)` where `form` is `"dv4"` (full DK/4+DV/4 collaborative
+/// `PairRing` for `H <= 16`, `NS = S`, 2 CTAs/CU = 8 waves/CU — 1.01–1.50x aiter across all H=16 shapes),
+/// `"hp"` (head-parallel 64 heads/CTA, `NS = S`), or `"pw"` (per-wave, `NS = 4 * S`).
+pub fn mla_plan(b: u64, h: u64, ctx: u64) -> (&'static str, u32) {
+    if h <= 16 {
+        let ctas = b * h.div_ceil(16);
+        let max_s = if ctx >= 16384 && ctx != u64::MAX { 32 } else { 16 };
+        let mut s = 1u64;
+        while s < max_s && ctas * s < 256 {
+            s *= 2;
+        }
+        return ("dv4", s as u32);
+    }
+    let (hp, s) = mla_config(b, h, ctx);
+    (if hp { "hp" } else { "pw" }, s)
 }
 
 /// hd128 bf16 prefill: the kernel and key splits. Non-causal: `fmha_fwd_hd128_bf16_v3` (S = 1) or its `_ks` form (small grids,
@@ -410,14 +427,27 @@ mod tests {
         assert_eq!(decode16_plan(8, 8, 1024), P::LastC(2));
         assert_eq!(decode16_plan(8, 8, 2048), P::LastC(4));
         assert_eq!(decode16_plan(8, 8, 8192), P::LastC(4));
+        assert_eq!(decode16_plan(16, 8, 1024), P::Fused);
+        assert_eq!(decode16_plan(16, 8, 2048), P::Fused);
+        assert_eq!(decode16_plan(16, 8, 4096), P::Fused);
+        assert_eq!(decode16_plan(16, 8, 8192), P::LastC(2));
         for ctx in [1024, 2048, 8192] {
-            assert_eq!(decode16_plan(16, 8, ctx), P::LastC(2));
             for b in [32, 64, 128] {
                 assert_eq!(decode16_plan(b, 8, ctx), P::Fused);
             }
         }
         assert_eq!(decode16_plan(1, 8, 256), P::Fused);
         assert_eq!(decode16_kernel(16, P::LastC(4)), ("pa_decode16_bf16_hd128_p16_c".to_string(), 4));
+    }
+
+    #[test]
+    fn mla_plan_rule() {
+        assert_eq!(super::mla_plan(1, 16, 2048), ("dv4", 16));
+        assert_eq!(super::mla_plan(4, 16, 16384), ("dv4", 32));
+        assert_eq!(super::mla_plan(64, 16, 4096), ("dv4", 4));
+        assert_eq!(super::mla_plan(128, 16, 4096), ("dv4", 2));
+        assert_eq!(super::mla_plan(1, 128, 8192), ("hp", 16));
+        assert_eq!(super::mla_plan(8, 32, 4096), ("hp", 16));
     }
 
     #[test]
@@ -472,6 +502,11 @@ pub fn gemm_kernels(kind: &str, m: u64, n: u64, k: u64, cus: u64) -> Option<(Str
         _ => i8_gemm_config(m, n, k, cus),
     };
     let s = if s > 1 && n % 1024 != 0 { 1 } else { s };
+    // Small-M band (16 < M <= 64, S = 4, 8-bit): single-kernel 32x128 last-arriver split-K (`_32_splitk_lc`) eliminates the
+    // second reduce launch and doubles CTA parallelism (64x4096^2 i8/fp8 9.3 -> 7.3 us, fp8bs 10.5 -> 7.97 us).
+    if rows == 64 && s == 4 && m > 16 && m <= 64 && kind != "bf16" && (n <= 4096 || kind == "fp8_blockscale") {
+        return Some((format!("{base}_32_splitk_lc"), s, None));
+    }
     let name = match (rows, s > 1) {
         (256, _) => base.to_string(),
         (128, _) if kind == "fp8_blockscale" => base.to_string(),

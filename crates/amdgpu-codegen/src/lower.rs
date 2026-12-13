@@ -5877,11 +5877,10 @@ impl Lowerer {
                 self.push(MInst::new(MOp::VCndmask).def(d).src(b_src).srcreg(ra));
                 self.val.insert(dst, d);
             }
-            // exact mode: a wave-uniform pointer add on an SGPR pair stays scalar (`s_add_u32` + `s_addc_u32`), e.g. a buffer descriptor base
-            // built from a kernarg pointer plus a uniform offset (the vendor's form)
-            // (gfx1250: also outside exact mode, e.g. a tensor descriptor's global address)
+            // A wave-uniform pointer add on an SGPR pair stays scalar (`s_add_u32` + `s_addc_u32`), enabling `Op::LoadScalar`
+            // (`s_load_dword` SMEM) and uniform buffer/tensor descriptor bases on both gfx950 and gfx1250.
             Op::PtrAdd { base: base @ (Opnd::Val(_) | Opnd::Var(_)), byte_off }
-                if (self.exact || (crate::target::cur().name == "gfx1250" && self.uniform.contains(&dst)))
+                if (self.exact || self.uniform.contains(&dst))
                     && self.s2_of(*base).is_some()
                     && (self.sgpr_src(*byte_off).is_some() || self.const_bits(*byte_off).is_some()) =>
             {

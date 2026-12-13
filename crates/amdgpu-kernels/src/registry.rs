@@ -549,6 +549,7 @@ pub fn kernel_by_name_raw(name: &str) -> Option<amdgpu_dsl::Function> {
             f
         }),
         "attn_combine_bf16_hd512_sm" => Some(crate::fmha::decode::attn_combine_bf16_x("attn_combine_bf16_hd512_sm", 512, true)),
+        n if n.starts_with("mla_decode_bf16_dv4_p") => n["mla_decode_bf16_dv4_p".len()..].parse::<i32>().ok().filter(|p| p.count_ones() == 1 && (1..=1024).contains(p)).map(|p| crate::fmha::mla::mla_decode_bf16_dv4(n, p)),
         n if n.starts_with("mla_decode_bf16_hp_p") => n["mla_decode_bf16_hp_p".len()..].parse::<i32>().ok().filter(|p| p.count_ones() == 1 && (1..=1024).contains(p)).map(|p| crate::fmha::mla::mla_decode_bf16_hp(n, p)),
         n if n.starts_with("mla_decode_bf16_p") => n["mla_decode_bf16_p".len()..].parse::<i32>().ok().filter(|p| p.count_ones() == 1 && (1..=1024).contains(p)).map(|p| crate::fmha::mla::mla_decode_bf16(n, p)),
         n if n.starts_with("pa_decode16_bf16_hd128_p") && n.ends_with("_c") => n["pa_decode16_bf16_hd128_p".len()..n.len() - 2].parse::<i32>().ok().filter(|p| p.count_ones() == 1 && (16..=1024).contains(p)).map(|p| crate::fmha::decode16::pa_decode16_lastc(n, p)),
