@@ -242,13 +242,19 @@ class RustCrossNodeRdmaOp:
         comm,
         *,
         max_slab_bytes: int,
+        transport: str = "proxy",
         connection: str = "rail",
+        fast: bool = True,
+        ccqe: Optional[bool] = None,
         proxy_queues: int = 2,
         proxy_threads: int = 2,
         proxy_capacity: int = 1024,
         proxy_qps_per_peer: int = 2,
+        gda_contexts: int = 1,
         verify_abi: bool = True,
     ):
+        if transport not in ("proxy", "ionic"):
+            raise ValueError(f"transport must be 'proxy' or 'ionic', got {transport!r}")
         if connection not in _CONN_MAP:
             raise ValueError(f"connection must be one of {tuple(_CONN_MAP)}, got {connection!r}")
         if max_slab_bytes < 4096 or max_slab_bytes % 4096 != 0:
@@ -262,10 +268,20 @@ class RustCrossNodeRdmaOp:
         self.rank = comm.rank
         self.world_size = comm.nranks
         self.max_slab_bytes = max_slab_bytes
+        self.transport = transport
         self.connection = connection
+        self.fast = bool(fast)
+        if ccqe is None and transport == "ionic":
+            try:
+                from mori.jit.core import is_ccqe_enabled
+
+                ccqe = bool(is_ccqe_enabled())
+            except Exception:
+                ccqe = True
+        self.ccqe = bool(ccqe) if ccqe is not None else False
         self._closed = False
 
-        # 1. Create ccoDevComm with ccoProxy (gdaSignalCount=0: signals live inside our window!)
+        # 1. Create ccoDevComm (`ccoProxy` OR direct GPU-initiated `ccoGda` Ionic IBGDA!)
         lib = _load_libmori_cco()
         self._fn_create = lib._ZN4mori3cco16ccoDevCommCreateEPNS0_7ccoCommEPKNS0_22ccoDevCommRequirementsEPNS0_10ccoDevCommE
         self._fn_create.argtypes = [ctypes.c_void_p, ctypes.POINTER(_CcoDevCommRequirementsC), ctypes.c_void_p]
@@ -274,13 +290,14 @@ class RustCrossNodeRdmaOp:
         self._fn_destroy.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
         self._fn_destroy.restype = ctypes.c_int
 
+        is_ionic = transport == "ionic"
         reqs = _CcoDevCommRequirementsC(
             size=ctypes.sizeof(_CcoDevCommRequirementsC),
             magic=0x0CC0AAAA,
             version=1,
             resourceRequirementsList=None,
-            gdaConnectionType=CCO_CONN_NONE,
-            gdaContextCount=0,
+            gdaConnectionType=_CONN_MAP[connection] if is_ionic else CCO_CONN_NONE,
+            gdaContextCount=gda_contexts if is_ionic else 0,
             gdaSignalCount=0,
             gdaCounterCount=0,
             gdaQueueDepth=0,
@@ -289,17 +306,19 @@ class RustCrossNodeRdmaOp:
             railGdaBarrierCount=0,
             sdmaQueueCount=0,
             barrierCount=0,
-            proxySpscQueueCount=proxy_queues,
+            proxySpscQueueCount=0 if is_ionic else proxy_queues,
             proxyMpscQueueCount=0,
-            proxyThreadCount=proxy_threads,
-            proxyQueueCapacity=proxy_capacity,
-            proxyQpsPerPeer=proxy_qps_per_peer,
-            proxyConnectionType=_CONN_MAP[connection],
+            proxyThreadCount=0 if is_ionic else proxy_threads,
+            proxyQueueCapacity=0 if is_ionic else proxy_capacity,
+            proxyQpsPerPeer=0 if is_ionic else proxy_qps_per_peer,
+            proxyConnectionType=CCO_CONN_NONE if is_ionic else _CONN_MAP[connection],
         )
         self._dc_host = ctypes.create_string_buffer(256)
         rc = self._fn_create(ctypes.c_void_p(int(comm.ptr)), ctypes.byref(reqs), self._dc_host)
         if rc != 0:
-            raise RuntimeError(f"ccoDevCommCreate(ccoProxy, connection={connection!r}) failed: rc={rc}")
+            raise RuntimeError(
+                f"ccoDevCommCreate(transport={transport!r}, connection={connection!r}) failed: rc={rc}"
+            )
 
         # Parse topology directly from the initialized ccoDevComm struct
         vals = ctypes.cast(self._dc_host, ctypes.POINTER(ctypes.c_int32))
@@ -330,9 +349,16 @@ class RustCrossNodeRdmaOp:
             _hip.memset(self._mem.ptr, 0, self.window_bytes)
             _hip.synchronize()
             comm.barrier()
-            self._k_put = get_kernel("mori_rdma_proxy_put_signal")
-            self._k_bar = get_kernel("mori_rdma_proxy_rail_barrier")
-            self._k_a2a = get_kernel("mori_rdma_proxy_hier_a2a")
+            if is_ionic:
+                cq_tag = "ccqe" if self.ccqe else "ring"
+                ftag = "fast_" if self.fast else ""
+                self._k_put = get_kernel(f"mori_rdma_ionic_put_signal_{ftag}{cq_tag}")
+                self._k_bar = None
+                self._k_a2a = get_kernel(f"mori_rdma_ionic_hier_a2a_{cq_tag}")
+            else:
+                self._k_put = get_kernel("mori_rdma_proxy_put_signal")
+                self._k_bar = get_kernel("mori_rdma_proxy_rail_barrier")
+                self._k_a2a = get_kernel("mori_rdma_proxy_hier_a2a")
         except Exception:
             self.close()
             raise
@@ -395,12 +421,13 @@ class RustCrossNodeRdmaOp:
     ) -> None:
         """Issue cross-node GPUDirect RDMA Put + fused WindowSignalSet (+ optional wait & flush)."""
         st = _cur_stream(stream)
+        q_key = "qp_idx" if self.transport == "ionic" else "queue_id"
         vals = {
             "dev_comm": self.dev_comm_ptr,
             "win": self.win.handle,
             "lsa_rank": self.lsa_rank,
             "peer_rank": int(peer_rank),
-            "queue_id": int(queue_id),
+            q_key: int(queue_id),
             "src_off": self.send_off if src_off is None else int(src_off),
             "dst_off": self.recv_off if dst_off is None else int(dst_off),
             "bytes": int(num_bytes),
@@ -444,6 +471,7 @@ class RustCrossNodeRdmaOp:
         if slab_bytes < 4096 or slab_bytes % 4096 != 0 or slab_bytes > self.max_slab_bytes:
             raise ValueError(f"slab_bytes={slab_bytes} must be a multiple of 4096 in [4096, {self.max_slab_bytes}]")
         st = _cur_stream(stream)
+        q_key = "qp_idx" if self.transport == "ionic" else "queue_id"
         vals = {
             "dev_comm": self.dev_comm_ptr,
             "win": self.win.handle,
@@ -453,7 +481,7 @@ class RustCrossNodeRdmaOp:
             "lsa_size": self.lsa_size,
             "my_node": self.my_node,
             "num_nodes": self.num_nodes,
-            "queue_id": int(queue_id),
+            q_key: int(queue_id),
             "slab_bytes": int(slab_bytes),
             "send_off": self.send_off,
             "stage_off": self.stage_off,

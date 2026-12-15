@@ -28,7 +28,7 @@ use amdgpu_dsl::{
     AtomicOp, BinOp, CachePolicy, CmpPred, CmpTy, DType, FnBuilder, MemTy, Op, Opnd, ValueId,
 };
 
-use crate::mori_cco::{acquire_lock, release_lock, U64};
+use crate::mori_cco::{acquire_lock, U64};
 
 // ── ccoProxy opcodes (mori::cco::ccoProxyOp) ─────────────────────────────────
 pub const CCO_PROXY_OP_PUT: i32 = 0;
@@ -638,6 +638,16 @@ impl ProxyCtx {
         );
     }
 
+    /// Begin a register-cached batch of pushes on this SPSC queue: emits **one** upfront
+    /// `fence_system_release()` and keeps `producer_index` / `consumer_index_cached` in
+    /// registers until [`ProxyBatch::finish`] persists them once.
+    pub fn begin_batch(&self, b: &mut FnBuilder) -> ProxyBatch {
+        b.fence_system_release();
+        let prod = load_u64_sys(b, self.handle_ptr, self.abi.qh_producer_index);
+        let cons = load_u64_sys(b, self.handle_ptr, self.abi.qh_consumer_cached);
+        ProxyBatch { ctx: *self, prod, cons }
+    }
+
     /// Drain all previously pushed ops on this SPSC queue until the host proxy confirms
     /// NIC completion (`ccoProxyOpFlush` + `flushDone >= target`), followed by system acquire.
     pub fn flush(&self, b: &mut FnBuilder) {
@@ -659,6 +669,100 @@ impl ProxyCtx {
         b.end_loop();
 
         b.fence_system_acquire();
+    }
+}
+
+/// Register-cached batch writer over a single-owner [`ProxyCtx`] SPSC queue.
+///
+/// Eliminates per-op `buffer_wbl2 sc0 sc1` and per-op `producer_index` global reloads/stores
+/// when issuing multiple RDMA ops in sequence; call [`ProxyBatch::finish`] before `flush` or exit.
+pub struct ProxyBatch {
+    ctx: ProxyCtx,
+    prod: U64,
+    cons: U64,
+}
+
+impl ProxyBatch {
+    fn ensure_credit(&mut self, b: &mut FnBuilder, lines: i32) {
+        let used = sub_u32(b, self.prod.lo, self.cons.lo);
+        let need = b.add_i32(used, lines);
+        let gt = b.cmp(CmpPred::Gt, CmpTy::U32, need, self.ctx.cap);
+        let full = lane0_cond(b, gt);
+        b.begin_if(full);
+        {
+            b.begin_loop(&[]);
+            let fresh = load_u64_sys(b, self.ctx.consumer_index_ptr, 0);
+            store_u64_sys(b, self.ctx.handle_ptr, self.ctx.abi.qh_consumer_cached, fresh);
+            let used2 = sub_u32(b, self.prod.lo, fresh.lo);
+            let need2 = b.add_i32(used2, lines);
+            let le = b.cmp(CmpPred::Le, CmpTy::U32, need2, self.ctx.cap);
+            let ok = lane0_cond(b, le);
+            b.break_if(ok);
+            b.sleep(1);
+            b.end_loop();
+        }
+        b.end_if();
+        // Refresh register cache only if slow path ran (single cheap load when needed).
+        let fresh_c = load_u64_sys(b, self.ctx.handle_ptr, self.ctx.abi.qh_consumer_cached);
+        self.cons = fresh_c;
+    }
+
+    /// Enqueue a fused RDMA Write + WindowSignal (`ccoProxyOpPutSignal`, 2 LL8 lines) with zero extra fence.
+    #[allow(clippy::too_many_arguments)]
+    pub fn put_signal(
+        &mut self,
+        b: &mut FnBuilder,
+        dst_win: &IbgdaWin,
+        dst_off: ValueId,
+        src_win: &IbgdaWin,
+        src_off: ValueId,
+        bytes: ValueId,
+        sig_win: &IbgdaWin,
+        sig_off: ValueId,
+        sig_val: U64,
+        is_set: bool,
+        world_peer: ValueId,
+    ) {
+        self.ensure_credit(b, 2);
+        let laddr = src_win.mr_addr(b, src_off);
+        let raddr = dst_win.mr_addr(b, dst_off);
+        let rkey = dst_win.rkey(b, world_peer);
+        let sig_raddr = sig_win.mr_addr(b, sig_off);
+        let sig_rkey = sig_win.rkey(b, world_peer);
+        let set_v = b.c_i32(if is_set { 1 } else { 0 });
+        let slot_v = b.c_i32(0);
+        let cur0 = self.prod;
+        let cur1 = cur0.add_u32(b, 1i32);
+        let hdr0 = ((CCO_PROXY_OP_PUT_SIGNAL & 0xff) << 8) | ((64 & 0xffff) << 16);
+        self.ctx.write_ll8_line(
+            b,
+            cur0,
+            [
+                (laddr.lo, laddr.hi),
+                (raddr.lo, raddr.hi),
+                (src_win.lkey, rkey),
+                (bytes, world_peer),
+            ],
+            hdr0,
+        );
+        self.ctx.write_ll8_line(
+            b,
+            cur1,
+            [
+                (sig_raddr.lo, sig_raddr.hi),
+                (sig_val.lo, sig_val.hi),
+                (sig_rkey, world_peer),
+                (set_v, slot_v),
+            ],
+            0,
+        );
+        self.prod = cur0.add_u32(b, 2i32);
+    }
+
+    /// Persist final `producer_index` back to `handles_[q]` (`CachePolicy::SYSTEM` + `wait_vm(0)`).
+    pub fn finish(self, b: &mut FnBuilder) {
+        store_u64_sys(b, self.ctx.handle_ptr, self.ctx.abi.qh_producer_index, self.prod);
+        b.wait_vm(0);
     }
 }
 
@@ -750,11 +854,71 @@ impl IonicEndpoint {
         }
     }
 
-    /// Atomically reserve `count` consecutive SQ slots (`wq.postIdx`).
+    /// Construct directly from pre-extracted kernarg pointers/scalars (0-hop fast path,
+    /// eliminating `dev_comm` -> `endpoints[]` indirection on latency-critical kernels).
+    #[allow(clippy::too_many_arguments)]
+    pub fn from_raw(
+        b: &mut FnBuilder,
+        wq_ptr: ValueId,
+        cq_ptr: ValueId,
+        sq_addr: ValueId,
+        dbr_addr: ValueId,
+        sq_wqe_num: ValueId,
+        sq_dbval: U64,
+        cq_addr: ValueId,
+        cqe_num: ValueId,
+        ibuf_va: U64,
+        ibuf_lkey: ValueId,
+    ) -> Self {
+        let wq_ptr = b.remote_ptr(wq_ptr, "mori raw WorkQueueHandle");
+        let cq_ptr = b.remote_ptr(cq_ptr, "mori raw CompletionQueueHandle");
+        let sq_addr = b.remote_ptr(sq_addr, "mori raw ionic sqAddr");
+        let dbr_addr = b.remote_ptr(dbr_addr, "mori raw ionic dbrAddr");
+        let cq_addr = b.remote_ptr(cq_addr, "mori raw ionic cqAddr");
+        let sq_wqe_mask = sub_u32(b, sq_wqe_num, 1i32);
+        Self {
+            ep_ptr: wq_ptr,
+            wq_ptr,
+            cq_ptr,
+            sq_addr,
+            dbr_addr,
+            sq_wqe_num,
+            sq_wqe_mask,
+            sq_dbval,
+            cq_addr,
+            cqe_num,
+            ibuf_va,
+            ibuf_lkey,
+        }
+    }
+
+    /// Atomically reserve `count` consecutive SQ slots (`wq.postIdx`, multi-producer safe).
     pub fn reserve_wqe(&self, b: &mut FnBuilder, count: i32, abi: &MoriRdmaAbi) -> ValueId {
         let p = ptr_add_remote(b, self.wq_ptr, abi.wq_post_idx as i32, "mori wq.postIdx");
         b.atomic_global(AtomicOp::AddU32, p, 0, count, true)
             .expect("AddU32 returns old postIdx")
+    }
+
+    /// Guard against SQ ring wrap-around overwrite (`WAR` Hazard #4): if fewer than `count`
+    /// SQ slots are free (`cur_idx + count - doneIdx >= sqWqeNum`), drain CQ just far enough.
+    pub fn ensure_sq_credit(
+        &self,
+        b: &mut FnBuilder,
+        cur_idx: ValueId,
+        count: i32,
+        ccqe: bool,
+        abi: &MoriRdmaAbi,
+    ) {
+        let done = load_u32_sys(b, self.wq_ptr, abi.wq_done_idx);
+        let in_flight = sub_u32(b, cur_idx, done);
+        let need = b.add_i32(in_flight, count);
+        let full = b.cmp(CmpPred::Ge, CmpTy::U32, need, self.sq_wqe_num);
+        let do_drain = lane0_cond(b, full);
+        b.begin_if(do_drain);
+        let free_tgt0 = b.add_i32(cur_idx, count + 1);
+        let free_tgt = sub_u32(b, free_tgt0, self.sq_wqe_num);
+        self.quiet_until(b, free_tgt, ccqe, abi);
+        b.end_if();
     }
 
     fn wqe_ptr(&self, b: &mut FnBuilder, post_idx: ValueId) -> ValueId {
@@ -780,8 +944,109 @@ impl IonicEndpoint {
         U64 { lo: or_u32(b, self.sq_dbval.lo, slot), hi: self.sq_dbval.hi }
     }
 
-    /// Write one 64-byte `IONIC_V2_OP_RDMA_WRITE` (or `RDMA_READ`) WQE at `post_idx`
-    /// and return its 64-bit doorbell value `sq_dbval | ((post_idx + 1) & mask)`.
+    /// Vectorized `B128` (`global_store_dwordx4`) body writer for `RDMA_WRITE` / `RDMA_READ`:
+    /// writes `off 16..31` and `off 32..47` in 2× 16B stores (replaces 8 scalar stores).
+    #[allow(clippy::too_many_arguments)]
+    fn write_rdma_rw_body(
+        &self,
+        b: &mut FnBuilder,
+        wqe: ValueId,
+        laddr: U64,
+        lkey: ValueId,
+        raddr: U64,
+        rkey: ValueId,
+        bytes: ValueId,
+    ) {
+        let rhi_be = bswap32(b, raddr.hi);
+        let rlo_be = bswap32(b, raddr.lo);
+        let rkey_be = bswap32(b, rkey);
+        let len_be = bswap32(b, bytes);
+        let lhi_be = bswap32(b, laddr.hi);
+        let llo_be = bswap32(b, laddr.lo);
+        let lkey_be = bswap32(b, lkey);
+
+        let q1 = b.frag4(rhi_be, rlo_be, rkey_be, len_be);
+        let q2 = b.frag4(lhi_be, llo_be, len_be, lkey_be);
+        b.store_global_c(wqe, 16, q1, MemTy::B128, false, CachePolicy::SYSTEM);
+        b.store_global_c(wqe, 32, q2, MemTy::B128, false, CachePolicy::SYSTEM);
+    }
+
+    /// Vectorized `B128` body writer for 1..8-byte `RDMA_WRITE` inline (`IONIC_V1_FLAG_INL`):
+    /// writes `off 16..31` (BE header) and `off 32..47` (raw LE inline payload) in 2× 16B stores.
+    #[allow(clippy::too_many_arguments)]
+    fn write_inline_body(
+        &self,
+        b: &mut FnBuilder,
+        wqe: ValueId,
+        raddr: U64,
+        rkey: ValueId,
+        val: U64,
+        bytes: ValueId,
+    ) {
+        let zero = b.c_i32(0);
+        let rhi_be = bswap32(b, raddr.hi);
+        let rlo_be = bswap32(b, raddr.lo);
+        let rkey_be = bswap32(b, rkey);
+        let len_be = bswap32(b, bytes);
+
+        let q1 = b.frag4(rhi_be, rlo_be, rkey_be, len_be);
+        let q2 = b.frag4(val.lo, val.hi, zero, zero);
+        b.store_global_c(wqe, 16, q1, MemTy::B128, false, CachePolicy::SYSTEM);
+        b.store_global_c(wqe, 32, q2, MemTy::B128, false, CachePolicy::SYSTEM);
+    }
+
+    /// Vectorized `B128` body writer for 64-bit `IONIC_V2_OP_ATOMIC_FA`:
+    /// writes `off 16..63` in 3× 16B stores (replaces 10 scalar stores).
+    fn write_atomic_fa_body(
+        &self,
+        b: &mut FnBuilder,
+        wqe: ValueId,
+        raddr: U64,
+        rkey: ValueId,
+        add_val: U64,
+    ) {
+        let zero = b.c_i32(0);
+        let rhi_be = bswap32(b, raddr.hi);
+        let rlo_be = bswap32(b, raddr.lo);
+        let rkey_be = bswap32(b, rkey);
+        let ahi_be = bswap32(b, add_val.hi);
+        let alo_be = bswap32(b, add_val.lo);
+        let ilkey_be = bswap32(b, self.ibuf_lkey);
+        let ihi_be = bswap32(b, self.ibuf_va.hi);
+        let ilo_be = bswap32(b, self.ibuf_va.lo);
+
+        let q1 = b.frag4(rhi_be, rlo_be, rkey_be, ahi_be);
+        let q2 = b.frag4(alo_be, zero, zero, ilkey_be);
+        let q3 = b.frag4(ihi_be, ilo_be, zero, zero);
+        b.store_global_c(wqe, 16, q1, MemTy::B128, false, CachePolicy::SYSTEM);
+        b.store_global_c(wqe, 32, q2, MemTy::B128, false, CachePolicy::SYSTEM);
+        b.store_global_c(wqe, 48, q3, MemTy::B128, false, CachePolicy::SYSTEM);
+    }
+
+    /// Vectorized `B128` header writer (`off 0..15`: `[wqe_idx_lo, 0, op|nsge|flags_be16, 0]`).
+    /// Caller MUST drain body stores with `wait_vm(0)` BEFORE calling this so speculative
+    /// NIC SQ prefetch never observes a flipped `COLOR` bit alongside stale body bytes (Hazard #2).
+    fn write_wqe_hdr(
+        &self,
+        b: &mut FnBuilder,
+        wqe: ValueId,
+        post_idx: ValueId,
+        op: i32,
+        nsge: ValueId,
+        extra_flags_be16: i32,
+    ) {
+        let zero = b.c_i32(0);
+        let flags_be16 = self.wqe_flags_be16(b, post_idx, extra_flags_be16);
+        let nsge_sh = shl_u32(b, nsge, 8);
+        let op_nsge = or_u32(b, op, nsge_sh);
+        let fl_sh = shl_u32(b, flags_be16, 16);
+        let dw2 = or_u32(b, op_nsge, fl_sh);
+        let q0 = b.frag4(post_idx, zero, dw2, zero);
+        b.store_global_c(wqe, 0, q0, MemTy::B128, false, CachePolicy::SYSTEM);
+    }
+
+    /// Write one 64-byte `IONIC_V2_OP_RDMA_WRITE` (or `RDMA_READ`) WQE at `post_idx` using
+    /// 3× `global_store_dwordx4` (`B128`) and return its 64-bit doorbell value.
     #[allow(clippy::too_many_arguments)]
     pub fn post_rdma_rw(
         &self,
@@ -796,26 +1061,9 @@ impl IonicEndpoint {
         bytes: ValueId,
     ) -> U64 {
         let wqe = self.wqe_ptr(b, post_idx);
-        let zero = b.c_i32(0);
-        store_u64_sys(b, wqe, 0, U64 { lo: post_idx, hi: zero });
-        store_u32_sys(b, wqe, 12, zero);
-
-        let rhi_be = bswap32(b, raddr.hi);
-        let rlo_be = bswap32(b, raddr.lo);
-        let rkey_be = bswap32(b, rkey);
-        let len_be = bswap32(b, bytes);
-        let lhi_be = bswap32(b, laddr.hi);
-        let llo_be = bswap32(b, laddr.lo);
-        let lkey_be = bswap32(b, lkey);
-
-        store_u32_sys(b, wqe, 16, rhi_be);
-        store_u32_sys(b, wqe, 20, rlo_be);
-        store_u32_sys(b, wqe, 24, rkey_be);
-        store_u32_sys(b, wqe, 28, len_be);
-        store_u32_sys(b, wqe, 32, lhi_be);
-        store_u32_sys(b, wqe, 36, llo_be);
-        store_u32_sys(b, wqe, 40, len_be);
-        store_u32_sys(b, wqe, 44, lkey_be);
+        self.write_rdma_rw_body(b, wqe, laddr, lkey, raddr, rkey, bytes);
+        // Drain body stores before publishing COLOR bit in header (Hazard #2, zero L2 writeback).
+        b.wait_vm(0);
 
         let has_sge = b.cmp(CmpPred::Ne, CmpTy::U32, bytes, 0i32);
         let nsge = b.let_(Op::Select {
@@ -826,21 +1074,35 @@ impl IonicEndpoint {
         });
         let op = if is_read { IONIC_V2_OP_RDMA_READ } else { IONIC_V2_OP_RDMA_WRITE };
         let extra = if cqe_signal { IONIC_FLAG_SIG_BE16 } else { 0 };
-        let flags_be16 = self.wqe_flags_be16(b, post_idx, extra);
-        let nsge_sh = shl_u32(b, nsge, 8);
-        let op_nsge = or_u32(b, op, nsge_sh);
-        let fl_sh = shl_u32(b, flags_be16, 16);
-        let dw2 = or_u32(b, op_nsge, fl_sh);
-
-        b.fence_system_release();
-        store_u32_sys(b, wqe, 8, dw2);
-        b.wait_vm(0);
+        self.write_wqe_hdr(b, wqe, post_idx, op, nsge, extra);
 
         let next = b.add_i32(post_idx, 1i32);
         self.dbr_val_for(b, next)
     }
 
-    /// Write one 64-byte `IONIC_V2_OP_ATOMIC_FA` (64-bit remote fetch-add) WQE at `post_idx`.
+    /// Write one 64-byte `IONIC_V2_OP_RDMA_WRITE` inline WQE (1..8 bytes) using 3× `B128`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn post_write_inline(
+        &self,
+        b: &mut FnBuilder,
+        post_idx: ValueId,
+        cqe_signal: bool,
+        raddr: U64,
+        rkey: ValueId,
+        val: U64,
+        bytes: ValueId,
+    ) -> U64 {
+        let wqe = self.wqe_ptr(b, post_idx);
+        self.write_inline_body(b, wqe, raddr, rkey, val, bytes);
+        b.wait_vm(0);
+        let zero = b.c_i32(0);
+        let extra = IONIC_FLAG_INL_BE16 | if cqe_signal { IONIC_FLAG_SIG_BE16 } else { 0 };
+        self.write_wqe_hdr(b, wqe, post_idx, IONIC_V2_OP_RDMA_WRITE, zero, extra);
+        let next = b.add_i32(post_idx, 1i32);
+        self.dbr_val_for(b, next)
+    }
+
+    /// Write one 64-byte `IONIC_V2_OP_ATOMIC_FA` (64-bit remote fetch-add) WQE using 4× `B128`.
     #[allow(clippy::too_many_arguments)]
     pub fn post_atomic_fa(
         &self,
@@ -852,44 +1114,95 @@ impl IonicEndpoint {
         add_val: U64,
     ) -> U64 {
         let wqe = self.wqe_ptr(b, post_idx);
-        let zero = b.c_i32(0);
-        store_u64_sys(b, wqe, 0, U64 { lo: post_idx, hi: zero });
-        store_u32_sys(b, wqe, 12, zero);
-
-        let rhi_be = bswap32(b, raddr.hi);
-        let rlo_be = bswap32(b, raddr.lo);
-        let rkey_be = bswap32(b, rkey);
-        let ahi_be = bswap32(b, add_val.hi);
-        let alo_be = bswap32(b, add_val.lo);
-        let ilkey_be = bswap32(b, self.ibuf_lkey);
-        let ihi_be = bswap32(b, self.ibuf_va.hi);
-        let ilo_be = bswap32(b, self.ibuf_va.lo);
-
-        store_u32_sys(b, wqe, 16, rhi_be);
-        store_u32_sys(b, wqe, 20, rlo_be);
-        store_u32_sys(b, wqe, 24, rkey_be);
-        store_u32_sys(b, wqe, 28, ahi_be);
-        store_u32_sys(b, wqe, 32, alo_be);
-        store_u32_sys(b, wqe, 36, zero); // compare_high
-        store_u32_sys(b, wqe, 40, zero); // compare_low
-        store_u32_sys(b, wqe, 44, ilkey_be);
-        store_u32_sys(b, wqe, 48, ihi_be);
-        store_u32_sys(b, wqe, 52, ilo_be);
-
-        let extra = if cqe_signal { IONIC_FLAG_SIG_BE16 } else { 0 };
-        let flags_be16 = self.wqe_flags_be16(b, post_idx, extra);
-        let fl_sh = shl_u32(b, flags_be16, 16);
-        let dw2 = or_u32(b, IONIC_V2_OP_ATOMIC_FA | (1 << 8), fl_sh);
-
-        b.fence_system_release();
-        store_u32_sys(b, wqe, 8, dw2);
+        self.write_atomic_fa_body(b, wqe, raddr, rkey, add_val);
         b.wait_vm(0);
-
+        let one = b.c_i32(1);
+        let extra = if cqe_signal { IONIC_FLAG_SIG_BE16 } else { 0 };
+        self.write_wqe_hdr(b, wqe, post_idx, IONIC_V2_OP_ATOMIC_FA, one, extra);
         let next = b.add_i32(post_idx, 1i32);
         self.dbr_val_for(b, next)
     }
 
-    /// Serialized system-scope doorbell ring (`wq.dbrAddr`) + `dbTouchIdx` update.
+    /// **Single-Owner / Caller-Ordered Batch Fast Path** (`RDMA_WRITE` + 8-byte inline
+    /// `RDMA_WRITE_INLINE` ready/signal on the SAME RC QP).
+    ///
+    /// Eliminates per-post `atomic_add(postIdx)`, `postSendLock` (`SwapU32`), and redundant
+    /// `buffer_wbl2` fences while preserving every hardware ordering invariant:
+    /// - Hazard #1 (payload visibility): 1× `fence_system_release` + `wait_vm(0)` before doorbell.
+    /// - Hazard #2 (speculative SQ prefetch): all WQE bodies (`off 16..47`) drained via `wait_vm(0)`
+    ///   BEFORE either WQE header (`off 0..15`, carrying `COLOR`) is written.
+    /// - Hazard #3 (MMIO coalescing): caller invokes from a single active lane (`with_lane0`).
+    /// - Hazard #4 (SQ ring wrap-around): `ensure_sq_credit(idx0, 2)` drains CQ if SQ is full.
+    /// - Hazard #5 (remote ordering): both WQEs posted on the same RC QP -> strict posted-write order.
+    /// - Hazard #7 (persistence): `postIdx` and `dbTouchIdx` persisted (`SYSTEM` + `wait_vm(0)`).
+    ///
+    /// Returns `end_idx = idx0 + 2` for optional caller `quiet_until(end_idx)`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn post_batch_put_inline_signal(
+        &self,
+        b: &mut FnBuilder,
+        laddr: U64,
+        lkey: ValueId,
+        raddr: U64,
+        rkey: ValueId,
+        bytes: ValueId,
+        sig_raddr: U64,
+        sig_rkey: ValueId,
+        sig_val: U64,
+        ccqe: bool,
+        abi: &MoriRdmaAbi,
+    ) -> ValueId {
+        let idx0 = load_u32_sys(b, self.wq_ptr, abi.wq_post_idx);
+        self.ensure_sq_credit(b, idx0, 2, ccqe, abi);
+
+        let idx1 = b.add_i32(idx0, 1i32);
+        let idx2 = b.add_i32(idx0, 2i32);
+        let wqe0 = self.wqe_ptr(b, idx0);
+        let wqe1 = self.wqe_ptr(b, idx1);
+
+        // 1. Write BOTH 64B WQE bodies back-to-back (4x global_store_dwordx4 in flight!).
+        let eight = b.c_i32(8);
+        self.write_rdma_rw_body(b, wqe0, laddr, lkey, raddr, rkey, bytes);
+        self.write_inline_body(b, wqe1, sig_raddr, sig_rkey, sig_val, eight);
+        // 2. Drain body stores BEFORE flipping COLOR bit in headers (Hazard #2, zero L2 flush).
+        b.wait_vm(0);
+
+        // 3. Write BOTH WQE headers back-to-back (2x global_store_dwordx4; CQE_SIG on last WQE).
+        let has_sge = b.cmp(CmpPred::Ne, CmpTy::U32, bytes, 0i32);
+        let nsge0 = b.let_(Op::Select {
+            ty: DType::I32,
+            cond: Opnd::Val(has_sge),
+            a: Opnd::I32(1),
+            b: Opnd::I32(0),
+        });
+        let zero = b.c_i32(0);
+        self.write_wqe_hdr(b, wqe0, idx0, IONIC_V2_OP_RDMA_WRITE, nsge0, 0);
+        self.write_wqe_hdr(
+            b,
+            wqe1,
+            idx1,
+            IONIC_V2_OP_RDMA_WRITE,
+            zero,
+            IONIC_FLAG_INL_BE16 | IONIC_FLAG_SIG_BE16,
+        );
+
+        // 4. ONE system release fence + wait_vm(0) flushes BOTH payload L2 + both WQEs (Hazard #1).
+        b.fence_system_release();
+        b.wait_vm(0);
+
+        // 5. ONE 64-bit PCIe MMIO doorbell write (single-owner: zero lock / zero atomic!).
+        let dbr_val = self.dbr_val_for(b, idx2);
+        store_u64_sys(b, self.dbr_addr, 0, dbr_val);
+
+        // 6. Persist postIdx & dbTouchIdx for next launch / CUDA Graph replay (Hazard #7).
+        let both_idx = U64 { lo: idx2, hi: idx2 }; // off 0 = postIdx, off 4 = dbTouchIdx (adjacent!)
+        store_u64_sys(b, self.wq_ptr, abi.wq_post_idx, both_idx);
+        b.wait_vm(0);
+
+        idx2
+    }
+
+    /// Serialized system-scope doorbell ring (`wq.dbrAddr`, multi-producer safe) + `dbTouchIdx` update.
     pub fn ring_doorbell(
         &self,
         b: &mut FnBuilder,
@@ -901,11 +1214,14 @@ impl IonicEndpoint {
             ptr_add_remote(b, self.wq_ptr, abi.wq_post_send_lock as i32, "mori wq.postSendLock");
         acquire_lock(b, lock_ptr);
         b.fence_system_release();
+        b.wait_vm(0);
         store_u64_sys(b, self.dbr_addr, 0, dbr_val);
         b.wait_vm(0);
         store_u32_sys(b, self.wq_ptr, abi.wq_db_touch_idx, to_idx);
         b.wait_vm(0);
-        release_lock(b, lock_ptr);
+        // Release with SYSTEM (`sc0 sc1`) store so all XCDs observe unlock immediately.
+        store_u32_sys(b, lock_ptr, 0, 0i32);
+        b.wait_vm(0);
     }
 
     /// Poll Ionic CQ until `doneIdx` reaches `target_idx`.

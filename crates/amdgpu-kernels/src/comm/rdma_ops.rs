@@ -35,8 +35,12 @@ pub fn by_name(name: &str) -> Option<Function> {
         "mori_rdma_proxy_put_signal" => Some(build_proxy_put_signal(name)),
         "mori_rdma_proxy_rail_barrier" => Some(build_proxy_rail_barrier(name)),
         "mori_rdma_proxy_hier_a2a" => Some(build_proxy_hier_a2a(name)),
-        "mori_rdma_ionic_put_signal_ccqe" => Some(build_ionic_put_signal(name, true)),
-        "mori_rdma_ionic_put_signal_ring" => Some(build_ionic_put_signal(name, false)),
+        "mori_rdma_ionic_put_signal_ccqe" => Some(build_ionic_put_signal(name, true, false)),
+        "mori_rdma_ionic_put_signal_ring" => Some(build_ionic_put_signal(name, false, false)),
+        "mori_rdma_ionic_put_signal_fast_ccqe" => Some(build_ionic_put_signal(name, true, true)),
+        "mori_rdma_ionic_put_signal_fast_ring" => Some(build_ionic_put_signal(name, false, true)),
+        "mori_rdma_ionic_hier_a2a_ccqe" => Some(build_ionic_hier_a2a(name, true)),
+        "mori_rdma_ionic_hier_a2a_ring" => Some(build_ionic_hier_a2a(name, false)),
         _ => None,
     }
 }
@@ -399,10 +403,14 @@ fn build_proxy_hier_a2a(name: &str) -> Function {
     b.finish()
 }
 
-/// Direct GPU-initiated Pensando Ionic / AMD Pollara IBGDA Put + Atomic Signal + Doorbell + Quiet.
+/// Direct GPU-initiated Pensando Ionic / AMD Pollara IBGDA Put + Signal + Doorbell + Quiet.
+///
+/// - `fast = false`: multi-producer locked baseline (`reserve_wqe` atomic + `ATOMIC_FA` + `postSendLock`).
+/// - `fast = true`: single-owner batch fast path (`post_batch_put_inline_signal`: 0 atomics, 0 locks,
+///   6× `global_store_dwordx4` B128 WQE stores, 1× `buffer_wbl2 sc0 sc1`, 1× 64-bit PCIe MMIO doorbell).
 ///
 /// Launch: grid `(1, 1, 1)`, block `(64, 1, 1)`.
-fn build_ionic_put_signal(name: &str, ccqe: bool) -> Function {
+fn build_ionic_put_signal(name: &str, ccqe: bool, fast: bool) -> Function {
     let abi = MoriCcoAbi::default();
     let rabi = MoriRdmaAbi::default();
     let mut b = FnBuilder::new(name, 64);
@@ -445,13 +453,21 @@ fn build_ionic_put_signal(name: &str, ccqe: bool) -> Function {
         let sig_raddr = iw.mr_addr(b, sig_off);
         let rkey = iw.rkey(b, peer_rank);
 
-        let idx0 = ep_dev.reserve_wqe(b, 2, &rabi);
-        let idx1 = b.add_i32(idx0, 1i32);
-        let idx2 = b.add_i32(idx0, 2i32);
-        let _ = ep_dev.post_rdma_rw(b, idx0, false, false, laddr, iw.lkey, raddr, rkey, bytes);
-        let one = U64 { lo: b.c_i32(1), hi: b.c_i32(0) };
-        let dbr_val = ep_dev.post_atomic_fa(b, idx1, true, sig_raddr, rkey, one);
-        ep_dev.ring_doorbell(b, dbr_val, idx2, &rabi);
+        let end_idx = if fast {
+            ep_dev.post_batch_put_inline_signal(
+                b, laddr, iw.lkey, raddr, rkey, bytes, sig_raddr, rkey, ep64, ccqe, &rabi,
+            )
+        } else {
+            let idx0 = ep_dev.reserve_wqe(b, 2, &rabi);
+            ep_dev.ensure_sq_credit(b, idx0, 2, ccqe, &rabi);
+            let idx1 = b.add_i32(idx0, 1i32);
+            let idx2 = b.add_i32(idx0, 2i32);
+            let _ = ep_dev.post_rdma_rw(b, idx0, false, false, laddr, iw.lkey, raddr, rkey, bytes);
+            let one = U64 { lo: b.c_i32(1), hi: b.c_i32(0) };
+            let dbr_val = ep_dev.post_atomic_fa(b, idx1, true, sig_raddr, rkey, one);
+            ep_dev.ring_doorbell(b, dbr_val, idx2, &rabi);
+            idx2
+        };
 
         let wp = b.cmp(CmpPred::Ne, CmpTy::I32, wait_peer, 0i32);
         let do_w = lane0_cond(b, wp);
@@ -463,11 +479,202 @@ fn build_ionic_put_signal(name: &str, ccqe: bool) -> Function {
         let fp = b.cmp(CmpPred::Ne, CmpTy::I32, do_flush, 0i32);
         let do_f = lane0_cond(b, fp);
         b.begin_if(do_f);
-        ep_dev.quiet_until(b, idx2, ccqe, &rabi);
+        ep_dev.quiet_until(b, end_idx, ccqe, &rabi);
         b.end_if();
 
         local_store_u32(b, ep_ptr, ep);
     });
+    b.barrier();
+    b.finish()
+}
+
+/// Direct GPU-initiated Pensando Ionic IBGDA **Single-Kernel Hierarchical 2-Stage Multi-Node All-to-All**.
+///
+/// Same 2-stage zero-Stage-3-copy architecture and exact 72-byte ABI as `mori_rdma_proxy_hier_a2a`,
+/// replacing `ccoProxy` with direct GPU-to-NIC `IonicEndpoint::post_batch_put_inline_signal`
+/// (zero CPU proxy thread, 0 atomics/locks on SQ, `B128` WQE stores, 1× `buffer_wbl2` + 1× doorbell).
+fn build_ionic_hier_a2a(name: &str, ccqe: bool) -> Function {
+    let abi = MoriCcoAbi::default();
+    let rabi = MoriRdmaAbi::default();
+    let mut b = FnBuilder::new(name, 256);
+
+    b.arg("dev_comm", DType::Ptr, 0, 8);
+    b.arg("win", DType::Ptr, 8, 8);
+    b.arg("rank", DType::I32, 16, 4);
+    b.arg("world_size", DType::I32, 20, 4);
+    b.arg("lsa_rank", DType::I32, 24, 4);
+    b.arg("lsa_size", DType::I32, 28, 4);
+    b.arg("my_node", DType::I32, 32, 4);
+    b.arg("num_nodes", DType::I32, 36, 4);
+    b.arg("qp_idx", DType::I32, 40, 4);
+    b.arg("slab_bytes", DType::I32, 44, 4);
+    b.arg("send_off", DType::I32, 48, 4);
+    b.arg("stage_off", DType::I32, 52, 4);
+    b.arg("recv_off", DType::I32, 56, 4);
+    b.arg("bar_off", DType::I32, 60, 4);
+    b.arg("sig_off", DType::I32, 64, 4);
+    b.arg("epoch_off", DType::I32, 68, 4);
+
+    let dev_comm = b.let_(Op::KernargPtr { offset: 0 });
+    let win_ptr = b.let_(Op::KernargPtr { offset: 8 });
+    let rank = b.let_(Op::KernargI32 { offset: 16 });
+    let world_size = b.let_(Op::KernargI32 { offset: 20 });
+    let lsa_rank = b.let_(Op::KernargI32 { offset: 24 });
+    let lsa_size = b.let_(Op::KernargI32 { offset: 28 });
+    let my_node = b.let_(Op::KernargI32 { offset: 32 });
+    let num_nodes = b.let_(Op::KernargI32 { offset: 36 });
+    let qp_idx = b.let_(Op::KernargI32 { offset: 40 });
+    let slab_bytes = b.let_(Op::KernargI32 { offset: 44 });
+    let send_off = b.let_(Op::KernargI32 { offset: 48 });
+    let stage_off = b.let_(Op::KernargI32 { offset: 52 });
+    let recv_off = b.let_(Op::KernargI32 { offset: 56 });
+    let bar_off = b.let_(Op::KernargI32 { offset: 60 });
+    let sig_off = b.let_(Op::KernargI32 { offset: 64 });
+    let epoch_off = b.let_(Op::KernargI32 { offset: 68 });
+
+    let tid = b.let_(Op::WorkitemId);
+    let lane = Lane::from_tid(&mut b, tid);
+    let bid = b.let_(Op::WorkgroupIdX);
+
+    let w = Window::load(&mut b, win_ptr, &abi);
+
+    let dv = b.begin_loop(&[(DType::I32, Opnd::I32(0)), (DType::I32, Opnd::Val(bid))]);
+    let (v_dn, v_dl) = (dv[0], dv[1]);
+    let lt = b.cmp(CmpPred::Lt, CmpTy::I32, Opnd::Var(v_dl), lsa_size);
+    b.break_if(lt);
+    let ndn = b.add_i32(Opnd::Var(v_dn), 1i32);
+    let ndl = b.bin(BinOp::SubU32, Opnd::Var(v_dl), lsa_size);
+    b.set_var(v_dn, ndn);
+    b.set_var(v_dl, ndl);
+    b.end_loop();
+    let d_node = {
+        let v = b.add_i32(Opnd::Var(v_dn), 0i32);
+        let u = b.read_first_lane(v);
+        b.bitcast_i32(u)
+    };
+    let d_lsa = {
+        let v = b.add_i32(Opnd::Var(v_dl), 0i32);
+        let u = b.read_first_lane(v);
+        b.bitcast_i32(u)
+    };
+
+    // Stage 1: Intra-node xGMI P2P push16 (CachePolicy::SYSTEM -> globally visible in HBM across all 8 XCDs!)
+    let src_ptr = w.lsa_ptr_indexed(&mut b, lsa_rank, send_off, bid, slab_bytes);
+    let is_local_node = b.cmp(CmpPred::Eq, CmpTy::I32, d_node, my_node);
+    let node_slab = b.mul_i32(lsa_size, slab_bytes);
+    let stage_dst_off = b.bind_i32(
+        ev(stage_off) + ev(d_node) * ev(node_slab) + ev(lsa_rank) * ev(slab_bytes),
+    );
+    let recv_dst_off = b.bind_i32(ev(recv_off) + ev(rank) * ev(slab_bytes));
+    let dst_off_r = b.let_(Op::Select {
+        ty: DType::I32,
+        cond: Opnd::Val(is_local_node),
+        a: Opnd::Val(recv_dst_off),
+        b: Opnd::Val(stage_dst_off),
+    });
+    let dst_off = {
+        let u = b.read_first_lane(dst_off_r);
+        b.bitcast_i32(u)
+    };
+    let dst_ptr = w.lsa_ptr(&mut b, d_lsa, dst_off);
+
+    cu_copy_b128(&mut b, src_ptr, dst_ptr, slab_bytes, tid, 256, true);
+    b.wait_vm(0);
+    b.barrier();
+
+    let is_w0 = b.bind_cond(lane.wave().eq(0));
+    b.begin_if(is_w0);
+    with_lane0(&mut b, |b| {
+        let done_off = b.add_i32(bar_off, 64i32);
+        let done_ptr = w.lsa_ptr(b, lsa_rank, done_off);
+        let done_old = b.atomic_global(AtomicOp::AddU32, done_ptr, 0, 1i32, true).unwrap();
+        let done_old = b.read_first_lane(done_old);
+        let done_seq = b.add_i32(done_old, 1i32);
+        let all_done = b.cmp(CmpPred::Eq, CmpTy::I32, done_seq, world_size);
+        b.begin_if(all_done);
+        {
+            let neg_w = b.bin(BinOp::SubU32, 0i32, world_size);
+            b.atomic_global(AtomicOp::AddU32, done_ptr, 0, neg_w, false);
+            b.exec_all();
+
+            let w_b = Window::load(b, win_ptr, &abi);
+            let (ep, ep_ptr) = call_epoch(b, &w_b, lsa_rank, epoch_off);
+            let multi_gpu = b.cmp(CmpPred::Gt, CmpTy::I32, lsa_size, 1i32);
+            b.begin_if(multi_gpu);
+            cu_all_to_all_barrier(b, &w_b, lsa_rank, lsa_size, bar_off, ep, tid, false);
+            b.end_if();
+
+            // Stage 2: Direct GPU-Initiated Ionic IBGDA Single-Owner Batch Fast Path!
+            with_lane0(b, |b| {
+                let iw = IbgdaWin::load(b, win_ptr, &rabi);
+                let ep64 = U64 { lo: ep, hi: b.c_i32(0) };
+                let my_sig_sh = b.shl_i32(my_node, 3);
+                let my_sig_off = b.add_i32(sig_off, my_sig_sh);
+                let sig_raddr = iw.mr_addr(b, my_sig_off);
+                let my_node_off = b.mul_i32(my_node, node_slab);
+                let rdma_dst_off = b.add_i32(recv_off, my_node_off);
+                let raddr = iw.mr_addr(b, rdma_dst_off);
+
+                // Post direct IBGDA RDMA Write + Inline Signal to every remote node's same-rail peer
+                let sv = b.begin_loop(&[(DType::I32, Opnd::I32(0))]);
+                let vrn = sv[0];
+                let done_s = b.cmp(CmpPred::Ge, CmpTy::I32, Opnd::Var(vrn), num_nodes);
+                b.break_if(done_s);
+                let rn = b.add_i32(Opnd::Var(vrn), 0i32);
+                let ne_s = b.cmp(CmpPred::Ne, CmpTy::I32, rn, my_node);
+                let is_rem = lane0_cond(b, ne_s);
+                b.begin_if(is_rem);
+                let rbase = b.mul_i32(rn, lsa_size);
+                let rail_peer = b.add_i32(rbase, lsa_rank);
+                let rn_off = b.mul_i32(rn, node_slab);
+                let rdma_src_off = b.add_i32(stage_off, rn_off);
+                let laddr = iw.mr_addr(b, rdma_src_off);
+                let rkey = iw.rkey(b, rail_peer);
+                let ep_dev = IonicEndpoint::load(b, dev_comm, rail_peer, qp_idx, &rabi);
+                let _ = ep_dev.post_batch_put_inline_signal(
+                    b, laddr, iw.lkey, raddr, rkey, node_slab, sig_raddr, rkey, ep64, ccqe, &rabi,
+                );
+                b.end_if();
+                let rn1 = b.add_i32(rn, 1i32);
+                b.set_var(vrn, rn1);
+                b.end_loop();
+
+                // Wait for every remote node's reciprocal signal AND drain our outgoing QP CQ (Hazard #6!)
+                let wv = b.begin_loop(&[(DType::I32, Opnd::I32(0))]);
+                let wrn = wv[0];
+                let done_w = b.cmp(CmpPred::Ge, CmpTy::I32, Opnd::Var(wrn), num_nodes);
+                b.break_if(done_w);
+                let rn = b.add_i32(Opnd::Var(wrn), 0i32);
+                let ne_w = b.cmp(CmpPred::Ne, CmpTy::I32, rn, my_node);
+                let is_rem = lane0_cond(b, ne_w);
+                b.begin_if(is_rem);
+                let rsh = b.shl_i32(rn, 3);
+                let r_sig_off = b.add_i32(sig_off, rsh);
+                let sp = w_b.lsa_ptr(b, lsa_rank, r_sig_off);
+                wait_window_signal_u64(b, sp, ep64);
+                let rbase = b.mul_i32(rn, lsa_size);
+                let rail_peer = b.add_i32(rbase, lsa_rank);
+                let ep_dev = IonicEndpoint::load(b, dev_comm, rail_peer, qp_idx, &rabi);
+                let tgt = amdgpu_stage::mori_rdma::load_u32_sys(b, ep_dev.wq_ptr, rabi.wq_post_idx);
+                ep_dev.quiet_until(b, tgt, ccqe, &rabi);
+                b.end_if();
+                let rn1 = b.add_i32(rn, 1i32);
+                b.set_var(wrn, rn1);
+                b.end_loop();
+            });
+
+            let bar2_off = b.add_i32(bar_off, 128i32);
+            b.begin_if(multi_gpu);
+            cu_all_to_all_barrier(b, &w_b, lsa_rank, lsa_size, bar2_off, ep, tid, false);
+            b.end_if();
+            with_lane0(b, |b| {
+                local_store_u32(b, ep_ptr, ep);
+            });
+            b.exec_set(1);
+        }
+        b.end_if();
+    });
+    b.end_if();
     b.barrier();
     b.finish()
 }

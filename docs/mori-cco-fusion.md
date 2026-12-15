@@ -307,32 +307,60 @@ HIP_VISIBLE_DEVICES=0,1,2,3 MORI_ENABLE_SDMA=1 MORI_SOCKET_IFNAME=lo \
 1. **`ProxyCtx`（`ccoProxy` KIWI SPSC LL8 GPU→Host-Proxy RDMA）**：
    - 数据面全程 **GPUDirect RDMA 零拷贝**（对称 GPU HBM 窗口通过 `ibv_reg_dmabuf_mr` 注册），控制面通过主机内存 RC QP 驱动，**无需 `amd-peermem` 或 dmabuf CQ 环**，可直接运行于 8 轨 AMD Pollara AINIC（`ionic_0..ionic_7`）及主流 RoCEv2 集群。
    - 原生发射 64B LL8 环行（`4× global_store_dwordx4 ... sc0 sc1`）支持 `put`（1 行）、`put_signal`（2 行，同 QP 融合 RDMA Write + `WindowSignalSet`/`WindowSignalAdd`）、`signal`、`put_value` 与 `flush`（`atomic_add_u64` ticket + `flushDone` 等待）。
-2. **`IonicEndpoint`（`ccoGda` Direct GPU-to-NIC Pensando Ionic IBGDA）**：
-   - 原生发射 64B 大端 `ionic_v1_wqe`（`IONIC_V2_OP_RDMA_WRITE=0x21`、`RDMA_READ=0x02`、`ATOMIC_FA=0x05`，末 dword `fence_system_release` + `sc0 sc1` 发布 `COLOR`/`SIG` 标志）、64-bit 门铃写与 `IONIC_CCQE` / 环形 `ionic_v1_cqe` 完成轮询。
+2. **`IonicEndpoint`（`ccoGda` Direct GPU-to-NIC Pensando Ionic IBGDA — 向量化 `B128` + Single-Owner Batch Fast Path）**：
+   - 彻底去除了三网卡运行时分发与 bitcode 链接；提供 `IonicEndpoint::from_raw(...)`（0 跳 kernarg 直传）及全部采用 **`global_store_dwordx4`（`B128`）** 向量化写入 64B 大端 `ionic_v1_wqe`（`RDMA_WRITE` / `RDMA_WRITE_INLINE` / `RDMA_READ` / `ATOMIC_FA`）。
+   - **Single-Owner Batch Fast Path（`post_batch_put_inline_signal`）**：针对单生产者 QP 彻底去掉 `atomic_add(postIdx)` 与 `postSendLock`；先并发拍入 `data put + 8B inline ready/signal put` 的全部 WQE body（4× `B128`）→ `1× wait_vm(0)`（防 NIC 预取撕裂 `COLOR` 位）→ 拍入 2× `B128` WQE header → **末尾统一 1 次 `buffer_wbl2 sc0 sc1` + 1 次 64-bit PCIe MMIO 门铃写** + 1 次 `B64` 持久化 `postIdx|dbTouchIdx`，并内置 `ensure_sq_credit` 防 SQ 环回绕覆盖。
+   - 多生产者安全路径 `ring_doorbell` 亦使用 `CachePolicy::SYSTEM`（`sc0 sc1`）释放 `postSendLock`，避免 8-XCD 环境下 L2 锁陈旧死锁。
 
-### 6.1 2 节点 RoCEv2 网络拓扑探查结果（Node A ↔ Node B）
+### 6.1 2 节点 RoCEv2 网络拓扑探查与实测（Rail-Only 与 Full-Mesh 双验证）
 
-遵循 `ROCm/mori` `cluster-network-topology` 方法论（同次分配正对照 + IP/RDMA 双层分离判定）：
-- **网卡配置**：每节点 8× 400 Gb/s AMD Pollara AINIC（`ionic_0..ionic_7`，IPv6 ULA RoCEv2，global GID index 1）。因测试节点间一侧 netdev MTU=1500、另一侧 MTU=9000，QP 协商使用 `MORI_IB_PATH_MTU=1024`。
-- **IPv6 层 8×8 矩阵**：**64 / 64 `OK`**（全互联路由）。
-- **RDMA 层判定（`ib_write_bw -x 1 -m 1024`）**：
-  - **同号网卡（Same-Rail `ionic_i ↔ ionic_i`）**：**8 / 8 全部 `OK`**（`64.61 – 71.25 Gb/s` 单 QP 实测带宽）。
-  - **跨号网卡（Cross-Rail `ionic_0 ↔ ionic_1`）**：`status 12 (RETRY_EXC_ERR)` → 典型 **IP Full-Mesh、RDMA Rail-Only** 拓扑。
+遵循 `ROCm/mori` `cluster-network-topology` 方法论（同次分配正对照 + IP/RDMA 双层分离判定），已在两类 2×8=16× MI355X（8 轨 AMD Pollara `ionic_0..ionic_7`）集群上完成全链路真机校验：
+- **拓扑 A（IP Full-Mesh / RDMA Rail-Only，MTU 协商 `1024`，无 `amd-peermem`）**：验证 `ccoProxy` 路径（`connection="rail"`），8 / 8 同轨达 ~94%–96% 线速。
+- **拓扑 B（IP + RDMA 双层 Full-Mesh，MTU `9000` / 4096B RoCE MTU，含 `ib_peer_mem` + `ionic_dv_pd_set_dmabuf_alloc` + `IONIC_CCQE`）**：验证 **Direct GPU-Initiated `IonicEndpoint` IBGDA** 全部 9 个内核（含 `ionic_fast` vs `ionic_locked` A/B、跨轨 Cross-Rail 与 16-GPU `mori_rdma_ionic_hier_a2a_ccqe`）。
 
 ### 6.2 2 节点 × 8 卡（16× MI355X）真机实测结果（`python/tests/test_mori_rdma_2node.py`）
 
-全部 5 个跨节点 RDMA 内核通过 `amdc gpu-verify --strict`（**0 error, 0 unproven**），`verify_mori_rdma_abi()` 校验 **37 / 37** 个结构体字段精确一致。在 2 节点 × 8 卡（16× MI355X，8 轨 Pollara `ionic_0..ionic_7`）上全部通过 5× 连续随机刷新逐字节零误差校验（`bad=0`）：
+全部 **9 / 9** 个跨节点 RDMA 内核通过 `amdc gpu-verify --strict`（**0 error, 0 unproven**），`verify_mori_rdma_abi()` 校验 **37 / 37** 个结构体字段精确一致；所有测试均通过 5×–20× 连续随机刷新逐字节零误差校验（`bad=0`）：
+
+#### (1) Direct GPU-Initiated Ionic IBGDA（Full-Mesh 400 Gb/s MTU 9000，零 CPU 代理线程）
+
+| 测试项 | 规模 | `ionic_fast`（Single-Owner `B128` 批） | 对比项 | 单轨单向 RDMA 带宽 | 8 轨聚合单向 / 双向带宽 |
+|---|---|---:|---:|---:|---:|
+| P2P 4 KiB Eager / Graph (`fast` vs `locked`) | `4 KiB` | **18.15 µs / 22.09 µs** | `locked`: 20.53 / 25.45 µs (**-3.36 µs**) | 1.51 Gb/s | 12.1 / 24.1 Gb/s |
+| P2P 同轨 RDMA `Put+InlineSignal` (Graph) | `64 KiB` | **25.61 µs** | `proxy`: 24.77 µs | 20.47 Gb/s | 163.8 / 327.6 Gb/s |
+| P2P 同轨 RDMA `Put+InlineSignal` (Graph) | `256 KiB` | **32.35 µs** | `proxy`: 31.46 µs | 64.83 Gb/s | 518.6 / 1037.3 Gb/s |
+| P2P 同轨 RDMA `Put+InlineSignal` (Graph) | `1 MiB` | **58.89 µs** | `proxy`: 59.71 µs | 142.44 Gb/s | 1139.5 / 2279.1 Gb/s |
+| P2P 同轨 RDMA `Put+InlineSignal` (Graph) | `4 MiB` | **164.77 µs** | `proxy`: 167.20 µs | 203.65 Gb/s | 1629.2 / 3258.4 Gb/s |
+| P2P 同轨 RDMA `Put+InlineSignal` (Graph) | `16 MiB` | **589.23 µs** | `proxy`: 598.63 µs | **227.78 Gb/s** | **1822.3 / 3644.6 Gb/s**（~98% 线速） |
+| P2P 跨轨 **Cross-Rail** (`r → (r+1)%8`, Graph) | `64 KiB` | **30.00 µs** | `bad=0` OK | 17.48 Gb/s | — |
+| 16-GPU 单核分级 All-to-All (`ionic_hier_a2a`) | `slab=4 KiB` (`32 KiB`/轨) | **30.32 µs** | — | 8.64 Gb/s | 2.16 GB/s/GPU algbw |
+| 16-GPU 单核分级 All-to-All (`ionic_hier_a2a`) | `slab=64 KiB` (`512 KiB`/轨) | **51.15 µs** | — | 82.00 Gb/s | 20.50 GB/s/GPU algbw |
+| 16-GPU 单核分级 All-to-All (`ionic_hier_a2a`) | `slab=256 KiB` (`2 MiB`/轨) | **117.19 µs** | — | 143.16 Gb/s | 35.79 GB/s/GPU algbw |
+| 16-GPU 单核分级 All-to-All (`ionic_hier_a2a`) | `slab=1 MiB` (`8 MiB`/轨) | **375.59 µs** | — | 178.68 Gb/s | 44.67 GB/s/GPU algbw |
+| 16-GPU 单核分级 All-to-All (`ionic_hier_a2a`) | `slab=2 MiB` (`16 MiB`/轨, `512 MiB` 总交换) | **721.32 µs** | — | **186.07 Gb/s** | **46.52 GB/s/GPU algbw** |
+
+同台直接对比 Mori 原生 HIP `-O3` `ccoGda<PSD>`（`cco_scale_out.hpp` 直接编译，不含 `cco_device_wrapper.cpp` bitcode 开销；同一 `Communicator` / `RegisteredWindow`，16× MI355X）：
+
+| 对比项 | RustDSL `Ionic-Fast` | Mori `ccoGda` Immediate | 相对 Mori-Imm | Mori `ccoGda` CallerOrdered | 相对 Mori-CO |
+|---|---:|---:|---:|---:|---:|
+| **纯 WQE Post 突发（16× 异步 + 1 flush）** | **5.16 µs/op** | 5.88 µs/op | **1.14×** | 7.49 µs/op | **1.45×** |
+| **4 KiB Eager Put+Signal+Wait+Flush** | **17.42 µs** | 20.35 µs | **1.168×** (`-2.93 µs`) | 21.71 µs | **1.246×** (`-4.29 µs`) |
+| **4 KiB Graph Put+Signal+Wait+Flush** | **22.06 µs** | 25.26 µs | **1.145×** (`-3.20 µs`) | 26.76 µs | **1.213×** (`-4.70 µs`) |
+| **64 KiB Graph Put+Signal+Wait+Flush** | **26.38 µs** | 29.10 µs | **1.103×** (`-2.72 µs`) | 30.32 µs | **1.149×** (`-3.94 µs`) |
+| **256 KiB Graph Put+Signal+Wait+Flush** | **32.74 µs** | 35.88 µs | **1.096×** (`-3.14 µs`) | 37.04 µs | **1.131×** (`-4.30 µs`) |
+| **1 MiB Graph Put+Signal+Wait+Flush** | **60.04 µs** | 63.50 µs | **1.058×** (`-3.46 µs`) | 64.00 µs | **1.066×** (`-3.96 µs`) |
+| **16 MiB Graph Put+Signal+Wait+Flush** | **589.78 µs** | 604.21 µs | **1.024×** (`-14.43 µs`) | 594.95 µs | **1.009×** (`-5.17 µs`) |
+| **反汇编指令数 / SGPR 占用** | **~240 行 / 22 SGPR** | 1,402 行 / 68 SGPR | **5.8× 更小 / 3.1× 更省** | 1,032 行 / 68 SGPR | **4.3× 更小 / 3.1× 更省** |
+
+#### (2) `ccoProxy` GPU→Host-Proxy RDMA（Rail-Only MTU 1024，无需 `amd-peermem`）
 
 | 测试项 | 规模 | 实测延迟 | 单轨单向 RDMA 带宽 | 8 轨聚合单向 / 双向带宽 |
 |---|---|---:|---:|---:|
 | P2P 双向同轨 RDMA `Put+Signal` | `4 KiB` | **16.63 µs** | 1.97 Gb/s | 15.8 / 31.5 Gb/s |
-| P2P 双向同轨 RDMA `Put+Signal` | `64 KiB` | **23.19 µs** | 22.61 Gb/s | 180.9 / 361.8 Gb/s |
-| P2P 双向同轨 RDMA `Put+Signal` | `1 MiB` | **138.32 µs** | 60.64 Gb/s | 485.2 / 970.3 Gb/s |
 | P2P 双向同轨 RDMA `Put+Signal` | `16 MiB` | **1992.15 µs** | **67.37 Gb/s** | **539.0 / 1078.0 Gb/s**（~96% 线速） |
-| 16-GPU 两阶段混合全局屏障（CUDA Graph） | 16 GPUs | **21.43 µs** | — | — |
-| 16-GPU 单核分级 All-to-All (`hier_a2a`, Graph) | `slab=4 KiB` (`32 KiB`/轨) | **29.77 µs** | 8.80 Gb/s | 2.20 GB/s/GPU algbw |
-| 16-GPU 单核分级 All-to-All (`hier_a2a`, Graph) | `slab=256 KiB` (`2 MiB`/轨) | **289.66 µs** | 57.92 Gb/s | 14.48 GB/s/GPU algbw |
-| 16-GPU 单核分级 All-to-All (`hier_a2a`, Graph) | `slab=2 MiB` (`16 MiB`/轨, `512 MiB` 集群总交换) | **2122.25 µs** | **63.24 Gb/s** | **15.81 GB/s/GPU algbw**（~94% 线速） |
+| 16-GPU 两阶段混合全局屏障（Graph） | 16 GPUs | **21.43 µs** | — | — |
+| 16-GPU 单核分级 All-to-All (`proxy_hier_a2a`) | `slab=4 KiB` (`32 KiB`/轨) | **29.77 µs** | 8.80 Gb/s | 2.20 GB/s/GPU algbw |
+| 16-GPU 单核分级 All-to-All (`proxy_hier_a2a`) | `slab=2 MiB` (`16 MiB`/轨, `512 MiB` 总交换) | **2122.25 µs** | **63.24 Gb/s** | **15.81 GB/s/GPU algbw**（~94% 线速） |
 
 > **两阶段零拷贝设计要点**：`mori_rdma_proxy_hier_a2a` 在 Stage 1 通过节点内 xGMI `cu_copy_b128` 将发往远端同轨对端的 8 份分片直接聚拢至连续的 `stage[rnode][0..7]`，Stage 2 由每张卡的 Pollara AINIC 一次连续 `put_signal` 直写对端 `recv[my_node*8 ..]`，**彻底消除 Stage 3 二次搬运**，同时天然兼容 Rail-Only 与 Full-Mesh 拓扑。
 
