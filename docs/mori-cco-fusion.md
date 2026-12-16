@@ -379,31 +379,52 @@ MORI_IB_PATH_MTU=1024 MORI_ENABLE_DMABUF_REG=1 \
 
 针对 `gfx1250`（MI450，wave32、多 L2 / SE、TDM + WMMA）的架构特性，补齐了完整的节点内 Mori CCO 通信原语、独立集体通信算子与零拷贝 TDM+WMMA 通算融合内核：
 
-### 7.1 `gfx1250` 底层适配要点
+### 7.1 `gfx1250` 底层适配与根因优化要点
 - **通用指令映射（`crates/amdgpu-codegen/src/target/gfx1250/emit.rs`）**：`buffer_wbl2/inv sc0 sc1` → `global_wb/inv scope:SCOPE_SYS`（区分 `SCOPE_DEV`）；`global_atomic_{add,swap,add_x2}` 统一发射 `scope:SCOPE_DEV` + `th:TH_ATOMIC_RETURN`，保障跨多 L2 切片原子一致性。
-- **Mori CCO wave32 与 SDMA 包格式（`crates/amdgpu-stage/src/mori_cco.rs`）**：
-  - `SdmaPktCfg::gfx1250()` 严格匹配 `CCO_SDMA_SCOPE_FIELDS`（`COPY_LINEAR`: `DW0=0x1000_0001` (`npd=1`), `DW2=0x0c0c_0000` (`src/dst_scope=SYS`); `ATOMIC_ADD64`: `DW0=0x5e30_000a` (`scope=SYS`)）。
-  - wave32 ballot 仅读低 32-bit 寄存器；远程 xGMI 信号自旋（`spin_reach_u32_w(..., true)`）使用 `CachePolicy::SYSTEM`（`scope:SCOPE_SYS`）避免命中本地陈旧 L2；多 CTA 末 CTA 屏障前每个 CTA 各自执行 `fence_system_release`（`global_wb scope:SCOPE_SYS`），确保全部 SE 的远端写入落盘后再递减计数并唤醒对端。
-- **复用生产级 TDM+WMMA 主循环（`crates/amdgpu-stage/src/gemm/tdm_mx.rs`）**：新增 `G1250CommEpi::{A2aCu, AgCu, ArPartial}` 与 `build_mx_gemm_comm`，在不改动现有 `build_mx_gemm` 路径的前提下，在 epilogue 中直接通过 `global_store_b128 ... scope:SCOPE_SYS` 将 BF16 输出零拷贝直推至对端 LSA 窗口 + 末 CTA 内联 `cu_all_to_all_barrier_w(..., inv_after=true, wave32=true)`。
+- **通用 `gfx1250` `auto SWaitVm` 不排空 `storecnt`（`crates/amdgpu-codegen/src/target/gfx1250/waits.rs`）**：`gfx1250` 将 `LOAD_CNT` 与 `STORE_CNT` 硬件解耦；`sched/waits.rs` 插入的自动寄存器依赖 `SWaitVm` 仅守卫 `Kind::Load`（普通 `Kind::Store` 不写寄存器）。修复后 `auto SWaitVm` 仅发射 `s_wait_loadcnt`，不再在循环回边对远端 xGMI / HBM 流水写插入虚假的 `s_wait_storecnt 0x0`（显式 `wait_vm(0)` 仍严格双排空），直接令 4 MiB CU A2A/AG 提速 **1.78×–1.87×**（`38.8 µs → 20.7–21.7 µs`，**~800 GB/s algbw**），`GEMM+AG` CU 提速 **3×–4.3×**。
+- **Mori CCO wave32、标量 `Window::load` 与 SDMA 包格式（`crates/amdgpu-stage/src/mori_cco.rs`）**：
+  - `Window::load` 加载窗口元数据后即刻标量化至 SGPR（并提供 `lsa_ptr_uniform` 供 TDM 描述符使用），消除下游循环内元数据 load 等待并省 3–4 VGPR。
+  - `SdmaPktCfg::gfx1250()` 严格匹配 `CCO_SDMA_SCOPE_FIELDS`（`COPY_LINEAR`: `DW0=0x1000_0001` (`npd=1`), `DW2=0x0c0c_0000` (`src/dst_scope=SYS`); `ATOMIC_ADD64`: `DW0=0x5e30_000a` (`scope=SYS`)），并同步至 `put_chunks_sole_producer`。
+  - `mori_g1250_a2a_sdma` 采用多 CTA 并行本地自拷贝（消除单 CTA 4 MiB HBM 拷贝瓶颈，`99.9 µs → 28.1 µs`）；`mori_g1250_ar_bf16_{1shot,2stage}` 内联可选入口屏障（单核完成独立 AR）并加入 `world==4` 2× 展开流水加载（单迭代 8 路并发 `B128` xGMI 读 + 8 路流水广播写）。
+  - wave32 ballot 仅读低 32-bit 寄存器；多 XCD/SE 下跨 GPU/跨 CTA 自旋均使用 `CachePolicy::SYSTEM`（`scope:SCOPE_SYS`）；多 CTA 末 CTA 屏障前每个 CTA 各自执行 `fence_system_release`（`global_wb scope:SCOPE_SYS`）。
+- **MI450 专属硬件 TDM 直写对端 LSA（`crates/amdgpu-stage/src/gemm/tdm_mx.rs`）**：
+  - `build_mx_gemm_comm` 新增 `epi_tdm_store_bf16_comm_stage`（`cfg.etdm = true`）：将转置 WMMA 累加器按无 bank 冲突 `pad272` 暂存至 LDS 后，直接调用硬件 **`tensor_store_from_lds ... th:TH_STORE_NT scope:SCOPE_SYS`** 写入对端 LSA flat-VA（`GEMM+AG` 从同一份 LDS 暂存块并发发起 `world_size` 路 TDM 广播写，零重打包、零 `ds_load` gather、零 VALU 逐元素地址计算）。
 
-### 7.2 已交付 16 个 MI450（`gfx1250`）内核（16 / 16 通过 `gfx1250` 严格验证与 `hang-scan` clean）
+### 7.2 已交付 20 个 MI450（`gfx1250`）内核（20 / 20 通过 `gfx1250` 严格验证与 `hang-scan` clean）
 - **8 个独立节点内通信内核**（`crates/amdgpu-kernels/src/comm/g1250_comm.rs`）：
-  `mori_g1250_lsa_barrier`、`mori_g1250_a2a_cu`、`mori_g1250_a2a_sdma`、`mori_g1250_ag_cu`、`mori_g1250_ag_sdma_start`、`mori_g1250_ag_sdma_wait`、`mori_g1250_ar_bf16_1shot`、`mori_g1250_ar_bf16_2stage`（单核融合 Reduce-Scatter + Broadcast，最优 `2(P-1)/P` xGMI 流量）。
-- **8 个零拷贝通算融合内核**（`MXFP8` & `BF16` TDM+WMMA）：
-  `gemm_a2a_{mxfp8,bf16}_g1250_{128x128w4,256x256w4}_cu_1k`、`gemm_ag_{mxfp8,bf16}_g1250_128x128w4_cu_1k`、`gemm_ar_{mxfp8,bf16}_g1250_128x128w4_1k`。
+  `mori_g1250_lsa_barrier`、`mori_g1250_a2a_cu`、`mori_g1250_a2a_sdma`、`mori_g1250_ag_cu`、`mori_g1250_ag_sdma_start`、`mori_g1250_ag_sdma_wait`、`mori_g1250_ar_bf16_1shot`、`mori_g1250_ar_bf16_2stage`（单核融合 Reduce-Scatter + Broadcast + 内联入口屏障）。
+- **12 个零拷贝通算融合内核**（`MXFP8` & `BF16` TDM+WMMA，含 4 个硬件 TDM 直写对端 LSA 变体）：
+  - CU 直写：`gemm_a2a_{mxfp8,bf16}_g1250_{128x128w4,256x256w4}_cu_1k`、`gemm_ag_{mxfp8,bf16}_g1250_128x128w4_cu_1k`、`gemm_ar_{mxfp8,bf16}_g1250_128x128w4_1k`。
+  - **TDM 直写对端 LSA**：`gemm_a2a_mxfp8_g1250_{128x128w4,256x256w4}_tdm_1k`、`gemm_ag_mxfp8_g1250_128x128w4_tdm_1k`、`gemm_ar_mxfp8_g1250_128x128w4_tdm_1k`。
 
-### 7.3 4× MI450（`gfx1250`，`world=4`）实机验证与性能数据（5 轮 CUDA Graph 中位数，`python/tests/test_mori_g1250.py`）
+### 7.3 4× MI450（`gfx1250`，`world=4`）对照组 A/B 实机结果（5 轮中位数，同机同次运行）
 
-| 类别 | 算子 / 形状 | 实测耗时 | 对比 / 带宽 / 算力 | 精度 |
-|---|---|---:|---|---|
-| 屏障 | `mori_g1250_lsa_barrier` | **10.67 µs** | — | OK |
-| All-to-All | `slab=4 KiB / 1 MiB / 4 MiB` (`CU` vs `SDMA`) | **12.29 / 17.82 / 41.04 µs** | CU 达 **408.8 GB/s** algbw；SDMA: 22.41 / 37.08 / 103.03 µs | `bad=0` OK |
-| All-Gather | `slab=4 KiB / 64 KiB / 1 MiB / 4 MiB` (`Rust-CU` / `Rust-SDMA` vs Mori `SdmaAllGatherOp`) | **12.40 / 12.85 / 19.89 / 31.53 µs** | `<=1 MiB` CU 比 Mori-SDMA 快 **1.23×–1.82×**；`4 MiB` `Rust-SDMA` (**31.53 µs**) 比 Mori-SDMA (`35.03 µs`) 快 **1.11×** | `bad=0` OK |
-| BF16 All-Reduce | `64 KiB / 1 MiB` (`1-Shot`) / `4 MiB / 16 MiB` (`2-Stage`) | **26.32 / 27.69 / 45.96 / 139.03 µs** | `2-Stage` 在 `4/16 MiB` 比 `1-Shot` 快 **1.39× / 1.53×**，达 **120.7 GB/s** algbw | `err=0.0000` OK |
-| Fused `GEMM+A2A` (`MXFP8`) | `128×2048²` / `512×4096²` / `1024×4096²` | **21.06 / 29.83 / 59.74 µs** | `512/1024×4096²` 端到端 **575.8 / 575.1 TF/s**（含完整 4 卡 A2A + 屏障） | `rel<=0.0047` OK |
-| Fused `GEMM+A2A` (`BF16`) | `128×2048²` / `512×4096²` / `1024×4096²` | **30.72 / 51.84 / 110.44 µs** | `512/1024×4096²` 端到端 **331.4 / 311.1 TF/s** | `rel<=0.0046` OK |
-| Fused `GEMM+AG` | `BF16` `256×2048²` / `MXFP8` `256×4096²` | **203.43 / 203.33 µs** | 1-kernel 零 staging 广播 | `rel<=0.0047` OK |
-| Fused `GEMM+AR` | `BF16` `256×4096×2048` / `MXFP8` `512×4096²` | **51.65 / 64.87 µs** | 零拷贝对称 partial + 内联屏障 + AR，**264.8 TF/s** e2e | `rel<=0.0048` OK |
+#### (1) 独立集体通信：RustDSL vs RCCL vs Mori `SdmaAllGatherOp`
+
+| 集体通信 | 规模 (`slab` / `total`) | RustDSL CU | RustDSL SDMA | Mori `SdmaAllGatherOp` | RCCL | 相对 Mori | 相对 RCCL |
+|---|---|---:|---:|---:|---:|---:|---:|
+| All-to-All | `4 KiB` / `64 KiB` / `256 KiB` | **10.58 / 10.91 / 10.51 µs** | 18.17 / 18.91 / 19.03 µs | — | 30.44 / 32.67 / 45.05 µs | — | **2.88× / 3.00× / 4.29×** |
+| All-to-All | `1 MiB` / `4 MiB` | **12.22 / 21.71 µs** (`773 GB/s` algbw) | 21.03 / 28.06 µs | — | 110.24 / 140.13 µs | — | **9.02× / 6.45×** |
+| All-Gather | `4 KiB` / `64 KiB` / `256 KiB` | **11.06 / 10.64 / 10.70 µs** | 18.39 / 19.01 / 19.38 µs | 20.68 / 20.85 / 21.38 µs | 32.26 / 33.59 / 44.95 µs | **1.87× / 1.96× / 2.00×** | **2.92× / 3.16× / 4.20×** |
+| All-Gather | `1 MiB` / `4 MiB` | **12.04 / 20.74 µs** (`809 GB/s` algbw) | 21.21 / 28.03 µs | 23.08 / 29.84 µs | 112.38 / 138.95 µs | **1.92× / 1.44×** | **9.33× / 6.70×** |
+| BF16 All-Reduce | `16 KiB` / `64 KiB` / `256 KiB` / `1 MiB` | **15.41 / 15.84 / 16.46 / 18.73 µs** (`1-Shot`) | — | — | 14.09 / 14.48 / 15.17 / 18.00 µs | — | 0.91×–0.96× |
+| BF16 All-Reduce | `4 MiB` / `16 MiB` | **24.09 / 66.88 µs** (`2-Stage`) | — | — | 29.58 / 52.25 µs | — | **1.23×** / 0.78× |
+
+#### (2) 通算融合：零拷贝 Fused (`TDM Peer Store` / `CU`) vs Unfused（同款独立 TDM GEMM + RCCL）
+
+| 模式 & 精度 & Tile | 形状 (`M×N×K`) | 独立 TDM GEMM | Unfused (GEMM+RCCL) | Fused-CU | **Fused-TDM** | 相对 Unfused | 端到端有效算力 |
+|---|---|---:|---:|---:|---:|---:|---:|
+| `GEMM+A2A` `MXFP8 128×128w4` | `128×2048×2048` | 8.59 µs | 56.09 µs | 18.19 µs | **17.85 µs** | **3.14×** | 60.2 TF/s |
+| `GEMM+A2A` `MXFP8 128×128w4` | `512×4096×4096` | 16.51 µs | 87.29 µs | 27.81 µs | **27.65 µs** | **3.16×** | **621.3 TF/s** |
+| `GEMM+A2A` `MXFP8 256×256w4` | `1024×4096×4096` | 35.31 µs | 172.81 µs | 56.81 µs | **44.50 µs** (`1.28×` vs CU) | **3.88×** | **772.1 TF/s** |
+| `GEMM+A2A` `BF16 128×128w4` | `512×4096×4096` | 38.68 µs | 109.57 µs | **49.21 µs** | — | **2.23×** | 349.1 TF/s |
+| `GEMM+A2A` `BF16 256×256w4` | `1024×4096×4096` | 86.58 µs | 226.59 µs | **108.67 µs** | — | **2.09×** | 316.2 TF/s |
+| `GEMM+AG` `MXFP8 128×128w4` | `256×4096×4096` | 16.08 µs | 96.31 µs | 66.34 µs | **32.77 µs** (`2.02×` vs CU) | **2.94×** | **262.1 TF/s** |
+| `GEMM+AG` `BF16 128×128w4` | `256×2048×2048` | 19.26 µs | 66.63 µs | **46.97 µs** | — | **1.42×** | 45.7 TF/s |
+| `GEMM+AR` `MXFP8 128×128w4` | `512×4096×4096` | 16.70 µs | 47.57 µs | 40.27 µs | **39.95 µs** | **1.19×** | **430.0 TF/s** |
+| `GEMM+AR` `BF16 128×128w4` | `256×4096×2048` | 19.59 µs | 48.70 µs | **41.14 µs** | — | **1.18×** | 104.4 TF/s |
+
+所有内核均在 4× MI450 真机通过逐字节零误差校验（`bad=0`）及 FP32 参考精度校验（`MXFP8 rel <= 0.0011`，`BF16 rel <= 0.00006`）。
 
 ```bash
 # MI450 (gfx1250) 节点内通信与通算融合校验和基准

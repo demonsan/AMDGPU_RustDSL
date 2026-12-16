@@ -226,11 +226,11 @@ def main():
                 torch.cuda.synchronize()
                 err = (out.float() - ref.float()).abs().max().item()
                 rel = err / (ref.float().abs().max().item() + 1e-6)
-                assert rel < 0.03, f"Fused GEMM+A2A {quant} {tile} mismatch M={M}: err={err} rel={rel}"
+                assert rel < 0.03, f"Fused GEMM+A2A {quant} {tile} ({gop.epi}) mismatch M={M}: err={err} rel={rel}"
                 us = bench_graph(lambda: gop(a_in, b_in, sa, sb), warmup=10, iters=50, rounds=5)
                 if rank == 0:
                     tflops = (2.0 * M * N * K) / (us * 1e6)
-                    print(f"  Fused GEMM+A2A [{quant:5s} {tile}] {M:4d}x{N:4d}x{K:4d} | {us:6.2f} us ({tflops:6.1f} TF/s e2e) | rel={rel:.4f} OK", flush=True)
+                    print(f"  Fused GEMM+A2A [{quant:5s} {tile} {gop.epi:3s}] {M:4d}x{N:4d}x{K:4d} | {us:6.2f} us ({tflops:6.1f} TF/s e2e) | rel={rel:.4f} OK", flush=True)
 
         # 2b) Fused GEMM + All-Gather (BF16 & MXFP8)
         for quant, M, N, K in [("bf16", 256, 2048, 2048), ("mxfp8", 256, 4096, 4096)]:
@@ -253,11 +253,11 @@ def main():
                 torch.cuda.synchronize()
                 err = (out.float() - ref.float()).abs().max().item()
                 rel = err / (ref.float().abs().max().item() + 1e-6)
-                assert rel < 0.03, f"Fused GEMM+AG {quant} mismatch: err={err} rel={rel}"
+                assert rel < 0.03, f"Fused GEMM+AG {quant} ({gop.epi}) mismatch: err={err} rel={rel}"
                 us = bench_graph(lambda: gop(a_in, b_in, sa, sb), warmup=10, iters=50, rounds=5)
                 if rank == 0:
                     tflops = (2.0 * M * N * K) / (us * 1e6)
-                    print(f"  Fused GEMM+AG  [{quant:5s} 128x128w4] {M:4d}x{N:4d}x{K:4d} | {us:6.2f} us ({tflops:6.1f} TF/s e2e) | rel={rel:.4f} OK", flush=True)
+                    print(f"  Fused GEMM+AG  [{quant:5s} 128x128w4 {gop.epi:3s}] {M:4d}x{N:4d}x{K:4d} | {us:6.2f} us ({tflops:6.1f} TF/s e2e) | rel={rel:.4f} OK", flush=True)
 
         # 2c) Fused GEMM + All-Reduce (BF16 & MXFP8)
         for quant, M, N, K in [("bf16", 256, 4096, 2048), ("mxfp8", 512, 4096, 4096)]:
@@ -280,11 +280,11 @@ def main():
                 torch.cuda.synchronize()
                 err = (out.float() - ref.float()).abs().max().item()
                 rel = err / (ref.float().abs().max().item() + 1e-6)
-                assert rel < 0.04, f"Fused GEMM+AR {quant} mismatch: err={err} rel={rel}"
+                assert rel < 0.04, f"Fused GEMM+AR {quant} ({gop.epi}) mismatch: err={err} rel={rel}"
                 us = bench_graph(lambda: gop(a_in, b_in, sa, sb), warmup=10, iters=50, rounds=5)
                 if rank == 0:
                     tflops = (2.0 * M * N * K) / (us * 1e6)
-                    print(f"  Fused GEMM+AR  [{quant:5s} 128x128w4] {M:4d}x{N:4d}x{K:4d} | {us:6.2f} us ({tflops:6.1f} TF/s e2e) | rel={rel:.4f} OK", flush=True)
+                    print(f"  Fused GEMM+AR  [{quant:5s} 128x128w4 {gop.epi:3s}] {M:4d}x{N:4d}x{K:4d} | {us:6.2f} us ({tflops:6.1f} TF/s e2e) | rel={rel:.4f} OK", flush=True)
 
     dist.barrier()
     dist.destroy_process_group()

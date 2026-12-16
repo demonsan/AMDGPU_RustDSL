@@ -152,11 +152,12 @@ class RustG1250CommOp:
             raise ValueError(f"invalid slab_bytes={slab_bytes}")
         tr = transport
         if tr == "auto":
-            tr = "sdma" if (self._sdma_avail and slab_bytes >= (2 << 20)) else "cu"
+            tr = "sdma" if (self._sdma_avail and slab_bytes >= (8 << 20)) else "cu"
         st = _cur_stream(stream)
         if tr == "sdma":
             if self._k_a2a_sdma is None:
                 raise RuntimeError("SDMA not available (set MORI_ENABLE_SDMA=1)")
+            nctas = max(1, min(32, slab_bytes // 4096))
             self._k_a2a_sdma.launch(
                 {
                     "dev_comm": self.dev_comm.ptr,
@@ -168,8 +169,9 @@ class RustG1250CommOp:
                     "recv_off": self.recv_off,
                     "credit_off": self.CREDIT_OFF,
                     "epoch_off": self.SDMA_EP_OFF,
+                    "num_ctas": nctas,
                 },
-                (1, 1, 1),
+                (nctas, 1, 1),
                 {},
                 {},
                 st,
@@ -249,7 +251,7 @@ class RustG1250CommOp:
             raise ValueError(f"invalid slab_bytes={slab_bytes}")
         tr = transport
         if tr == "auto":
-            tr = "sdma" if (self._sdma_avail and slab_bytes >= (2 << 20)) else "cu"
+            tr = "sdma" if (self._sdma_avail and slab_bytes >= (8 << 20)) else "cu"
         st = _cur_stream(stream)
         if tr == "sdma":
             self.all_gather_sdma_start(slab_bytes, stream=st)
@@ -294,8 +296,7 @@ class RustG1250CommOp:
         if total_bytes % 4096 != 0 or total_bytes > self.max_bytes:
             raise ValueError(f"total_bytes={total_bytes} must be a multiple of 4096 <= {self.max_bytes}")
         st = _cur_stream(stream)
-        if entry_barrier:
-            self.lsa_barrier(stream=st)
+        entry_bar = 1 if entry_barrier else 0
 
         use_2stage = (
             algo == "2stage"
@@ -317,6 +318,7 @@ class RustG1250CommOp:
                     "out_off": self.recv_off,
                     "bar_off": self.BAR_OFF,
                     "epoch_off": self.EPOCH_OFF,
+                    "entry_bar": entry_bar,
                 },
                 (nctas, 1, 1),
                 {},
@@ -325,7 +327,8 @@ class RustG1250CommOp:
                 check=False,
             )
         else:
-            nctas = max(1, min(256, total_bytes // 4096))
+            max_ctas = 128 if entry_barrier else 256
+            nctas = max(1, min(max_ctas, total_bytes // 4096))
             self._k_ar1.launch(
                 {
                     "win": self.win.handle,
@@ -337,6 +340,7 @@ class RustG1250CommOp:
                     "out_off": self.recv_off,
                     "bar_off": self.BAR_OFF,
                     "epoch_off": self.EPOCH_OFF,
+                    "entry_bar": entry_bar,
                 },
                 (nctas, 1, 1),
                 {},
@@ -373,6 +377,7 @@ class RustG1250GemmCommOp:
         mode: str = "a2a",
         quant: str = "bf16",
         tile: str = "128x128w4",
+        epi: str = "auto",
     ):
         from mori.cco import CCODevCommRequirements
 
@@ -382,6 +387,12 @@ class RustG1250GemmCommOp:
             raise ValueError(f"quant must be 'bf16' or 'mxfp8', got {quant!r}")
         if tile not in ("128x128w4", "256x256w4"):
             raise ValueError(f"tile must be '128x128w4' or '256x256w4', got {tile!r}")
+        if epi not in ("auto", "tdm", "cu"):
+            raise ValueError(f"epi must be 'auto', 'tdm', or 'cu', got {epi!r}")
+
+        use_tdm = (epi == "tdm") or (epi == "auto" and quant == "mxfp8")
+        if use_tdm and quant != "mxfp8":
+            raise ValueError("TDM direct peer LSA store (`epi='tdm'`) currently supports quant='mxfp8'")
 
         self.comm = comm
         self.rank = comm.rank
@@ -392,6 +403,7 @@ class RustG1250GemmCommOp:
         self.mode = mode
         self.quant = quant
         self.tile = tile
+        self.epi = "tdm" if use_tdm else "cu"
         self.bm = 256 if tile == "256x256w4" else 128
         self.bn = self.bm
         self._closed = False
@@ -404,7 +416,8 @@ class RustG1250GemmCommOp:
             self.recv_bytes_max = self.world_size * self.slot_bytes_max
             self.out_off = self.HEADER_BYTES
             self.window_bytes = self.out_off + self.recv_bytes_max
-            kname = f"gemm_a2a_{quant}_g1250_{tile}_cu_1k"
+            sfx = "tdm_1k" if use_tdm else "cu_1k"
+            kname = f"gemm_a2a_{quant}_g1250_{tile}_{sfx}"
         elif mode == "ag":
             if n % self.bn != 0:
                 raise ValueError(f"ag requires n={n} divisible by bn={self.bn}")
@@ -413,7 +426,8 @@ class RustG1250GemmCommOp:
             self.recv_bytes_max = self.world_size * self.slot_bytes_max
             self.out_off = self.HEADER_BYTES
             self.window_bytes = self.out_off + self.recv_bytes_max
-            kname = f"gemm_ag_{quant}_g1250_128x128w4_cu_1k"
+            sfx = "tdm_1k" if use_tdm else "cu_1k"
+            kname = f"gemm_ag_{quant}_g1250_128x128w4_{sfx}"
         else:
             if n % self.bn != 0:
                 raise ValueError(f"ar requires n={n} divisible by bn={self.bn}")
@@ -422,7 +436,8 @@ class RustG1250GemmCommOp:
             self.partial_off = self.HEADER_BYTES
             self.out_off = self.partial_off + self.slot_bytes_max
             self.window_bytes = self.out_off + self.slot_bytes_max
-            kname = f"gemm_ar_{quant}_g1250_128x128w4_1k"
+            sfx = "tdm_1k" if use_tdm else "1k"
+            kname = f"gemm_ar_{quant}_g1250_128x128w4_{sfx}"
 
         reqs = CCODevCommRequirements()
         reqs.sdma_queue_count = 0
@@ -533,6 +548,7 @@ class RustG1250GemmCommOp:
                     "out_off": self.out_off,
                     "bar_off": self.AR_BAR_OFF,
                     "epoch_off": self.AR_EPOCH_OFF,
+                    "entry_bar": 0,
                 },
                 (nctas, 1, 1),
                 {},
@@ -553,6 +569,7 @@ class RustG1250GemmCommOp:
                     "out_off": self.out_off,
                     "bar_off": self.AR_BAR_OFF,
                     "epoch_off": self.AR_EPOCH_OFF,
+                    "entry_bar": 0,
                 },
                 (nctas, 1, 1),
                 {},

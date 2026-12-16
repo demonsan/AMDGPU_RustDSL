@@ -236,13 +236,26 @@ pub struct Window {
 
 impl Window {
     /// Load `ccoWindowDevice` fields from `win_ptr` (a kernarg or `RemotePtr`).
+    ///
+    /// Scalarize via `read_first_lane` right after loading so the metadata load drains once in
+    /// the prologue (never triggering an auto `s_wait_loadcnt` inside a downstream store loop)
+    /// and stays in SGPRs.
     pub fn load(b: &mut FnBuilder, win_ptr: ValueId, abi: &MoriCcoAbi) -> Self {
         let w = b.remote_ptr(win_ptr, "mori ccoWindowDevice");
         let wb = b.load_global_c(w, abi.win_base, MemTy::B64, CachePolicy::NONE);
-        let base_lo = b.frag2_lane(wb, 0);
-        let base_hi = b.frag2_lane(wb, 1);
-        let stride4g = b.load_global_c(w, abi.win_stride4g, MemTy::B32, CachePolicy::NONE);
-        let lsa_rank = b.load_global_c(w, abi.win_lsa_rank, MemTy::B32, CachePolicy::NONE);
+        let base_lo_v = b.frag2_lane(wb, 0);
+        let base_hi_v = b.frag2_lane(wb, 1);
+        let stride4g_v = b.load_global_c(w, abi.win_stride4g, MemTy::B32, CachePolicy::NONE);
+        let lsa_rank_v = b.load_global_c(w, abi.win_lsa_rank, MemTy::B32, CachePolicy::NONE);
+        b.wait_vm(0);
+        let base_lo_u = b.read_first_lane(base_lo_v);
+        let base_hi_u = b.read_first_lane(base_hi_v);
+        let stride4g_u = b.read_first_lane(stride4g_v);
+        let lsa_rank_u = b.read_first_lane(lsa_rank_v);
+        let base_lo = b.bitcast_i32(base_lo_u);
+        let base_hi = b.bitcast_i32(base_hi_u);
+        let stride4g = b.bitcast_i32(stride4g_u);
+        let lsa_rank = b.bitcast_i32(lsa_rank_u);
         Self { base_lo, base_hi, stride4g, lsa_rank }
     }
 
@@ -252,6 +265,17 @@ impl Window {
         let hi1 = b.add_i32(self.base_hi, peer_s);
         let p = U64 { lo: self.base_lo, hi: hi1 }.add_u32(b, byte_off);
         p.to_remote_ptr(b, "mori cco lsa_ptr")
+    }
+
+    /// Wave-uniform (SGPR) peer LSA pointer suitable for `gfx1250` TDM descriptors (`tensor_desc_2d`).
+    pub fn lsa_ptr_uniform(&self, b: &mut FnBuilder, peer: impl Into<Opnd>, byte_off: impl Into<Opnd>) -> ValueId {
+        let p = self.lsa_ptr(b, peer, byte_off);
+        let plo = b.ptr_lo(p);
+        let phi = b.ptr_hi(p);
+        let lo = b.read_first_lane(plo);
+        let hi = b.read_first_lane(phi);
+        let pu = b.ptr_cat(lo, hi);
+        b.remote_ptr(pu, "mori cco lsa_ptr_uniform")
     }
 
     /// Peer LSA pointer with 32-bit `base_off + idx * stride_bytes` (handles `idx * stride_bytes` up to 4 GiB via unsigned u32 add).
@@ -610,7 +634,7 @@ impl SdmaCtx {
         let ring_off = and_u32(b, cur_b.lo, SDMA_RING_MASK);
         let pkt_ptr = b.ptr_add(q.queue_buf, ring_off);
         let pkt_ptr = b.remote_ptr(pkt_ptr, "mori sdma batch copy pkt");
-        let dw0 = b.frag4(SDMA_COPY_HDR, cnt, 0i32, src_u.lo);
+        let dw0 = b.frag4(self.pkt.copy_hdr, cnt, self.pkt.copy_param, src_u.lo);
         b.store_global_c(pkt_ptr, 0, dw0, MemTy::B128, false, CachePolicy::NONE);
         let dw1 = b.frag4(src_u.hi, dst_u.lo, dst_u.hi, 0i32);
         b.store_global_c(pkt_ptr, 16, dw1, MemTy::B128, false, CachePolicy::NONE);
@@ -619,7 +643,7 @@ impl SdmaCtx {
         let ring_off2 = and_u32(b, base_next, SDMA_RING_MASK);
         let apkt_ptr = b.ptr_add(q.queue_buf, ring_off2);
         let apkt_ptr = b.remote_ptr(apkt_ptr, "mori sdma batch atomic pkt");
-        let adw0 = b.frag4(SDMA_ATOMIC_ADD64_HDR, rsig_u.lo, rsig_u.hi, 1i32);
+        let adw0 = b.frag4(self.pkt.atomic_hdr, rsig_u.lo, rsig_u.hi, 1i32);
         b.store_global_c(apkt_ptr, 0, adw0, MemTy::B128, false, CachePolicy::NONE);
         let adw1 = b.frag4(0i32, 0i32, 0i32, 0i32);
         b.store_global_c(apkt_ptr, 16, adw1, MemTy::B128, false, CachePolicy::NONE);

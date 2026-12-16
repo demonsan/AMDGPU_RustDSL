@@ -2545,6 +2545,156 @@ fn epi_gather_store_bf16_comm_stage(
         .emit(b);
 }
 
+/// Fused MI450 (`gfx1250`) hardware TDM (`tensor_store_from_lds ... th:TH_STORE_NT scope:SCOPE_SYS`)
+/// direct peer LSA store epilogue for `build_mx_gemm_comm` (`cfg.etdm == true`).
+///
+/// Packs transposed WMMA accumulators into bank-conflict-free LDS staging (`pad272`) once per chunk
+/// and drives the hardware Tensor Data Mover directly into remote peer flat-VA LSA windows:
+/// - `A2aCu`: 1 TDM store per chunk directly to `dest`'s recv slab (`stride0 = shard_n * 2`).
+/// - `AgCu`: `world_size` concurrent TDM stores per chunk from the SAME LDS staging buffer directly
+///   to every rank `0..world_size-1` (`stride0 = n * 2`).
+/// - `ArPartial`: 1 TDM store per chunk directly to local symmetric LSA `win[rank][my_recv_slot]`.
+#[allow(clippy::too_many_arguments)]
+fn epi_tdm_store_bf16_comm_stage(
+    b: &mut FnBuilder,
+    cfg: &MxGemmCfg,
+    regions: &[Shared],
+    wid: ValueId,
+    lane_m: ValueId,
+    lane_g: ValueId,
+    row0: ValueId,
+    col0: ValueId,
+    n: ValueId,
+    win: &crate::mori_cco::Window,
+    rank: ValueId,
+    world_size: ValueId,
+    my_recv_slot: ValueId,
+    shard_n: ValueId,
+    comm: G1250CommEpi,
+    acc: &StageVal,
+) {
+    let t = cfg.tile;
+    let (tm, tn) = (t.tm(), t.tn());
+    let (cb, nch, pitch) = (cfg.etdm_chunk_blocks(), cfg.etdm_chunks(), cfg.etdm_pitch());
+    assert_eq!(regions.len() as i32, nch, "etdm comm: one staging region per chunk");
+    let mut u = Units::new();
+    let (_, (lane_off, rbase, cbase_eff, stride_elems, stride_bytes_s, single_dst_base)) =
+        u.capture(b, "tdm.comm.setup", |b| {
+            let lane_off = b.bind_i32(ev(lane_m) * pitch + (ev(lane_g) << 4));
+            let wi_s = b.bind_i32(ev(wid).lshr(lg2(t.wn)));
+            let wj_s = b.bind_i32(ev(wid) & (t.wn - 1));
+            let rbase = b.bind_i32(ev(row0) + ev(wi_s) * (16 * tm));
+            let wj_col = b.bind_i32(ev(wj_s) * (16 * tn));
+            let (single_dst_base, cbase_eff, stride_elems) = match comm {
+                G1250CommEpi::A2aCu => {
+                    let dv = b.begin_loop(&[(DType::I32, Opnd::I32(0)), (DType::I32, Opnd::Val(col0))]);
+                    let (vd, vc) = (dv[0], dv[1]);
+                    let lt = b.cmp(CmpPred::Lt, CmpTy::I32, Opnd::Var(vc), shard_n);
+                    b.break_if(lt);
+                    let nd = b.add_i32(Opnd::Var(vd), 1i32);
+                    let nc = b.bin(amdgpu_dsl::BinOp::SubU32, Opnd::Var(vc), shard_n);
+                    b.set_var(vd, nd);
+                    b.set_var(vc, nc);
+                    b.end_loop();
+                    let dest = {
+                        let v = b.add_i32(Opnd::Var(vd), 0i32);
+                        let u0 = b.read_first_lane(v);
+                        b.bitcast_i32(u0)
+                    };
+                    let cis = {
+                        let v = b.add_i32(Opnd::Var(vc), 0i32);
+                        let u0 = b.read_first_lane(v);
+                        b.bitcast_i32(u0)
+                    };
+                    let peer_base = win.lsa_ptr_uniform(b, dest, my_recv_slot);
+                    let cb_eff = b.bind_i32(ev(cis) + ev(wj_col));
+                    (Some(peer_base), cb_eff, shard_n)
+                }
+                G1250CommEpi::ArPartial => {
+                    let local_base = win.lsa_ptr_uniform(b, rank, my_recv_slot);
+                    let cb_eff = b.bind_i32(ev(col0) + ev(wj_col));
+                    (Some(local_base), cb_eff, n)
+                }
+                G1250CommEpi::AgCu => {
+                    let cb_eff = b.bind_i32(ev(col0) + ev(wj_col));
+                    (None, cb_eff, n)
+                }
+            };
+            let stride_b = b.bind_i32(ev(stride_elems) << 1);
+            let stride_bytes_s = b.read_first_lane(stride_b);
+            (lane_off, rbase, cbase_eff, stride_elems, stride_bytes_s, single_dst_base)
+        });
+
+    let cp_sys = TdmCpol { th: 1, scope: 3, nv: false }; // th:TH_STORE_NT scope:SCOPE_SYS
+    for c in 0..nch {
+        let reg = &regions[c as usize];
+        let wbase = u
+            .capture(b, format!("tdm.comm.stage.{c}"), |b| {
+                let wbase = b.bind_i32(reg.mine(wid).base());
+                let l0 = b.bind_i32(ev(wbase) + ev(lane_off));
+                reg.mine(wid).write(b, 0i32, |b| {
+                    for ii in 0..cb {
+                        let i = c * cb + ii;
+                        for j in 0..tn {
+                            let a = acc.values[(i * tn + j) as usize];
+                            let mut parts: Vec<Opnd> = Vec::new();
+                            for q in 0..4u8 {
+                                let x0 = b.frag_slice(Opnd::Val(a), 2 * q, 1);
+                                let x1 = b.frag_slice(Opnd::Val(a), 2 * q + 1, 1);
+                                let f0 = b.bitcast_f32(x0);
+                                let f1 = b.bitcast_f32(x1);
+                                parts.push(Opnd::Val(b.cvt_pk_bf16_f32(f0, f1)));
+                            }
+                            let v4 = b.frag_cat(&parts);
+                            let addr = b.bind_i32(ev(l0) + (ii * 16 * pitch + 32 * j));
+                            b.store_lds_b128(addr, v4);
+                        }
+                    }
+                });
+                b.wait_lds(0);
+                wbase
+            })
+            .1;
+        u.capture(b, format!("tdm.comm.store.{c}"), |b| {
+            let r0 = b.bind_i32(ev(rbase) + c * cb * 16);
+            let org = b.bind_i32((ev(r0) * ev(stride_elems) + ev(cbase_eff)) << 1);
+            let org_s = b.read_first_lane(org);
+            let lw_s = b.read_first_lane(wbase);
+            let tile = TensorTile {
+                data_size: 1,
+                tensor_dim: [Opnd::I32(32 * tn), Opnd::I32(cb * 16)],
+                stride0: Opnd::Val(stride_bytes_s),
+                tile: [pitch as u16, (cb * 16) as u16],
+                pad: None,
+                wg_mask: 0,
+            };
+            reg.mine(wid).read_back(b, 0i32, |b| {
+                if let Some(dst_base) = single_dst_base {
+                    let (g0, g1) = b.tensor_desc_2d(&tile, Opnd::Val(dst_base), Opnd::Val(org_s), Opnd::Val(lw_s));
+                    b.tensor_store_from_lds(Opnd::Val(g0), Opnd::Val(g1), None, cp_sys);
+                } else {
+                    // AgCu: broadcast the staged LDS chunk via concurrent TDM stores to all `0..world_size-1`
+                    let pv = b.begin_loop(&[(DType::I32, Opnd::I32(0))]);
+                    let vp = pv[0];
+                    let done = b.cmp(CmpPred::Ge, CmpTy::I32, Opnd::Var(vp), world_size);
+                    b.break_if(done);
+                    let p_cur = b.add_i32(Opnd::Var(vp), 0i32);
+                    let dst_base = win.lsa_ptr_uniform(b, p_cur, my_recv_slot);
+                    let (g0, g1) = b.tensor_desc_2d(&tile, Opnd::Val(dst_base), Opnd::Val(org_s), Opnd::Val(lw_s));
+                    b.tensor_store_from_lds(Opnd::Val(g0), Opnd::Val(g1), None, cp_sys);
+                    let p_next = b.add_i32(p_cur, 1i32);
+                    b.set_var(vp, p_next);
+                    b.end_loop();
+                }
+            });
+        });
+    }
+    u.capture(b, "tdm.comm.drain", |b| b.wait_tensor(0));
+    StageInst::new("move.tdm_mx_tdm_comm", Prim::M, "gemm.tdm_store.bf16_comm", contract(true, vec![acc.clone()]), u)
+        .param("pitch", pitch)
+        .emit(b);
+}
+
 /// The GEMM kernel `name`: kernarg ABI `MxAbi`, the host contract of the module doc. The stages are emitted in sequence (GV-STAGE checks their hand-overs).
 pub fn build_mx_gemm(name: &str, cfg: MxGemmCfg, epi: G1250GemmEpi) -> Function {
     build_mx_gemm_inner(name, cfg, epi, None)
@@ -2557,8 +2707,10 @@ pub fn build_mx_gemm(name: &str, cfg: MxGemmCfg, epi: G1250GemmEpi) -> Function 
 /// `win (+0, Ptr)`, `rank (+8, I32)`, `world_size (+12, I32)`, `my_recv_slot (+16, I32)`,
 /// `shard_n (+20, I32)`, `bar_off (+24, I32)`, `epoch_off (+28, I32)`.
 /// Host contract: `M` is a multiple of `tile.bm`, `N = grid_x * tile.bn`.
+/// When `cfg.etdm == true` (FP8 x FP8 / FP8 x FP4), uses hardware TDM (`tensor_store_from_lds ...
+/// th:TH_STORE_NT scope:SCOPE_SYS`) directly from LDS to peer LSA flat-VA!
 pub fn build_mx_gemm_comm(name: &str, cfg: MxGemmCfg, comm: G1250CommEpi) -> Function {
-    assert!(!cfg.persist && !cfg.split_k && !cfg.batch && !cfg.etdm, "build_mx_gemm_comm requires non-persistent, non-splitK, non-batch, non-etdm cfg");
+    assert!(!cfg.persist && !cfg.split_k && !cfg.batch, "build_mx_gemm_comm requires non-persistent, non-splitK, non-batch cfg");
     build_mx_gemm_inner(name, cfg, G1250GemmEpi::Bf16, Some(comm))
 }
 
@@ -3323,9 +3475,15 @@ fn build_mx_gemm_inner(name: &str, cfg: MxGemmCfg, epi: G1250GemmEpi, comm: Opti
         let bar_off_v = b.let_(Op::KernargI32 { offset: comm_base + 24 });
         let ep_off_v = b.let_(Op::KernargI32 { offset: comm_base + 28 });
         let w = crate::mori_cco::Window::load(&mut b, win_ptr, &cabi);
-        epi_gather_store_bf16_comm_stage(
-            &mut b, &cfg, &scratch, wid, mlane, g, &lanes, col0, nn, &w, rank_v, ws_v, recv_slot_v, shard_n_v, cm, &acc,
-        );
+        if cfg.etdm {
+            epi_tdm_store_bf16_comm_stage(
+                &mut b, &cfg, &etdm_regions, wid, mlane, g, row0, col0, nn, &w, rank_v, ws_v, recv_slot_v, shard_n_v, cm, &acc,
+            );
+        } else {
+            epi_gather_store_bf16_comm_stage(
+                &mut b, &cfg, &scratch, wid, mlane, g, &lanes, col0, nn, &w, rank_v, ws_v, recv_slot_v, shard_n_v, cm, &acc,
+            );
+        }
         // Single-kernel last-CTA cross-GPU LSA barrier + epoch bump (wave32).
         // Every CTA MUST issue `fence_system_release` (`global_wb scope:SCOPE_SYS` + wait) BEFORE
         // incrementing `done_cnt` so remote xGMI writes from EVERY SE/L2 slice commit before the

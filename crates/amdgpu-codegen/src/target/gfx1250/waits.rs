@@ -202,6 +202,7 @@ fn complete(q: &mut Vec<Pending>, k: Kind, keep: u32) {
 struct PreWait {
     op: MOp,
     imm: i64,
+    auto: bool,
     vm_lg: (Option<usize>, Option<usize>),
     writes: RegBits,
     srcs: RegBits,
@@ -256,7 +257,7 @@ pub fn plan(m: &MFunction, a: &Alloc) -> Plan {
                     } else {
                         None
                     };
-                    PreWait { op: inst.op, imm: inst.imm, vm_lg, writes, srcs, mem_push }
+                    PreWait { op: inst.op, imm: inst.imm, auto: inst.auto, vm_lg, writes, srcs, mem_push }
                 })
                 .collect()
         })
@@ -331,25 +332,34 @@ fn run_block(m: &MFunction, pre: &[Vec<PreWait>], bi: usize, mut st: State, mut 
         if matches!(pw.op, MOp::SWaitVm | MOp::SWaitLgkm | MOp::SWaitCnt) {
             let mut lines = Vec::new();
             if let Some(n) = vm {
+                // Automatic `SWaitVm` waits inserted by `sched/waits.rs` guard register reads of
+                // `Kind::Load` (loads and returning atomics); plain `Kind::Store` writes no
+                // register and must not be drained by `s_wait_storecnt` (which otherwise stalls
+                // pipelined HBM / remote xGMI stores across loop iterations). Explicit `wait_vm`
+                // (`!pw.auto`) still drains both `loadcnt` and `storecnt`.
+                let drain_stores = !(pw.op == MOp::SWaitVm && pw.auto);
                 let k = st.vm.iter().filter(|p| p.kind != Kind::Async).count();
-                let vm_unk_ls = st.vm_unk & (bit(Kind::Load) | bit(Kind::Store));
+                let mask = if drain_stores { bit(Kind::Load) | bit(Kind::Store) } else { bit(Kind::Load) };
+                let vm_unk_ls = st.vm_unk & mask;
                 if k > n || vm_unk_ls != 0 {
                     let l = bound(&st.vm, st.vm_unk, n, Kind::Load).min(LOAD_MAX);
-                    let s = bound(&st.vm, st.vm_unk, n, Kind::Store).min(STORE_MAX);
+                    let s = if drain_stores { bound(&st.vm, st.vm_unk, n, Kind::Store).min(STORE_MAX) } else { STORE_MAX };
                     if plan.is_some() {
                         let (ql, qs) = (st.vm.iter().filter(|p| p.kind == Kind::Load).count() as u32, st.vm.iter().filter(|p| p.kind == Kind::Store).count() as u32);
                         let (ul, us) = (st.vm_unk & bit(Kind::Load) != 0, st.vm_unk & bit(Kind::Store) != 0);
                         if ul || ql > l {
                             lines.push(format!("s_wait_loadcnt {l:#x}"));
                         }
-                        if us || qs > s {
+                        if drain_stores && (us || qs > s) {
                             lines.push(format!("s_wait_storecnt {s:#x}"));
                         }
                     }
                     complete(&mut st.vm, Kind::Load, l);
-                    complete(&mut st.vm, Kind::Store, s);
+                    if drain_stores {
+                        complete(&mut st.vm, Kind::Store, s);
+                    }
                     if n <= k {
-                        st.vm_unk &= !(bit(Kind::Load) | bit(Kind::Store));
+                        st.vm_unk &= !mask;
                     }
                 }
             }

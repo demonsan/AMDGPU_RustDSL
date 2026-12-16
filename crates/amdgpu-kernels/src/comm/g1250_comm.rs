@@ -29,8 +29,8 @@ use amdgpu_stage::gemm::tdm_mx::{
 };
 use amdgpu_stage::mori_cco::{
     call_epoch, cu_all_to_all_barrier_w, cu_copy_b128, local_store_u32, post_credit,
-    spin_until_u64_w, wait_credit_w, with_lane0, with_mask_lo, MoriCcoAbi, SdmaCtx, SdmaPktCfg,
-    Window, U64,
+    spin_reach_u32_w, spin_until_u64_w, wait_credit_w, with_lane0, with_mask_lo, MoriCcoAbi,
+    SdmaCtx, SdmaPktCfg, Window, U64,
 };
 use amdgpu_tile::ev;
 use amdgpu_tile::prims::bf16x8_to_f32;
@@ -88,6 +88,28 @@ pub fn by_name(name: &str) -> Option<Function> {
             MxGemmCfg::new(MxGemmKind::Bf16, MxTile::T128X128W4),
             G1250CommEpi::ArPartial,
         )),
+
+        // Fused MI450 TDM+WMMA GEMM + Hardware TDM Direct Peer LSA Store (`etdm = true`)
+        "gemm_a2a_mxfp8_g1250_128x128w4_tdm_1k" => {
+            let mut c = MxGemmCfg::new(MxGemmKind::MxFp8, MxTile::T128X128W4);
+            c.etdm = true;
+            Some(build_mx_gemm_comm(name, c, G1250CommEpi::A2aCu))
+        }
+        "gemm_a2a_mxfp8_g1250_256x256w4_tdm_1k" => {
+            let mut c = MxGemmCfg::new(MxGemmKind::MxFp8, MxTile::T256X256W4);
+            c.etdm = true;
+            Some(build_mx_gemm_comm(name, c, G1250CommEpi::A2aCu))
+        }
+        "gemm_ag_mxfp8_g1250_128x128w4_tdm_1k" => {
+            let mut c = MxGemmCfg::new(MxGemmKind::MxFp8, MxTile::T128X128W4);
+            c.etdm = true;
+            Some(build_mx_gemm_comm(name, c, G1250CommEpi::AgCu))
+        }
+        "gemm_ar_mxfp8_g1250_128x128w4_tdm_1k" => {
+            let mut c = MxGemmCfg::new(MxGemmKind::MxFp8, MxTile::T128X128W4);
+            c.etdm = true;
+            Some(build_mx_gemm_comm(name, c, G1250CommEpi::ArPartial))
+        }
         _ => None,
     }
 }
@@ -95,6 +117,16 @@ pub fn by_name(name: &str) -> Option<Function> {
 fn ptr_add_r(b: &mut FnBuilder, base: ValueId, off: ValueId, reason: &str) -> ValueId {
     let p = b.ptr_add(base, off);
     b.remote_ptr(p, reason)
+}
+
+fn load_sys_b128(b: &mut FnBuilder, base: ValueId, off: ValueId, reason: &str) -> ValueId {
+    let p = ptr_add_r(b, base, off, reason);
+    b.load_global_c(p, 0, MemTy::B128, CachePolicy::SYSTEM)
+}
+
+fn store_sys_b128(b: &mut FnBuilder, base: ValueId, off: ValueId, val: ValueId, reason: &str) {
+    let p = ptr_add_r(b, base, off, reason);
+    b.store_global_c(p, 0, val, MemTy::B128, false, CachePolicy::SYSTEM);
 }
 
 fn rem_peer_mask(b: &mut FnBuilder, tid: ValueId, ws: ValueId, rank: ValueId) -> ValueId {
@@ -257,9 +289,78 @@ fn build_a2a_cu(name: &str) -> Function {
     b.finish()
 }
 
+/// Optional inline multi-CTA cross-GPU entry barrier (`entry_bar != 0`, requires `num_ctas <= 128`
+/// co-resident on MI450's 256 CUs). Uses independent slots `[bar_off + 68..111]` and `epoch_off + 4`
+/// so toggling `entry_bar` never collides with the exit barrier.
+#[allow(clippy::too_many_arguments)]
+fn emit_entry_barrier_w32(
+    b: &mut FnBuilder,
+    win_ptr: ValueId,
+    w: &Window,
+    rank: ValueId,
+    ws: ValueId,
+    bar_off: ValueId,
+    epoch_off: ValueId,
+    num_ctas: ValueId,
+    entry_bar: ValueId,
+    tid: ValueId,
+) {
+    let abi = MoriCcoAbi::default();
+    let do_ent = b.cmp(CmpPred::Ne, CmpTy::I32, entry_bar, 0i32);
+    b.begin_if(do_ent);
+    {
+        let wave_v = b.bind_i32(ev(tid).lshr(5));
+        let wave = b.read_first_lane(wave_v);
+        let is_w0 = b.cmp(CmpPred::Eq, CmpTy::I32, wave, 0i32);
+        b.begin_if(is_w0);
+        with_lane0(b, |b| {
+            b.fence_system_release();
+            let ent_ep_off = b.add_i32(epoch_off, 4i32);
+            let ep_ptr = w.lsa_ptr(b, rank, ent_ep_off);
+            let ep_prev = b.load_global_c(ep_ptr, 0, MemTy::B32, CachePolicy::SYSTEM);
+            let ep_prev = b.read_first_lane(ep_prev);
+            let ep = b.add_i32(ep_prev, 1i32);
+            let cnt_off = b.add_i32(bar_off, 68i32);
+            let go_off = b.add_i32(bar_off, 72i32);
+            let ent_bar_off = b.add_i32(bar_off, 80i32);
+            let cnt_ptr = w.lsa_ptr(b, rank, cnt_off);
+            let go_ptr = w.lsa_ptr(b, rank, go_off);
+            let old = b.atomic_global(AtomicOp::AddU32, cnt_ptr, 0, 1i32, true).unwrap();
+            let old = b.read_first_lane(old);
+            let seq = b.add_i32(old, 1i32);
+            let is_last = b.cmp(CmpPred::Eq, CmpTy::I32, seq, num_ctas);
+            let not_last = b.cmp(CmpPred::Ne, CmpTy::I32, seq, num_ctas);
+            b.begin_if(is_last);
+            {
+                let neg_t = b.bin(BinOp::SubU32, 0i32, num_ctas);
+                b.atomic_global(AtomicOp::AddU32, cnt_ptr, 0, neg_t, false);
+                b.exec_all();
+                let w_b = Window::load(b, win_ptr, &abi);
+                cu_all_to_all_barrier_w(b, &w_b, rank, ws, ent_bar_off, ep, tid, true, true);
+                with_lane0(b, |b| {
+                    b.store_global_c(ep_ptr, 0, ep, MemTy::B32, false, CachePolicy::SYSTEM);
+                    b.store_global_c(go_ptr, 0, ep, MemTy::B32, false, CachePolicy::SYSTEM);
+                    b.wait_vm(0);
+                });
+                b.exec_set(1);
+            }
+            b.end_if();
+            b.begin_if(not_last);
+            {
+                spin_reach_u32_w(b, go_ptr, ep, true);
+            }
+            b.end_if();
+        });
+        b.end_if();
+        b.barrier();
+    }
+    b.end_if();
+}
+
 /// Hardware SDMA All-to-All (`gfx1250`, wave32) using `SdmaPktCfg::gfx1250()` (`CCO_SDMA_SCOPE_FIELDS`).
 ///
-/// Launch: grid `(1, 1, 1)`, block `(256, 1, 1)` (wave 0 drives SDMA queues; all 8 waves copy local self-slab).
+/// Launch: grid `(num_ctas, 1, 1)`, block `(256, 1, 1)` (CTA 0 wave 0 drives SDMA queues; all
+/// `num_ctas` CTAs copy local self-slab in parallel so large self-copies never bottleneck SDMA!).
 fn build_a2a_sdma(name: &str) -> Function {
     let abi = MoriCcoAbi::default();
     let mut b = FnBuilder::new(name, 256);
@@ -272,6 +373,7 @@ fn build_a2a_sdma(name: &str) -> Function {
     b.arg("recv_off", DType::I32, 32, 4);
     b.arg("credit_off", DType::I32, 36, 4);
     b.arg("epoch_off", DType::I32, 40, 4);
+    b.arg("num_ctas", DType::I32, 44, 4);
 
     let dev_comm = b.let_(Op::KernargPtr { offset: 0 });
     let win_ptr = b.let_(Op::KernargPtr { offset: 8 });
@@ -282,17 +384,21 @@ fn build_a2a_sdma(name: &str) -> Function {
     let recv_off = b.let_(Op::KernargI32 { offset: 32 });
     let credit_off = b.let_(Op::KernargI32 { offset: 36 });
     let epoch_off = b.let_(Op::KernargI32 { offset: 40 });
+    let num_ctas = b.let_(Op::KernargI32 { offset: 44 });
     let tid = b.let_(Op::WorkitemId);
+    let bid = b.let_(Op::WorkgroupIdX);
 
     let w = Window::load(&mut b, win_ptr, &abi);
-    let sdma = SdmaCtx::load_for(&mut b, dev_comm, &abi, SdmaPktCfg::gfx1250());
+    let is_b0 = b.cmp(CmpPred::Eq, CmpTy::I32, bid, 0i32);
     let wave_v = b.bind_i32(ev(tid).lshr(5));
     let wave = b.read_first_lane(wave_v);
     let is_w0 = b.cmp(CmpPred::Eq, CmpTy::I32, wave, 0i32);
 
-    // Wave 0: WAR credit + post P-1 concurrent hardware SDMA copies to remote peers
+    // CTA 0 wave 0: WAR credit + post P-1 concurrent hardware SDMA copies to remote peers
+    b.begin_if(is_b0);
     b.begin_if(is_w0);
     {
+        let sdma = SdmaCtx::load_for(&mut b, dev_comm, &abi, SdmaPktCfg::gfx1250());
         let (ep, _ep_ptr) = call_epoch(&mut b, &w, rank, epoch_off);
         b.fence_system_release();
         let lt_ws = b.cmp(CmpPred::Lt, CmpTy::U32, tid, ws);
@@ -310,17 +416,35 @@ fn build_a2a_sdma(name: &str) -> Function {
         });
     }
     b.end_if();
+    b.end_if();
 
-    // All 256 threads (8 waves): local self-copy `send[rank] -> recv[rank]` overlapped with SDMA in flight
+    // All `num_ctas` CTAs: parallel strided 4 KiB local self-copy `send[rank] -> recv[rank]`
     let self_src = w.lsa_ptr_indexed(&mut b, rank, send_off, rank, slab_bytes);
     let self_dst = w.lsa_ptr_indexed(&mut b, rank, recv_off, rank, slab_bytes);
-    cu_copy_b128(&mut b, self_src, self_dst, slab_bytes, tid, 256, false);
+    let cta_bytes = 256 * 16; // 4096 B
+    let grid_stride = b.mul_i32(num_ctas, cta_bytes);
+    let init_off = b.mul_i32(bid, cta_bytes);
+    let lane_off = b.bind_i32(ev(tid) << 4);
+    let lv = b.begin_loop(&[(DType::I32, Opnd::Val(init_off))]);
+    let voff = lv[0];
+    let done = b.cmp(CmpPred::Ge, CmpTy::I32, Opnd::Var(voff), slab_bytes);
+    b.break_if(done);
+    let boff = b.add_i32(Opnd::Var(voff), lane_off);
+    let sp = ptr_add_r(&mut b, self_src, boff, "mori g1250 a2a_sdma self src");
+    let dp = ptr_add_r(&mut b, self_dst, boff, "mori g1250 a2a_sdma self dst");
+    let v = b.load_global_c(sp, 0, MemTy::B128, CachePolicy::NT);
+    b.store_global_c(dp, 0, v, MemTy::B128, false, CachePolicy::NONE);
+    let next_off = b.add_i32(Opnd::Var(voff), grid_stride);
+    b.set_var(voff, next_off);
+    b.end_loop();
     b.wait_vm(0);
-    b.barrier();
 
-    // Wave 0: wait for all remote peers' SDMA signals + quiet outgoing SDMA queues + epoch bump
+    // CTA 0 wave 0: wait for all remote peers' SDMA signals + quiet outgoing SDMA queues + epoch bump
+    b.begin_if(is_b0);
+    b.barrier();
     b.begin_if(is_w0);
     {
+        let sdma = SdmaCtx::load_for(&mut b, dev_comm, &abi, SdmaPktCfg::gfx1250());
         let (ep, ep_ptr) = call_epoch(&mut b, &w, rank, epoch_off);
         let ep64 = U64 { lo: ep, hi: b.c_i32(0) };
         let rem_mask = rem_peer_mask(&mut b, tid, ws, rank);
@@ -337,6 +461,7 @@ fn build_a2a_sdma(name: &str) -> Function {
     }
     b.end_if();
     b.barrier();
+    b.end_if();
     b.finish()
 }
 
@@ -502,12 +627,26 @@ fn build_ag_sdma_wait(name: &str) -> Function {
     b.finish()
 }
 
+/// Helper: reduce 4 concurrent `B128` (`8x bf16`) peer loads via balanced FP32 tree into packed BF16x8.
+fn reduce4_bf16x8(b: &mut FnBuilder, r0: ValueId, r1: ValueId, r2: ValueId, r3: ValueId) -> ValueId {
+    let a0 = bf16x8_to_f32(b, r0);
+    let a1 = bf16x8_to_f32(b, r1);
+    let a2 = bf16x8_to_f32(b, r2);
+    let a3 = bf16x8_to_f32(b, r3);
+    let mut fin = [a0[0]; 8];
+    for k in 0..8 {
+        let s01 = b.add_f32(a0[k], a1[k]);
+        let s23 = b.add_f32(a2[k], a3[k]);
+        fin[k] = b.add_f32(s01, s23);
+    }
+    pack_bf16x8_local(b, &fin)
+}
+
 /// 1-Shot LSA xGMI BF16 All-Reduce (`gfx1250`, wave32).
 ///
-/// Assumes every rank's input already lives in `win[p][in_off]` (either after `mori_g1250_lsa_barrier`
-/// or directly after fused `gemm_ar_*_g1250_*_1k`!). Every CTA pulls `B128` (`8x bf16`) from all
-/// `world_size` peers via `global_load_b128 ... scope:SCOPE_SYS`, sums in FP32, writes BF16 to local
-/// `win[rank][out_off]`, and the last CTA executes an exit LSA barrier for WAR safety.
+/// Supports optional inline entry barrier (`entry_bar != 0`, single-kernel standalone AR!) and a
+/// pipelined `world_size == 4` fast path issuing all 4 peer `B128` xGMI loads concurrently (2x
+/// chunk-unrolled -> 8 concurrent `B128` loads in flight per wave).
 ///
 /// Launch: grid `(num_ctas, 1, 1)`, block `(256, 1, 1)`. `total_bytes % 4096 == 0`.
 fn build_ar_bf16_1shot(name: &str) -> Function {
@@ -522,6 +661,7 @@ fn build_ar_bf16_1shot(name: &str) -> Function {
     b.arg("out_off", DType::I32, 28, 4);
     b.arg("bar_off", DType::I32, 32, 4);
     b.arg("epoch_off", DType::I32, 36, 4);
+    b.arg("entry_bar", DType::I32, 40, 4);
 
     let win_ptr = b.let_(Op::KernargPtr { offset: 0 });
     let rank = b.let_(Op::KernargI32 { offset: 8 });
@@ -532,68 +672,137 @@ fn build_ar_bf16_1shot(name: &str) -> Function {
     let out_off = b.let_(Op::KernargI32 { offset: 28 });
     let bar_off = b.let_(Op::KernargI32 { offset: 32 });
     let epoch_off = b.let_(Op::KernargI32 { offset: 36 });
+    let entry_bar = b.let_(Op::KernargI32 { offset: 40 });
 
     let tid = b.let_(Op::WorkitemId);
     let bid = b.let_(Op::WorkgroupIdX);
     let w = Window::load(&mut b, win_ptr, &abi);
+    emit_entry_barrier_w32(&mut b, win_ptr, &w, rank, ws, bar_off, epoch_off, num_ctas, entry_bar, tid);
     let out_base = w.lsa_ptr(&mut b, rank, out_off);
 
-    // Wave-uniform 4 KiB chunk loop across CTAs: `chunk_off = bid * 4096 + k * (num_ctas * 4096)`
-    let cta_bytes = 256 * 16; // 4096 bytes per CTA step
+    let cta_bytes = 256 * 16; // 4096 B
     let grid_stride = b.mul_i32(num_ctas, cta_bytes);
+    let grid_stride2 = b.shl_i32(grid_stride, 1i32);
     let init_off = b.mul_i32(bid, cta_bytes);
     let lane_off = b.bind_i32(ev(tid) << 4);
 
-    let lv = b.begin_loop(&[(DType::I32, Opnd::Val(init_off))]);
-    let voff = lv[0];
-    let done = b.cmp(CmpPred::Ge, CmpTy::I32, Opnd::Var(voff), total_bytes);
-    b.break_if(done);
-    let byte_off = b.add_i32(Opnd::Var(voff), lane_off);
+    let is_ws4 = b.cmp(CmpPred::Eq, CmpTy::I32, ws, 4i32);
+    let not_ws4 = b.cmp(CmpPred::Ne, CmpTy::I32, ws, 4i32);
+    b.begin_if(is_ws4);
+    {
+        let p0 = w.lsa_ptr(&mut b, 0i32, in_off);
+        let p1 = w.lsa_ptr(&mut b, 1i32, in_off);
+        let p2 = w.lsa_ptr(&mut b, 2i32, in_off);
+        let p3 = w.lsa_ptr(&mut b, 3i32, in_off);
 
-    // Start with peer 0's BF16x8 in FP32, then accumulate peers `1..world_size-1`
-    let p0_base = w.lsa_ptr(&mut b, 0i32, in_off);
-    let p0_ptr = ptr_add_r(&mut b, p0_base, byte_off, "mori g1250 ar1 p0");
-    let raw0 = b.load_global_c(p0_ptr, 0, MemTy::B128, CachePolicy::SYSTEM);
-    let acc0 = bf16x8_to_f32(&mut b, raw0);
+        // 2x unrolled main loop: 8 concurrent B128 xGMI loads in flight per wave
+        let lv = b.begin_loop(&[(DType::I32, Opnd::Val(init_off))]);
+        let voff = lv[0];
+        let off_b = b.add_i32(Opnd::Var(voff), grid_stride);
+        let done2 = b.cmp(CmpPred::Ge, CmpTy::I32, off_b, total_bytes);
+        b.break_if(done2);
 
-    let pv = b.begin_loop(&[
-        (DType::I32, Opnd::I32(1)),
-        (DType::F32, Opnd::Val(acc0[0])),
-        (DType::F32, Opnd::Val(acc0[1])),
-        (DType::F32, Opnd::Val(acc0[2])),
-        (DType::F32, Opnd::Val(acc0[3])),
-        (DType::F32, Opnd::Val(acc0[4])),
-        (DType::F32, Opnd::Val(acc0[5])),
-        (DType::F32, Opnd::Val(acc0[6])),
-        (DType::F32, Opnd::Val(acc0[7])),
-    ]);
-    let vp = pv[0];
-    let pdone = b.cmp(CmpPred::Ge, CmpTy::I32, Opnd::Var(vp), ws);
-    b.break_if(pdone);
-    let pcur = b.add_i32(Opnd::Var(vp), 0i32);
-    let pi_base = w.lsa_ptr(&mut b, pcur, in_off);
-    let pi_ptr = ptr_add_r(&mut b, pi_base, byte_off, "mori g1250 ar1 pi");
-    let rawi = b.load_global_c(pi_ptr, 0, MemTy::B128, CachePolicy::SYSTEM);
-    let xi = bf16x8_to_f32(&mut b, rawi);
-    for k in 0..8 {
-        let sum = b.add_f32(Opnd::Var(pv[1 + k]), xi[k]);
-        b.set_var(pv[1 + k], sum);
+        let bo_a = b.add_i32(Opnd::Var(voff), lane_off);
+        let bo_b = b.add_i32(off_b, lane_off);
+        let pa0 = ptr_add_r(&mut b, p0, bo_a, "ar1 p0a");
+        let pa1 = ptr_add_r(&mut b, p1, bo_a, "ar1 p1a");
+        let pa2 = ptr_add_r(&mut b, p2, bo_a, "ar1 p2a");
+        let pa3 = ptr_add_r(&mut b, p3, bo_a, "ar1 p3a");
+        let pb0 = ptr_add_r(&mut b, p0, bo_b, "ar1 p0b");
+        let pb1 = ptr_add_r(&mut b, p1, bo_b, "ar1 p1b");
+        let pb2 = ptr_add_r(&mut b, p2, bo_b, "ar1 p2b");
+        let pb3 = ptr_add_r(&mut b, p3, bo_b, "ar1 p3b");
+
+        let ra0 = b.load_global_c(pa0, 0, MemTy::B128, CachePolicy::SYSTEM);
+        let ra1 = b.load_global_c(pa1, 0, MemTy::B128, CachePolicy::SYSTEM);
+        let ra2 = b.load_global_c(pa2, 0, MemTy::B128, CachePolicy::SYSTEM);
+        let ra3 = b.load_global_c(pa3, 0, MemTy::B128, CachePolicy::SYSTEM);
+        let rb0 = b.load_global_c(pb0, 0, MemTy::B128, CachePolicy::SYSTEM);
+        let rb1 = b.load_global_c(pb1, 0, MemTy::B128, CachePolicy::SYSTEM);
+        let rb2 = b.load_global_c(pb2, 0, MemTy::B128, CachePolicy::SYSTEM);
+        let rb3 = b.load_global_c(pb3, 0, MemTy::B128, CachePolicy::SYSTEM);
+
+        let pk_a = reduce4_bf16x8(&mut b, ra0, ra1, ra2, ra3);
+        let da = ptr_add_r(&mut b, out_base, bo_a, "ar1 out_a");
+        b.store_global_c(da, 0, pk_a, MemTy::B128, false, CachePolicy::NONE);
+
+        let pk_b = reduce4_bf16x8(&mut b, rb0, rb1, rb2, rb3);
+        let db = ptr_add_r(&mut b, out_base, bo_b, "ar1 out_b");
+        b.store_global_c(db, 0, pk_b, MemTy::B128, false, CachePolicy::NONE);
+
+        let next_off = b.add_i32(Opnd::Var(voff), grid_stride2);
+        b.set_var(voff, next_off);
+        b.end_loop();
+
+        // Optional 1-chunk tail
+        let has_tail = b.cmp(CmpPred::Lt, CmpTy::I32, Opnd::Var(voff), total_bytes);
+        b.begin_if(has_tail);
+        {
+            let bo = b.add_i32(Opnd::Var(voff), lane_off);
+            let r0 = load_sys_b128(&mut b, p0, bo, "ar1 t0");
+            let r1 = load_sys_b128(&mut b, p1, bo, "ar1 t1");
+            let r2 = load_sys_b128(&mut b, p2, bo, "ar1 t2");
+            let r3 = load_sys_b128(&mut b, p3, bo, "ar1 t3");
+            let pk = reduce4_bf16x8(&mut b, r0, r1, r2, r3);
+            let dst_ptr = ptr_add_r(&mut b, out_base, bo, "ar1 out_t");
+            b.store_global_c(dst_ptr, 0, pk, MemTy::B128, false, CachePolicy::NONE);
+        }
+        b.end_if();
     }
-    let pnext = b.add_i32(pcur, 1i32);
-    b.set_var(vp, pnext);
-    b.end_loop();
+    b.end_if();
+    b.begin_if(not_ws4);
+    {
+        let lv = b.begin_loop(&[(DType::I32, Opnd::Val(init_off))]);
+        let voff = lv[0];
+        let done = b.cmp(CmpPred::Ge, CmpTy::I32, Opnd::Var(voff), total_bytes);
+        b.break_if(done);
+        let byte_off = b.add_i32(Opnd::Var(voff), lane_off);
 
-    let mut fin = [acc0[0]; 8];
-    for k in 0..8 {
-        fin[k] = b.add_f32(Opnd::Var(pv[1 + k]), 0.0f32);
+        let p0_base = w.lsa_ptr(&mut b, 0i32, in_off);
+        let p0_ptr = ptr_add_r(&mut b, p0_base, byte_off, "mori g1250 ar1 p0");
+        let raw0 = b.load_global_c(p0_ptr, 0, MemTy::B128, CachePolicy::SYSTEM);
+        let acc0 = bf16x8_to_f32(&mut b, raw0);
+
+        let pv = b.begin_loop(&[
+            (DType::I32, Opnd::I32(1)),
+            (DType::F32, Opnd::Val(acc0[0])),
+            (DType::F32, Opnd::Val(acc0[1])),
+            (DType::F32, Opnd::Val(acc0[2])),
+            (DType::F32, Opnd::Val(acc0[3])),
+            (DType::F32, Opnd::Val(acc0[4])),
+            (DType::F32, Opnd::Val(acc0[5])),
+            (DType::F32, Opnd::Val(acc0[6])),
+            (DType::F32, Opnd::Val(acc0[7])),
+        ]);
+        let vp = pv[0];
+        let pdone = b.cmp(CmpPred::Ge, CmpTy::I32, Opnd::Var(vp), ws);
+        b.break_if(pdone);
+        let pcur = b.add_i32(Opnd::Var(vp), 0i32);
+        let pi_base = w.lsa_ptr(&mut b, pcur, in_off);
+        let pi_ptr = ptr_add_r(&mut b, pi_base, byte_off, "mori g1250 ar1 pi");
+        let rawi = b.load_global_c(pi_ptr, 0, MemTy::B128, CachePolicy::SYSTEM);
+        let xi = bf16x8_to_f32(&mut b, rawi);
+        for k in 0..8 {
+            let sum = b.add_f32(Opnd::Var(pv[1 + k]), xi[k]);
+            b.set_var(pv[1 + k], sum);
+        }
+        let pnext = b.add_i32(pcur, 1i32);
+        b.set_var(vp, pnext);
+        b.end_loop();
+
+        let mut fin = [acc0[0]; 8];
+        for k in 0..8 {
+            fin[k] = b.add_f32(Opnd::Var(pv[1 + k]), 0.0f32);
+        }
+        let packed = pack_bf16x8_local(&mut b, &fin);
+        let dst_ptr = ptr_add_r(&mut b, out_base, byte_off, "mori g1250 ar1 out");
+        b.store_global_c(dst_ptr, 0, packed, MemTy::B128, false, CachePolicy::NONE);
+
+        let next_off = b.add_i32(Opnd::Var(voff), grid_stride);
+        b.set_var(voff, next_off);
+        b.end_loop();
     }
-    let packed = pack_bf16x8_local(&mut b, &fin);
-    let dst_ptr = ptr_add_r(&mut b, out_base, byte_off, "mori g1250 ar1 out");
-    b.store_global_c(dst_ptr, 0, packed, MemTy::B128, false, CachePolicy::NONE);
-
-    let next_off = b.add_i32(Opnd::Var(voff), grid_stride);
-    b.set_var(voff, next_off);
-    b.end_loop();
+    b.end_if();
 
     emit_last_cta_barrier_w32(&mut b, win_ptr, &w, rank, ws, bar_off, epoch_off, num_ctas, tid, false);
     b.finish()
@@ -604,7 +813,8 @@ fn build_ar_bf16_1shot(name: &str) -> Function {
 /// Rank `r` reduces ONLY its owned shard `[r * shard_bytes .. (r + 1) * shard_bytes)` across all
 /// `P` peers' `win[p][in_off]` and broadcasts each reduced `B128` (`8x bf16`) directly to ALL
 /// `P` peers' `win[p][out_off + r * shard_bytes]` via `global_store_b128 ... scope:SCOPE_SYS`.
-/// Achieves optimal `2(P-1)/P` xGMI bandwidth in **1 kernel launch** with zero intermediate buffer!
+/// Features optional inline entry barrier (`entry_bar != 0`) and pipelined `world_size == 4`
+/// 2x-unrolled xGMI loads+stores (8 concurrent loads + 8 pipelined broadcast stores per iteration).
 ///
 /// Launch: grid `(num_ctas, 1, 1)`, block `(256, 1, 1)`. `shard_bytes % 4096 == 0`.
 fn build_ar_bf16_2stage(name: &str) -> Function {
@@ -619,6 +829,7 @@ fn build_ar_bf16_2stage(name: &str) -> Function {
     b.arg("out_off", DType::I32, 28, 4);
     b.arg("bar_off", DType::I32, 32, 4);
     b.arg("epoch_off", DType::I32, 36, 4);
+    b.arg("entry_bar", DType::I32, 40, 4);
 
     let win_ptr = b.let_(Op::KernargPtr { offset: 0 });
     let rank = b.let_(Op::KernargI32 { offset: 8 });
@@ -629,81 +840,151 @@ fn build_ar_bf16_2stage(name: &str) -> Function {
     let out_off = b.let_(Op::KernargI32 { offset: 28 });
     let bar_off = b.let_(Op::KernargI32 { offset: 32 });
     let epoch_off = b.let_(Op::KernargI32 { offset: 36 });
+    let entry_bar = b.let_(Op::KernargI32 { offset: 40 });
 
     let tid = b.let_(Op::WorkitemId);
     let bid = b.let_(Op::WorkgroupIdX);
     let w = Window::load(&mut b, win_ptr, &abi);
+    emit_entry_barrier_w32(&mut b, win_ptr, &w, rank, ws, bar_off, epoch_off, num_ctas, entry_bar, tid);
 
     let my_shard_off = b.mul_i32(rank, shard_bytes);
     let my_in_off = b.add_i32(in_off, my_shard_off);
     let my_out_off = b.add_i32(out_off, my_shard_off);
 
-    let cta_bytes = 256 * 16; // 4096 bytes per CTA step
+    let cta_bytes = 256 * 16; // 4096 B
     let grid_stride = b.mul_i32(num_ctas, cta_bytes);
+    let grid_stride2 = b.shl_i32(grid_stride, 1i32);
     let init_off = b.mul_i32(bid, cta_bytes);
     let lane_off = b.bind_i32(ev(tid) << 4);
 
-    let lv = b.begin_loop(&[(DType::I32, Opnd::Val(init_off))]);
-    let voff = lv[0];
-    let done = b.cmp(CmpPred::Ge, CmpTy::I32, Opnd::Var(voff), shard_bytes);
-    b.break_if(done);
-    let byte_off = b.add_i32(Opnd::Var(voff), lane_off);
+    let is_ws4 = b.cmp(CmpPred::Eq, CmpTy::I32, ws, 4i32);
+    let not_ws4 = b.cmp(CmpPred::Ne, CmpTy::I32, ws, 4i32);
+    b.begin_if(is_ws4);
+    {
+        let si0 = w.lsa_ptr(&mut b, 0i32, my_in_off);
+        let si1 = w.lsa_ptr(&mut b, 1i32, my_in_off);
+        let si2 = w.lsa_ptr(&mut b, 2i32, my_in_off);
+        let si3 = w.lsa_ptr(&mut b, 3i32, my_in_off);
+        let so0 = w.lsa_ptr(&mut b, 0i32, my_out_off);
+        let so1 = w.lsa_ptr(&mut b, 1i32, my_out_off);
+        let so2 = w.lsa_ptr(&mut b, 2i32, my_out_off);
+        let so3 = w.lsa_ptr(&mut b, 3i32, my_out_off);
 
-    // 1. Reduce-Scatter pull across all peers for rank's owned shard
-    let p0_base = w.lsa_ptr(&mut b, 0i32, my_in_off);
-    let p0_ptr = ptr_add_r(&mut b, p0_base, byte_off, "mori g1250 ar2 p0");
-    let raw0 = b.load_global_c(p0_ptr, 0, MemTy::B128, CachePolicy::SYSTEM);
-    let acc0 = bf16x8_to_f32(&mut b, raw0);
+        let lv = b.begin_loop(&[(DType::I32, Opnd::Val(init_off))]);
+        let voff = lv[0];
+        let off_b = b.add_i32(Opnd::Var(voff), grid_stride);
+        let done2 = b.cmp(CmpPred::Ge, CmpTy::I32, off_b, shard_bytes);
+        b.break_if(done2);
 
-    let pv = b.begin_loop(&[
-        (DType::I32, Opnd::I32(1)),
-        (DType::F32, Opnd::Val(acc0[0])),
-        (DType::F32, Opnd::Val(acc0[1])),
-        (DType::F32, Opnd::Val(acc0[2])),
-        (DType::F32, Opnd::Val(acc0[3])),
-        (DType::F32, Opnd::Val(acc0[4])),
-        (DType::F32, Opnd::Val(acc0[5])),
-        (DType::F32, Opnd::Val(acc0[6])),
-        (DType::F32, Opnd::Val(acc0[7])),
-    ]);
-    let vp = pv[0];
-    let pdone = b.cmp(CmpPred::Ge, CmpTy::I32, Opnd::Var(vp), ws);
-    b.break_if(pdone);
-    let pcur = b.add_i32(Opnd::Var(vp), 0i32);
-    let pi_base = w.lsa_ptr(&mut b, pcur, my_in_off);
-    let pi_ptr = ptr_add_r(&mut b, pi_base, byte_off, "mori g1250 ar2 pi");
-    let rawi = b.load_global_c(pi_ptr, 0, MemTy::B128, CachePolicy::SYSTEM);
-    let xi = bf16x8_to_f32(&mut b, rawi);
-    for k in 0..8 {
-        let sum = b.add_f32(Opnd::Var(pv[1 + k]), xi[k]);
-        b.set_var(pv[1 + k], sum);
+        let bo_a = b.add_i32(Opnd::Var(voff), lane_off);
+        let bo_b = b.add_i32(off_b, lane_off);
+
+        // 8 back-to-back B128 xGMI loads across all 4 peers (2 chunks)
+        let ra0 = load_sys_b128(&mut b, si0, bo_a, "ar2 i0a");
+        let ra1 = load_sys_b128(&mut b, si1, bo_a, "ar2 i1a");
+        let ra2 = load_sys_b128(&mut b, si2, bo_a, "ar2 i2a");
+        let ra3 = load_sys_b128(&mut b, si3, bo_a, "ar2 i3a");
+        let rb0 = load_sys_b128(&mut b, si0, bo_b, "ar2 i0b");
+        let rb1 = load_sys_b128(&mut b, si1, bo_b, "ar2 i1b");
+        let rb2 = load_sys_b128(&mut b, si2, bo_b, "ar2 i2b");
+        let rb3 = load_sys_b128(&mut b, si3, bo_b, "ar2 i3b");
+
+        let pk_a = reduce4_bf16x8(&mut b, ra0, ra1, ra2, ra3);
+        store_sys_b128(&mut b, so0, bo_a, pk_a, "ar2 o0a");
+        store_sys_b128(&mut b, so1, bo_a, pk_a, "ar2 o1a");
+        store_sys_b128(&mut b, so2, bo_a, pk_a, "ar2 o2a");
+        store_sys_b128(&mut b, so3, bo_a, pk_a, "ar2 o3a");
+
+        let pk_b = reduce4_bf16x8(&mut b, rb0, rb1, rb2, rb3);
+        store_sys_b128(&mut b, so0, bo_b, pk_b, "ar2 o0b");
+        store_sys_b128(&mut b, so1, bo_b, pk_b, "ar2 o1b");
+        store_sys_b128(&mut b, so2, bo_b, pk_b, "ar2 o2b");
+        store_sys_b128(&mut b, so3, bo_b, pk_b, "ar2 o3b");
+
+        let next_off = b.add_i32(Opnd::Var(voff), grid_stride2);
+        b.set_var(voff, next_off);
+        b.end_loop();
+
+        let has_tail = b.cmp(CmpPred::Lt, CmpTy::I32, Opnd::Var(voff), shard_bytes);
+        b.begin_if(has_tail);
+        {
+            let bo = b.add_i32(Opnd::Var(voff), lane_off);
+            let r0 = load_sys_b128(&mut b, si0, bo, "ar2 it0");
+            let r1 = load_sys_b128(&mut b, si1, bo, "ar2 it1");
+            let r2 = load_sys_b128(&mut b, si2, bo, "ar2 it2");
+            let r3 = load_sys_b128(&mut b, si3, bo, "ar2 it3");
+            let pk = reduce4_bf16x8(&mut b, r0, r1, r2, r3);
+            store_sys_b128(&mut b, so0, bo, pk, "ar2 ot0");
+            store_sys_b128(&mut b, so1, bo, pk, "ar2 ot1");
+            store_sys_b128(&mut b, so2, bo, pk, "ar2 ot2");
+            store_sys_b128(&mut b, so3, bo, pk, "ar2 ot3");
+        }
+        b.end_if();
     }
-    let pnext = b.add_i32(pcur, 1i32);
-    b.set_var(vp, pnext);
-    b.end_loop();
+    b.end_if();
+    b.begin_if(not_ws4);
+    {
+        let lv = b.begin_loop(&[(DType::I32, Opnd::Val(init_off))]);
+        let voff = lv[0];
+        let done = b.cmp(CmpPred::Ge, CmpTy::I32, Opnd::Var(voff), shard_bytes);
+        b.break_if(done);
+        let byte_off = b.add_i32(Opnd::Var(voff), lane_off);
 
-    let mut fin = [acc0[0]; 8];
-    for k in 0..8 {
-        fin[k] = b.add_f32(Opnd::Var(pv[1 + k]), 0.0f32);
+        let p0_base = w.lsa_ptr(&mut b, 0i32, my_in_off);
+        let p0_ptr = ptr_add_r(&mut b, p0_base, byte_off, "mori g1250 ar2 p0");
+        let raw0 = b.load_global_c(p0_ptr, 0, MemTy::B128, CachePolicy::SYSTEM);
+        let acc0 = bf16x8_to_f32(&mut b, raw0);
+
+        let pv = b.begin_loop(&[
+            (DType::I32, Opnd::I32(1)),
+            (DType::F32, Opnd::Val(acc0[0])),
+            (DType::F32, Opnd::Val(acc0[1])),
+            (DType::F32, Opnd::Val(acc0[2])),
+            (DType::F32, Opnd::Val(acc0[3])),
+            (DType::F32, Opnd::Val(acc0[4])),
+            (DType::F32, Opnd::Val(acc0[5])),
+            (DType::F32, Opnd::Val(acc0[6])),
+            (DType::F32, Opnd::Val(acc0[7])),
+        ]);
+        let vp = pv[0];
+        let pdone = b.cmp(CmpPred::Ge, CmpTy::I32, Opnd::Var(vp), ws);
+        b.break_if(pdone);
+        let pcur = b.add_i32(Opnd::Var(vp), 0i32);
+        let pi_base = w.lsa_ptr(&mut b, pcur, my_in_off);
+        let pi_ptr = ptr_add_r(&mut b, pi_base, byte_off, "mori g1250 ar2 pi");
+        let rawi = b.load_global_c(pi_ptr, 0, MemTy::B128, CachePolicy::SYSTEM);
+        let xi = bf16x8_to_f32(&mut b, rawi);
+        for k in 0..8 {
+            let sum = b.add_f32(Opnd::Var(pv[1 + k]), xi[k]);
+            b.set_var(pv[1 + k], sum);
+        }
+        let pnext = b.add_i32(pcur, 1i32);
+        b.set_var(vp, pnext);
+        b.end_loop();
+
+        let mut fin = [acc0[0]; 8];
+        for k in 0..8 {
+            fin[k] = b.add_f32(Opnd::Var(pv[1 + k]), 0.0f32);
+        }
+        let packed = pack_bf16x8_local(&mut b, &fin);
+
+        let bv = b.begin_loop(&[(DType::I32, Opnd::I32(0))]);
+        let vbp = bv[0];
+        let bdone = b.cmp(CmpPred::Ge, CmpTy::I32, Opnd::Var(vbp), ws);
+        b.break_if(bdone);
+        let bcur = b.add_i32(Opnd::Var(vbp), 0i32);
+        let dst_base = w.lsa_ptr(&mut b, bcur, my_out_off);
+        let dst_ptr = ptr_add_r(&mut b, dst_base, byte_off, "mori g1250 ar2 bcast");
+        b.store_global_c(dst_ptr, 0, packed, MemTy::B128, false, CachePolicy::SYSTEM);
+        let bnext = b.add_i32(bcur, 1i32);
+        b.set_var(vbp, bnext);
+        b.end_loop();
+
+        let next_off = b.add_i32(Opnd::Var(voff), grid_stride);
+        b.set_var(voff, next_off);
+        b.end_loop();
     }
-    let packed = pack_bf16x8_local(&mut b, &fin);
-
-    // 2. Direct All-Gather broadcast of reduced shard to all `P` peers' `out[rank]`
-    let bv = b.begin_loop(&[(DType::I32, Opnd::I32(0))]);
-    let vbp = bv[0];
-    let bdone = b.cmp(CmpPred::Ge, CmpTy::I32, Opnd::Var(vbp), ws);
-    b.break_if(bdone);
-    let bcur = b.add_i32(Opnd::Var(vbp), 0i32);
-    let dst_base = w.lsa_ptr(&mut b, bcur, my_out_off);
-    let dst_ptr = ptr_add_r(&mut b, dst_base, byte_off, "mori g1250 ar2 bcast");
-    b.store_global_c(dst_ptr, 0, packed, MemTy::B128, false, CachePolicy::SYSTEM);
-    let bnext = b.add_i32(bcur, 1i32);
-    b.set_var(vbp, bnext);
-    b.end_loop();
-
-    let next_off = b.add_i32(Opnd::Var(voff), grid_stride);
-    b.set_var(voff, next_off);
-    b.end_loop();
+    b.end_if();
 
     emit_last_cta_barrier_w32(&mut b, win_ptr, &w, rank, ws, bar_off, epoch_off, num_ctas, tid, true);
     b.finish()
