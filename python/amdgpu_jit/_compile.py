@@ -22,7 +22,7 @@ import threading
 import time
 
 from . import _hip
-from ._kernarg import KernelInfo, pack_fast, validate_memo
+from ._kernarg import ContractError, KernelInfo, pack_fast, validate_memo
 
 CACHE_FORMAT = 1
 _REPO = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
@@ -169,15 +169,25 @@ class Kernel:
             validate_memo(self.info, scalars, grid, syms, sizes)
         return buf
 
+    def _reject_cluster_launch(self):
+        if self.info.cluster_dims > 1:
+            raise ContractError(
+                f"{self.info.kernel}: requires a cluster launch (cluster_dims={self.info.cluster_dims}); "
+                "generic hipModuleLaunchKernel is forbidden"
+            )
+
     def launch(self, values, grid, syms=None, sizes=None, stream=None, check=True):
+        self._reject_cluster_launch()
         buf = self.kernarg(values, grid, syms or {}, sizes or {}, check)
         _hip.launch(self.func, grid, self.info.block, buf, stream)
 
     def prepare(self, values, grid, syms=None, sizes=None, check=True, result=None):
         """Pack + validate once; the returned ``_hip.Prepared`` relaunches with one HIP call."""
+        self._reject_cluster_launch()
         return _hip.Prepared(self.func, grid, self.info.block, self.kernarg(values, grid, syms or {}, sizes or {}, check), result)
 
     def launch_raw(self, kernarg: bytes, grid, stream=None):
+        self._reject_cluster_launch()
         _hip.launch(self.func, grid, self.info.block, kernarg, stream)
 
 

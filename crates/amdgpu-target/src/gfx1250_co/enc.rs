@@ -931,7 +931,9 @@ fn layout(lines: &[&str], is_inst: &dyn Fn(&str) -> bool, align: &dyn Fn(&str) -
         } else if let Some(a) = align(l) {
             pc += pad(pc, a);
         } else if is_inst(l) {
-            pc += encode_line(l, pc, &|_| Some(0))?.len();
+            // The first pass sizes branches before the labels are known. A
+            // dummy target at zero would overflow i16 late in a long function.
+            pc += encode_line(l, pc, &|_| Some(pc))?.len();
         }
     }
     Ok((labels, pc))
@@ -973,6 +975,14 @@ pub fn encode_text(asm: &str) -> Result<Vec<u8>, String> {
         }
     }
     Ok(out)
+}
+
+#[test]
+fn late_short_branch_uses_real_displacement_only_in_second_pass() {
+    let prefix = "s_nop 0\n".repeat(32768);
+    let bytes = encode_text(&format!("{prefix}BB1:\ns_branch BB1\n")).unwrap();
+    assert_eq!(bytes.len(), 4 * 32769);
+    assert!(encode_text(&format!("BB0:\n{prefix}s_branch BB0\n")).unwrap_err().contains("overflows i16"));
 }
 
 /// The largest meaningful immediate of a gfx1250 split-counter wait: the counter's width (LLVM AMDGPUBaseInfo: loadcnt / storecnt / dscnt /

@@ -7,6 +7,7 @@
 //! * a CUT partitions the nodes into kernels; an edge between two kernels is C4 (HBM); the budgets of a kernel (registers, LDS) and the scope requirements are checked per kernel.
 
 pub mod json;
+pub mod roofline;
 pub mod skeleton;
 
 use amdgpu_layout::{plan_convert_tables, Movement};
@@ -222,6 +223,39 @@ pub struct Node {
     pub hook: Option<String>,
 }
 
+/// Synchronization tier of an inter-stage edge inside a persistent Mono kernel (`gfx1250`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum SyncTier {
+    /// Tier 0: intra-workgroup barrier (`s_barrier`, ~15 ns).
+    WgBarrier,
+    /// Tier 1: intra-SE hardware cluster barrier (`s_barrier -3`, `<= 16` WGs, ~120 ns).
+    SeCluster,
+    /// Tier 2: half-chip local sync (`128` WGs, cluster-leader scalar poll in local L2, ~388 ns).
+    HalfChipLocal,
+    /// Tier 3: full-chip global sync (`256` WGs, 16-cluster-leader scalar poll + `s_sleep`, ~687 ns).
+    FullChipGlobal,
+}
+
+impl SyncTier {
+    pub fn name(self) -> &'static str {
+        match self {
+            SyncTier::WgBarrier => "wg_barrier",
+            SyncTier::SeCluster => "se_cluster",
+            SyncTier::HalfChipLocal => "half_chip",
+            SyncTier::FullChipGlobal => "full_chip",
+        }
+    }
+    pub fn from_name(s: &str) -> Option<SyncTier> {
+        Some(match s {
+            "wg_barrier" | "wg" => SyncTier::WgBarrier,
+            "se_cluster" | "cluster" => SyncTier::SeCluster,
+            "half_chip" => SyncTier::HalfChipLocal,
+            "full_chip" | "global" => SyncTier::FullChipGlobal,
+            _ => return None,
+        })
+    }
+}
+
 /// Where the tensor lives while it crosses the edge.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Store {
@@ -230,24 +264,50 @@ pub enum Store {
     /// a named LDS region
     Lds(String),
     Global,
+    /// Cold input with a non-temporal hint; this is not a cache bypass guarantee.
+    GlobalNt,
+    /// Hot Read-Write L2-resident mailbox/activation (`"l2_rw:<sync_tier>"`)
+    L2Rw(SyncTier),
+    /// Hardware SE-cluster multicast + L2-resident (`"cluster_mcast:<sync_tier>"`, up to 5x merge amplification)
+    ClusterMcast(SyncTier),
 }
 
 impl Store {
-    fn name(&self) -> String {
+    pub fn name(&self) -> String {
         match self {
             Store::Vgpr => "vgpr".into(),
             Store::Agpr => "agpr".into(),
             Store::Lds(n) => format!("lds:{n}"),
             Store::Global => "global".into(),
+            Store::GlobalNt => "global_nt".into(),
+            Store::L2Rw(t) => format!("l2_rw:{}", t.name()),
+            Store::ClusterMcast(t) => format!("cluster_mcast:{}", t.name()),
         }
     }
-    fn from_name(s: &str) -> Option<Store> {
+    pub fn from_name(s: &str) -> Option<Store> {
         Some(match s {
             "vgpr" => Store::Vgpr,
             "agpr" => Store::Agpr,
             "global" => Store::Global,
-            _ => Store::Lds(s.strip_prefix("lds:")?.to_string()),
+            "global_nt" => Store::GlobalNt,
+            _ => {
+                if let Some(n) = s.strip_prefix("lds:") {
+                    Store::Lds(n.to_string())
+                } else if let Some(t) = s.strip_prefix("l2_rw:") {
+                    Store::L2Rw(SyncTier::from_name(t)?)
+                } else if let Some(t) = s.strip_prefix("cluster_mcast:") {
+                    Store::ClusterMcast(SyncTier::from_name(t)?)
+                } else {
+                    return None;
+                }
+            }
         })
+    }
+    pub fn sync_tier(&self) -> Option<SyncTier> {
+        match self {
+            Store::L2Rw(t) | Store::ClusterMcast(t) => Some(*t),
+            _ => None,
+        }
     }
 }
 
@@ -358,6 +418,19 @@ impl Graph {
 
     /// Structural validation: unique ids, endpoints exist, one producer per tensor, acyclic.
     pub fn validate(&self) -> Result<(), String> {
+        // Mono persistent pipelines require an exact 16-workgroup SE cluster (16, 1, 1);
+        // non-mono multicast graphs require cluster_x in 2..=16.
+        if self.attr_str("mode") == Some("mono") {
+            if self.attr_int("cluster_x") != Some(16) || ["cluster_y", "cluster_z"].iter().any(|axis| {
+                self.attrs.iter().any(|(key, val)| key == *axis && *val != Val::Int(1))
+            }) {
+                return Err("mono mode requires cluster_x == 16 and cluster_y == cluster_z == 1".into());
+            }
+        } else if self.edges.iter().any(|e| matches!(e.store, Store::ClusterMcast(_))) {
+            if !matches!(self.attr_int("cluster_x"), Some(2..=16)) {
+                return Err("multicast requires cluster_x in 2..=16; (1, 1, 1) is not a cluster".into());
+            }
+        }
         let mut seen = std::collections::HashSet::new();
         for n in &self.nodes {
             if !seen.insert(&n.id) {
@@ -628,6 +701,21 @@ impl Default for Budget {
     }
 }
 
+impl Budget {
+    /// Target-aware budget derived from graph attributes (`target = "gfx1250"` uses 1024 VGPR / SIMD, 0 AGPR, 320 KiB LDS; defaults to `gfx950`).
+    pub fn for_graph(g: &Graph) -> Self {
+        if g.attr_str("target") == Some("gfx1250") {
+            let threads = g.attr_int("threads").unwrap_or(128).max(32) as u32;
+            let waves = (threads + 31) / 32;
+            let waves_per_simd = ((waves + 3) / 4).max(1);
+            let vgprs = ((1024 / waves_per_simd) / 16 * 16).min(1024);
+            Budget { vgprs, agprs: 0, lds_bytes: 320 * 1024 }
+        } else {
+            Budget::default()
+        }
+    }
+}
+
 /// One on-chip edge of a kernel / one cut edge.
 #[derive(Clone, Debug)]
 pub struct EdgeReport {
@@ -664,6 +752,9 @@ impl Graph {
     /// the sum over stages of `temps` the author declared, an upper bound).
     pub fn evaluate_cut(&self, cut: &Cut, budget: Budget) -> Result<CutReport, String> {
         self.validate()?;
+        if self.attr_str("mode") == Some("mono") && cut.kernels.len() != 1 {
+            return Err(format!("mono requires all {} graph nodes in one persistent kernel", self.nodes.len()));
+        }
         let mut owner: std::collections::HashMap<&str, usize> = std::collections::HashMap::new();
         for (k, kc) in cut.kernels.iter().enumerate() {
             for n in &kc.nodes {
@@ -729,11 +820,12 @@ impl Graph {
                     if e.scope == Scope::None {
                         return Err(format!("tensor '{}' may not stay on chip but is not cut", e.name));
                     }
-                    if e.scope == Scope::Grid {
+                    let grid_coop_ok = e.store.sync_tier().is_some() || self.attr_str("mode") == Some("mono");
+                    if e.scope == Scope::Grid && !grid_coop_ok {
                         return Err(format!("tensor '{}' needs grid-level cooperation: cut it or declare the cooperation", e.name));
                     }
                     let mut c = self.class(e)?;
-                    if e.scope == Scope::Block && c < Class::C3 {
+                    if (e.scope == Scope::Block || e.scope == Scope::Grid) && c < Class::C3 {
                         c = Class::C3;
                     }
                     kr.internal.push(EdgeReport { tensor: e.name.clone(), from: e.from.clone(), to: e.to.clone(), class: c, scope: e.scope });
@@ -759,7 +851,7 @@ impl Graph {
         if !rest.is_empty() {
             cut.kernels.push(KernelCut { name: "rest".into(), nodes: rest });
         }
-        let mut r = self.evaluate_cut(&cut, Budget::default())?;
+        let mut r = self.evaluate_cut(&cut, Budget::for_graph(self))?;
         Ok(r.kernels.remove(0))
     }
 }

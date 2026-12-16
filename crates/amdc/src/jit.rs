@@ -206,6 +206,7 @@ pub fn info_json_arch(f: &Function, spec: &[(String, u32, SpecValue)], derived: 
     let kdv = |k: &str| f.kd.iter().rev().find(|x| x.0 == k).map(|x| x.1);
     let dyn_cl = match (kdv("cluster_dims"), kdv("dynamic_cluster")) {
         (Some(c), Some(d)) if c > 1 && d != 0 => format!("\"cluster_dims\":{c},\"dynamic_cluster\":true,"),
+        (Some(c), _) if c > 1 => format!("\"cluster_dims\":{c},\"dynamic_cluster\":false,"),
         _ => String::new(),
     };
     format!(

@@ -83,4 +83,8 @@ fn jit_info_json_shape() {
         }
     }
     assert_eq!(covered, f.kernarg_size);
+
+    let mono = amdgpu_kernels::kernel_by_name("dsv41_attn_mono_g1250_bm128").unwrap();
+    let jm = amdc::jit::info_json(&mono, &[], &[], "own", res);
+    assert!(jm.contains("\"cluster_dims\":16,\"dynamic_cluster\":false,"), "missing fixed cluster_dims in {jm}");
 }

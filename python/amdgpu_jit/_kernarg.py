@@ -78,6 +78,8 @@ class KernelInfo:
         self.kernel = d["kernel"]
         self.symbol = d["symbol"]
         self.block = tuple(d["block"])
+        self.cluster_dims = int(d.get("cluster_dims") or 0)
+        self.dynamic_cluster = bool(d.get("dynamic_cluster"))
         self.kernarg_size = int(d["kernarg_size"])
         self.args = sorted(d["args"], key=lambda a: a["offset"])
         self.by_name = {a["name"]: a for a in self.args}

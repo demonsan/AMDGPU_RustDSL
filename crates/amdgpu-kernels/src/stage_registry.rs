@@ -9,7 +9,14 @@ pub fn registry() -> &'static [StageDesc] {
     &REGISTRY
 }
 
-static REGISTRY: [StageDesc; 81] = [
+static REGISTRY: [StageDesc; 88] = [
+    StageDesc { key: "mhc.delayed_seam_mxfp8", prim: Prim::R, params: &[], doc: "Delayed-seam projection and block-scaled RMSNorm" },
+    StageDesc { key: "gemm.mxfp8_1m_dual_norm", prim: Prim::A, params: &[], doc: "QKV projection, dual normalization, SWA and deferred attention Sinkhorn" },
+    StageDesc { key: "gemm.mxfp8_1m_rope_swa", prim: Prim::A, params: &[], doc: "Q expansion and forward rotation" },
+    StageDesc { key: "mla.v41_bf16_2src_inv_rope_q", prim: Prim::O, params: &[], doc: "Two-source attention, inverse rotation and quantization" },
+    StageDesc { key: "bmm.mxfp8_1m_group_q", prim: Prim::A, params: &[], doc: "Grouped output projection and quantization" },
+    StageDesc { key: "gemm.mxfp8_1m_khalf_split", prim: Prim::A, params: &[], doc: "Output projection with half-local K splits" },
+    StageDesc { key: "mhc.delayed_seam_bf16", prim: Prim::R, params: &[], doc: "Output reduction and delayed-seam FFN gates" },
     StageDesc { key: "move.row_load", prim: Prim::M, params: &[("n", "row length"), ("dtype", "element type")], doc: "one row per wave into registers (16-byte buffer loads, kept packed)" },
     StageDesc { key: "reduce.row_sumsq", prim: Prim::R, params: &[("op", "reduction")], doc: "sum of squares over a wave-held row -> rsqrt scalar (RMSNorm)" },
     StageDesc { key: "quant.fp8_row", prim: Prim::Q, params: &[("format", "fp8 format"), ("granularity", "scale granularity"), ("scale", "scale type"), ("map", "elementwise map before quantization")], doc: "row amax -> scale -> fp8 pack" },

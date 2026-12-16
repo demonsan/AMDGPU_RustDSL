@@ -195,3 +195,159 @@ fn cut_edges_become_store_and_load_slots() {
     // a group split by the cut is an error
     assert!(generate(&g, "c", &["sm", "pv"], "attn.graph.json").unwrap_err().contains("split by the cut"));
 }
+
+#[test]
+fn mono_roofline_tracks_live_l2_max_sync_tier_and_optional_mhc() {
+    use SyncTier::{FullChipGlobal as Full, HalfChipLocal as Half};
+    let mut g = chain();
+    g.attrs.extend([("mode".into(), Val::Str("mono".into())), ("cluster_x".into(), Val::Int(16))]);
+    let hot = |name, from, to, tier| {
+        let mut e = edge(name, Some(from), &[to], Some(Class::C3));
+        e.store = Store::L2Rw(tier);
+        e.scope = Scope::Grid;
+        e
+    };
+    g.edges = vec![hot("ae", "A", "E", Half), hot("eb", "E", "B", Half), hot("ab", "A", "B", Full)];
+    let evaluate = |g: &Graph| g.evaluate_mono_roofline(Some(64), roofline::HwRates::gfx1250_calibrated()).unwrap();
+    let tiers = |g: &Graph| evaluate(g).sync_windows.iter().map(|w| w.tier).collect::<Vec<_>>();
+    assert_eq!(tiers(&g), [Half, Full]);
+    g.edges.push(hot("ae_full", "A", "E", Full));
+    // A's publication now covers the skip edge as well. Order cannot weaken the plan.
+    assert_eq!(tiers(&g), [Full, Half]);
+    g.edges.reverse();
+    assert_eq!(tiers(&g), [Full, Half]);
+    let r = evaluate(&g);
+    let sync_sum: f64 = r.sync_windows.iter().map(|w| w.sync_ns).sum();
+    assert!((r.t_persist_sol_ns - r.t_sol_calibrated_ns - sync_sum).abs() < 1e-6);
+    assert_eq!(r.peak_hot_rw_l2_bytes, 4 * 8192);
+    g.nodes.push(node("C", Prim::E, "map", 20));
+    g.edges.push(hot("bc", "B", "C", Half));
+    assert_eq!(evaluate(&g).peak_hot_rw_l2_bytes, 4 * 8192);
+    g.nodes.pop();
+    g.edges.pop();
+    // Partial mono skeleton cuts are rejected!
+    assert!(generate(&g, "synth_mono", &["A", "E"], "synth.json").unwrap_err().contains("requires all 3 graph nodes"));
+}
+
+#[test]
+fn cluster_dependent_graphs_reject_singleton_and_non16_mono_launches() {
+    let mut g = chain();
+    g.attrs.push(("mode".into(), Val::Str("mono".into())));
+    for width in [None, Some(-1), Some(0), Some(1), Some(2), Some(4), Some(8), Some(17)] {
+        g.attrs.retain(|(k, _)| k != "cluster_x");
+        if let Some(x) = width {
+            g.attrs.push(("cluster_x".into(), Val::Int(x)));
+        }
+        assert!(g.validate().unwrap_err().contains("cluster_x"), "width {width:?} should fail mono validation");
+    }
+    g.attrs.retain(|(k, _)| k != "cluster_x");
+    g.attrs.push(("cluster_x".into(), Val::Int(16)));
+    g.validate().unwrap();
+
+    g.attrs.push(("cluster_y".into(), Val::Int(2)));
+    assert!(g.validate().is_err());
+    // Non-mono multicast graph still allows 2..=16 and rejects 0/1/17!
+    g.attrs.clear();
+    g.edges[1].store = Store::ClusterMcast(SyncTier::SeCluster);
+    for bad in [None, Some(0), Some(1), Some(17)] {
+        g.attrs.retain(|(k, _)| k != "cluster_x");
+        if let Some(x) = bad {
+            g.attrs.push(("cluster_x".into(), Val::Int(x)));
+        }
+        assert!(g.validate().unwrap_err().contains("cluster_x"));
+    }
+    g.attrs.retain(|(k, _)| k != "cluster_x");
+    g.attrs.push(("cluster_x".into(), Val::Int(4)));
+    g.validate().unwrap();
+}
+
+#[test]
+fn mono_contract_at_nominal_clock_is_continuous_and_distinct_from_mixed_calibration() {
+    let mut g = chain();
+    // Keep the composite SOL compute-bound so a WMMA jump is visible even after JSON rounding.
+    g.nodes[0].params.push(("flops".into(), Val::Int(100_000_000_000)));
+    let base = roofline::HwRates::gfx1250_calibrated();
+    let nominal = base.at_clock_ghz(2.40);
+    let nearby = base.at_clock_ghz(2.3999);
+    assert!((nominal.wmma_fp8_flops / nearby.wmma_fp8_flops - 1.0).abs() < 5e-5);
+    assert!((nominal.wmma_bf16_flops / nearby.wmma_bf16_flops - 1.0).abs() < 5e-5);
+
+    let buckets = [(128, 1.0)];
+    let expected = |rates| {
+        let report = g.evaluate_mono_roofline(Some(128), rates).unwrap();
+        format!("\"freq_sol_us\": {:.2}", report.t_freq_aware_sol_ns / 1e3)
+    };
+    assert_ne!(expected(base), expected(nominal));
+    let default = roofline::emit_kloop_contract_json(&g, &buckets, 0.90).unwrap();
+    assert!(default.contains(&expected(base)));
+    assert!(default.contains("\"wmma_clk_ghz\": 2.17"), "{default}");
+    let mixed = g.evaluate_mono_roofline(Some(128), base).unwrap().text();
+    assert!(mixed.contains("SCLK = 2.40 GHz, WMMA = 2.17 GHz / nominal 2.40 GHz"));
+    for rates in [nominal, nearby] {
+        let json = roofline::emit_kloop_contract_json_at_clk(&g, &buckets, 0.90, rates.eval_clk_ghz).unwrap();
+        assert!(json.contains(&expected(rates)), "{json}");
+        assert!(json.contains("\"wmma_clk_ghz\": 2.40"), "{json}");
+    }
+}
+
+#[test]
+fn mono_roofline_labels_only_nonzero_stage_scratch() {
+    for key in ["stage_rw_bytes", "stage_rw_bytes_per_row"] {
+        let mut g = chain();
+        let report = |g: &Graph| g.evaluate_mono_roofline(Some(64), roofline::HwRates::gfx1250_calibrated()).unwrap().text();
+        assert!(report(&g).contains("live RW edges (excl. stage scratch)"));
+        g.nodes[0].params.push((key.into(), Val::Int(0)));
+        assert!(report(&g).contains("live RW edges (excl. stage scratch)"));
+        g.nodes[1].params.push((key.into(), Val::Int(1024)));
+        assert!(report(&g).contains("live RW L2 (edges + stage scratch)"));
+    }
+}
+
+#[test]
+fn mono_roofline_scales_sclk_terms_while_preserving_mclk_hbm_and_stage_scratch() {
+    use SyncTier::FullChipGlobal as Full;
+    let mut g = chain();
+    g.attrs.extend([
+        ("mode".into(), Val::Str("mono".into())),
+        ("cluster_x".into(), Val::Int(16)),
+        ("l2_cap_bytes".into(), Val::Int(64 * 1024 * 1024)),
+    ]);
+    g.nodes[0].params.extend([
+        ("m".into(), Val::Int(128)),
+        ("n".into(), Val::Int(4096)),
+        ("k".into(), Val::Int(4096)),
+        ("serial_ns".into(), Val::Int(2000)),
+        ("stage_rw_bytes_per_row".into(), Val::Int(524_288)),
+    ]);
+    for e in &mut g.edges {
+        if e.from.is_some() && !e.to.is_empty() {
+            e.store = Store::L2Rw(Full);
+            e.scope = Scope::Grid;
+        }
+    }
+
+    let base = roofline::HwRates::gfx1250_calibrated();
+    let slow = base.at_clock_ghz(1.92);
+    let cold = base.at_clock_ghz(1.60);
+    // Chaining `at_clock_ghz` must be idempotent for the same target frequency.
+    let slow_again = cold.at_clock_ghz(1.92);
+    assert!((slow.wmma_fp8_flops - slow_again.wmma_fp8_flops).abs() < 1.0);
+    assert!((slow.sync_ns[3] - slow_again.sync_ns[3]).abs() < 1e-9);
+    // MCLK-governed HBM bandwidth stays invariant across SCLK throttling.
+    assert_eq!(base.hbm_sol_read_bps, slow.hbm_sol_read_bps);
+    assert_eq!(base.hbm_write_bps, slow.hbm_write_bps);
+
+    let r_nom = g.evaluate_mono_roofline(Some(128), base).unwrap();
+    let r_slow = g.evaluate_mono_roofline(Some(128), slow).unwrap();
+    let r_cold = g.evaluate_mono_roofline(Some(128), cold).unwrap();
+    // 128 * 512 KiB = 64 MiB intra-stage scratch + live edge > 64 MiB L2 cap -> spills to HBM!
+    assert!(r_nom.l2_spills_to_hbm);
+    assert_eq!(r_nom.t_sol_calibrated_ns, r_slow.t_sol_calibrated_ns);
+    assert!(r_nom.t_wmma_ns < r_slow.t_wmma_ns && r_slow.t_wmma_ns < r_cold.t_wmma_ns);
+    assert!(r_nom.t_freq_aware_sol_ns < r_slow.t_freq_aware_sol_ns && r_slow.t_freq_aware_sol_ns < r_cold.t_freq_aware_sol_ns);
+
+    // Compressing intra-stage scratch by 2x (bf16 vs f32 = 256 KiB/row -> 32 MiB) eliminates L2 spill.
+    g.nodes[0].params.retain(|(k, _)| k != "stage_rw_bytes_per_row");
+    g.nodes[0].params.push(("stage_rw_bytes_per_row".into(), Val::Int(262_144)));
+    assert!(!g.evaluate_mono_roofline(Some(128), slow).unwrap().l2_spills_to_hbm);
+}

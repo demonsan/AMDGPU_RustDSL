@@ -15,6 +15,8 @@
 pub mod attention;
 pub mod components;
 pub mod contract_stage;
+pub mod g1250_attn_mono;
+pub mod g1250_attn_mono_w8;
 pub mod g1250_indexer;
 pub mod g1250_mega;
 pub mod g1250_mhc;

@@ -1,0 +1,225 @@
+{
+  "name": "dsv41_attn_mono",
+  "attrs": {
+    "mode": "mono",
+    "target": "gfx1250",
+    "threads": 512,
+    "cluster_x": 16,
+    "m": 96,
+    "max_m": 128,
+    "l2_cap_bytes": 67108864
+  },
+  "nodes": [
+    {
+      "id": "attn_mhc",
+      "prim": "R",
+      "stage": "mhc.delayed_seam_mxfp8",
+      "params": {
+        "d": 5120,
+        "hc": 4,
+        "bm": 128,
+        "flops_per_row": 983040,
+        "serial_ns": 1990,
+        "wmma_dtype": "bf16"
+      },
+      "resources": {
+        "vgprs": 224,
+        "agprs": 0,
+        "lds_bytes": 73728,
+        "barriers": 2
+      },
+      "roles": ["all 16 waves: 160x32-col 1-pass WMMA"],
+      "barrier_phase": 0,
+      "phase": "prologue",
+      "hook": null
+    },
+    {
+      "id": "wqkv_a_norm",
+      "prim": "A",
+      "stage": "gemm.mxfp8_1m_dual_norm",
+      "params": {
+        "bm": 128,
+        "n": 1792,
+        "k": 5120,
+        "split_k": 10,
+        "cluster_m": 1,
+        "wmma_dtype": "fp8"
+      },
+      "resources": {
+        "vgprs": 224,
+        "agprs": 0,
+        "lds_bytes": 141312,
+        "barriers": 2
+      },
+      "roles": ["clusters 0..13: QKV projection", "clusters 14..15: deferred Sinkhorn"],
+      "barrier_phase": 1,
+      "phase": "prologue",
+      "hook": null
+    },
+    {
+      "id": "wq_b_rope",
+      "prim": "A",
+      "stage": "gemm.mxfp8_1m_rope_swa",
+      "params": {
+        "bm": 128,
+        "n": 32768,
+        "k": 1280,
+        "cluster_m": 1,
+        "wmma_dtype": "fp8"
+      },
+      "resources": {
+        "vgprs": 224,
+        "agprs": 0,
+        "lds_bytes": 327680,
+        "barriers": 2
+      },
+      "roles": ["all 16 waves: 256 WGs x BN=128 + inline RoPE"],
+      "barrier_phase": 2,
+      "phase": "prologue",
+      "hook": null
+    },
+    {
+      "id": "mla_h64_bf16",
+      "prim": "O",
+      "stage": "mla.v41_bf16_2src_inv_rope_q",
+      "params": {
+        "heads": 64,
+        "kv_len": 640,
+        "head_dim": 512,
+        "wmma_dtype": "bf16"
+      },
+      "resources": {
+        "vgprs": 256,
+        "agprs": 0,
+        "lds_bytes": 327680,
+        "barriers": 2
+      },
+      "roles": ["16 clusters x (2 row groups x 2 head groups x 4 KV splits)"],
+      "barrier_phase": 3,
+      "phase": "prologue",
+      "hook": null
+    },
+    {
+      "id": "wo_a_quant",
+      "prim": "A",
+      "stage": "bmm.mxfp8_1m_group_q",
+      "params": {
+        "batch": 8,
+        "split_k": 4,
+        "bm": 128,
+        "n": 1024,
+        "k": 4096,
+        "cluster_m": 1,
+        "wmma_dtype": "fp8"
+      },
+      "resources": {
+        "vgprs": 224,
+        "agprs": 0,
+        "lds_bytes": 143360,
+        "barriers": 2
+      },
+      "roles": ["half-chip 0: groups 0..3", "half-chip 1: groups 4..7"],
+      "barrier_phase": 4,
+      "phase": "prologue",
+      "hook": null
+    },
+    {
+      "id": "wo_b_split",
+      "prim": "A",
+      "stage": "gemm.mxfp8_1m_khalf_split",
+      "params": {
+        "bm": 128,
+        "n": 5120,
+        "k": 8192,
+        "split_k": 6,
+        "cluster_m": 1,
+        "wmma_dtype": "fp8"
+      },
+      "resources": {
+        "vgprs": 224,
+        "agprs": 0,
+        "lds_bytes": 215040,
+        "barriers": 2
+      },
+      "roles": ["half-chip 0: K 0..4095", "half-chip 1: K 4096..8191"],
+      "barrier_phase": 5,
+      "phase": "prologue",
+      "hook": null
+    },
+    {
+      "id": "ffn_mhc",
+      "prim": "R",
+      "stage": "mhc.delayed_seam_bf16",
+      "params": {
+        "d": 5120,
+        "hc": 4,
+        "bm": 128,
+        "flops_per_row": 983040,
+        "serial_ns": 1990,
+        "wmma_dtype": "bf16"
+      },
+      "resources": {
+        "vgprs": 224,
+        "agprs": 0,
+        "lds_bytes": 73728,
+        "barriers": 2
+      },
+      "roles": ["all 16 waves: 160x32-col 1-pass WMMA + wo_b K-split sum"],
+      "barrier_phase": 6,
+      "phase": "epilogue",
+      "hook": null
+    }
+  ],
+  "edges": [
+    { "name": "h_in", "from": null, "to": ["attn_mhc"], "dtype": "bf16", "shape": [-1, 4, 5120], "layout": "row-major", "producer": null, "consumer": null, "scope": "none", "store": "global", "class": "C4", "abi": null, "carried": false },
+    { "name": "sub_prev", "from": null, "to": ["attn_mhc"], "dtype": "bf16", "shape": [-1, 5120], "layout": "row-major", "producer": null, "consumer": null, "scope": "none", "store": "global", "class": "C4", "abi": null, "carried": false },
+    { "name": "hc_in_gates", "from": null, "to": ["attn_mhc"], "dtype": "f32", "shape": [-1, 24], "layout": "row-major", "producer": null, "consumer": null, "scope": "none", "store": "global", "class": "C4", "abi": null, "carried": false },
+    { "name": "hc_attn_fn", "from": null, "to": ["attn_mhc"], "dtype": "f32", "shape": [24, 20480], "layout": "row-major", "producer": null, "consumer": null, "scope": "none", "store": "global_nt", "class": "C4", "abi": null, "carried": false },
+    { "name": "hc_attn_sb", "from": null, "to": ["wqkv_a_norm"], "dtype": "f32", "shape": [28], "layout": "row-major", "producer": null, "consumer": null, "scope": "none", "store": "global_nt", "class": "C4", "abi": null, "carried": false },
+    { "name": "attn_norm_w", "from": null, "to": ["attn_mhc"], "dtype": "bf16", "shape": [5120], "layout": "row-major", "producer": null, "consumer": null, "scope": "none", "store": "global_nt", "class": "C4", "abi": null, "carried": false },
+
+    { "name": "h_mid", "from": "attn_mhc", "to": ["ffn_mhc"], "dtype": "bf16", "shape": [-1, 4, 5120], "layout": "row-major", "producer": null, "consumer": null, "scope": "grid", "store": "l2_rw:full_chip", "class": "C3", "abi": null, "carried": false },
+    { "name": "hc_mid_gates", "from": "wqkv_a_norm", "to": ["ffn_mhc"], "dtype": "f32", "shape": [-1, 24], "layout": "row-major", "producer": null, "consumer": null, "scope": "grid", "store": "l2_rw:full_chip", "class": "C3", "abi": null, "carried": false },
+    { "name": "x_mxfp8", "from": "attn_mhc", "to": ["wqkv_a_norm"], "dtype": "mxfp8", "shape": [-1, 5120], "layout": "row-major", "producer": null, "consumer": null, "scope": "grid", "store": "l2_rw:full_chip", "class": "C3", "abi": null, "carried": false },
+    { "name": "x_scale", "from": "attn_mhc", "to": ["wqkv_a_norm"], "dtype": "e8m0", "shape": [-1, 160], "layout": "row-major", "producer": null, "consumer": null, "scope": "grid", "store": "l2_rw:full_chip", "class": "C3", "abi": null, "carried": false },
+
+    { "name": "wqkv_a_w", "from": null, "to": ["wqkv_a_norm"], "dtype": "mxfp8", "shape": [1792, 5120], "layout": "preshuffle", "producer": null, "consumer": null, "scope": "none", "store": "global_nt", "class": "C4", "abi": null, "carried": false },
+    { "name": "wqkv_a_scale", "from": null, "to": ["wqkv_a_norm"], "dtype": "e8m0", "shape": [56, 160], "layout": "row-major", "producer": null, "consumer": null, "scope": "none", "store": "global_nt", "class": "C4", "abi": null, "carried": false },
+    { "name": "qk_norm_w", "from": null, "to": ["wqkv_a_norm"], "dtype": "bf16", "shape": [1792], "layout": "row-major", "producer": null, "consumer": null, "scope": "none", "store": "global_nt", "class": "C4", "abi": null, "carried": false },
+    { "name": "cos_sin", "from": null, "to": ["wqkv_a_norm"], "dtype": "bf16", "shape": [-1, 64], "layout": "row-major", "producer": null, "consumer": null, "scope": "none", "store": "global", "class": "C4", "abi": null, "carried": false },
+    { "name": "positions", "from": null, "to": ["wqkv_a_norm"], "dtype": "i32", "shape": [-1], "layout": "row-major", "producer": null, "consumer": null, "scope": "none", "store": "global", "class": "C4", "abi": null, "carried": false },
+    { "name": "swa_slots", "from": null, "to": ["wqkv_a_norm"], "dtype": "i32", "shape": [-1], "layout": "row-major", "producer": null, "consumer": null, "scope": "none", "store": "global", "class": "C4", "abi": null, "carried": false },
+
+    { "name": "qr_mxfp8", "from": "wqkv_a_norm", "to": ["wq_b_rope"], "dtype": "mxfp8", "shape": [-1, 1280], "layout": "row-major", "producer": null, "consumer": null, "scope": "grid", "store": "cluster_mcast:full_chip", "class": "C3", "abi": null, "carried": false },
+    { "name": "qr_scale", "from": "wqkv_a_norm", "to": ["wq_b_rope"], "dtype": "e8m0", "shape": [-1, 40], "layout": "row-major", "producer": null, "consumer": null, "scope": "grid", "store": "cluster_mcast:full_chip", "class": "C3", "abi": null, "carried": false },
+    { "name": "rope_phase", "from": "wqkv_a_norm", "to": ["wq_b_rope", "mla_h64_bf16"], "dtype": "bf16", "shape": [-1, 8, 8], "layout": "row-major", "producer": null, "consumer": null, "scope": "grid", "store": "l2_rw:full_chip", "class": "C3", "abi": null, "carried": false },
+
+    { "name": "wq_b_w", "from": null, "to": ["wq_b_rope"], "dtype": "mxfp8", "shape": [32768, 1280], "layout": "preshuffle", "producer": null, "consumer": null, "scope": "none", "store": "global_nt", "class": "C4", "abi": null, "carried": false },
+    { "name": "wq_b_scale", "from": null, "to": ["wq_b_rope"], "dtype": "e8m0", "shape": [1024, 40], "layout": "row-major", "producer": null, "consumer": null, "scope": "none", "store": "global_nt", "class": "C4", "abi": null, "carried": false },
+    { "name": "swa_kv_out", "from": "wqkv_a_norm", "to": [], "dtype": "bf16", "shape": [-1, 512], "layout": "ring", "producer": null, "consumer": null, "scope": "none", "store": "global", "class": "C4", "abi": null, "carried": false },
+    { "name": "q_roped", "from": "wq_b_rope", "to": ["mla_h64_bf16"], "dtype": "bf16", "shape": [-1, 64, 512], "layout": "row-major", "producer": null, "consumer": null, "scope": "grid", "store": "cluster_mcast:half_chip", "class": "C3", "abi": null, "carried": false },
+
+    { "name": "kv_selected", "from": null, "to": ["mla_h64_bf16"], "dtype": "bf16", "shape": [-1, 640, 512], "layout": "paged-2src", "producer": null, "consumer": null, "scope": "none", "store": "global", "class": "C4", "abi": null, "carried": false },
+    { "name": "kv_idx_p", "from": null, "to": ["mla_h64_bf16"], "dtype": "i32", "shape": [-1, 512], "layout": "row-major", "producer": null, "consumer": null, "scope": "none", "store": "global", "class": "C4", "abi": null, "carried": false },
+    { "name": "kv_idx_w", "from": null, "to": ["mla_h64_bf16"], "dtype": "i32", "shape": [-1, 128], "layout": "row-major", "producer": null, "consumer": null, "scope": "none", "store": "global", "class": "C4", "abi": null, "carried": false },
+    { "name": "attn_sink", "from": null, "to": ["mla_h64_bf16"], "dtype": "f32", "shape": [64], "layout": "row-major", "producer": null, "consumer": null, "scope": "none", "store": "global_nt", "class": "C4", "abi": null, "carried": false },
+    { "name": "o_grouped_mxfp8", "from": "mla_h64_bf16", "to": ["wo_a_quant"], "dtype": "mxfp8", "shape": [8, -1, 4096], "layout": "grouped", "producer": null, "consumer": null, "scope": "grid", "store": "l2_rw:half_chip", "class": "C3", "abi": null, "carried": false },
+    { "name": "o_grouped_scale", "from": "mla_h64_bf16", "to": ["wo_a_quant"], "dtype": "e8m0", "shape": [8, -1, 128], "layout": "grouped", "producer": null, "consumer": null, "scope": "grid", "store": "l2_rw:half_chip", "class": "C3", "abi": null, "carried": false },
+
+    { "name": "wo_a_w", "from": null, "to": ["wo_a_quant"], "dtype": "mxfp8", "shape": [8, 1024, 4096], "layout": "preshuffle", "producer": null, "consumer": null, "scope": "none", "store": "global_nt", "class": "C4", "abi": null, "carried": false },
+    { "name": "wo_a_scale", "from": null, "to": ["wo_a_quant"], "dtype": "e8m0", "shape": [8, 32, 128], "layout": "row-major", "producer": null, "consumer": null, "scope": "none", "store": "global_nt", "class": "C4", "abi": null, "carried": false },
+    { "name": "y_woa_mxfp8", "from": "wo_a_quant", "to": ["wo_b_split"], "dtype": "mxfp8", "shape": [-1, 8192], "layout": "row-major", "producer": null, "consumer": null, "scope": "grid", "store": "cluster_mcast:half_chip", "class": "C3", "abi": null, "carried": false },
+    { "name": "y_woa_scale", "from": "wo_a_quant", "to": ["wo_b_split"], "dtype": "e8m0", "shape": [-1, 256], "layout": "row-major", "producer": null, "consumer": null, "scope": "grid", "store": "cluster_mcast:half_chip", "class": "C3", "abi": null, "carried": false },
+
+    { "name": "wo_b_w", "from": null, "to": ["wo_b_split"], "dtype": "mxfp8", "shape": [5120, 8192], "layout": "preshuffle", "producer": null, "consumer": null, "scope": "none", "store": "global_nt", "class": "C4", "abi": null, "carried": false },
+    { "name": "wo_b_scale", "from": null, "to": ["wo_b_split"], "dtype": "e8m0", "shape": [160, 256], "layout": "row-major", "producer": null, "consumer": null, "scope": "none", "store": "global_nt", "class": "C4", "abi": null, "carried": false },
+    { "name": "attn_out_khalf", "from": "wo_b_split", "to": ["ffn_mhc"], "dtype": "f32", "shape": [6, -1, 5120], "layout": "row-major", "producer": null, "consumer": null, "scope": "grid", "store": "l2_rw:full_chip", "class": "C3", "abi": null, "carried": false },
+
+    { "name": "hc_ffn_fn", "from": null, "to": ["ffn_mhc"], "dtype": "f32", "shape": [24, 20480], "layout": "row-major", "producer": null, "consumer": null, "scope": "none", "store": "global_nt", "class": "C4", "abi": null, "carried": false },
+    { "name": "hc_ffn_sb", "from": null, "to": ["ffn_mhc"], "dtype": "f32", "shape": [28], "layout": "row-major", "producer": null, "consumer": null, "scope": "none", "store": "global_nt", "class": "C4", "abi": null, "carried": false },
+    { "name": "ffn_norm_w", "from": null, "to": ["ffn_mhc"], "dtype": "bf16", "shape": [5120], "layout": "row-major", "producer": null, "consumer": null, "scope": "none", "store": "global_nt", "class": "C4", "abi": null, "carried": false },
+    { "name": "h_out", "from": "ffn_mhc", "to": [], "dtype": "bf16", "shape": [-1, 4, 5120], "layout": "row-major", "producer": null, "consumer": null, "scope": "none", "store": "global", "class": "C4", "abi": null, "carried": false },
+    { "name": "x_ffn", "from": "ffn_mhc", "to": [], "dtype": "bf16", "shape": [-1, 5120], "layout": "row-major", "producer": null, "consumer": null, "scope": "none", "store": "global", "class": "C4", "abi": null, "carried": false },
+    { "name": "hc_out_gates", "from": "ffn_mhc", "to": [], "dtype": "f32", "shape": [-1, 24], "layout": "row-major", "producer": null, "consumer": null, "scope": "none", "store": "global", "class": "C4", "abi": null, "carried": false }
+  ]
+}

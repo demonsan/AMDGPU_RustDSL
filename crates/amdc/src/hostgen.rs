@@ -99,6 +99,11 @@ fn args_sorted(f: &Function) -> Vec<&Arg> {
 /// Emit one kernel's C++ header and JSON. Returns Err for an ABI that cannot be represented (overlap,
 /// unknown extent type, negative size).
 pub fn generate(f: &Function) -> Result<Generated, String> {
+    // cluster_dims encodes a count, not the X/Y/Z decomposition or residency contract.
+    // Never generate a non-cluster fallback for a cluster-only kernel.
+    if f.kd.iter().any(|(key, count)| key == "cluster_dims" && *count > 1) {
+        return Err(format!("GV-HOST-CLUSTER: {} requires a dedicated cluster launcher", f.name));
+    }
     if f.kernarg_size == 0 { return Err(format!("{}: empty kernarg", f.name)); }
     let args = args_sorted(f);
     let mut names: Vec<String> = Vec::new();
@@ -282,4 +287,22 @@ inline dim3 block() {{ return dim3(WORKGROUP_SIZE, 1, 1); }}
         checks,
         grid_fn);
     Ok(Generated { header, json, file_stem: stem })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use amdgpu_dsl::FnBuilder;
+
+    #[test]
+    fn generic_launcher_rejects_cluster_kernels() {
+        let mut b = FnBuilder::new("cluster_test_k", 512);
+        b.arg("p", DType::Ptr, 0, 8);
+        b.grid_is(0, Ext::c(256));
+        let mut f = b.finish();
+        let plain = generate(&f).unwrap();
+        assert!(plain.header.contains("hipModuleLaunchKernel"));
+        f.kd.push(("cluster_dims".into(), 16));
+        assert!(generate(&f).unwrap_err().contains("GV-HOST-CLUSTER"));
+    }
 }

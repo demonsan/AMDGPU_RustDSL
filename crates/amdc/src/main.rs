@@ -35,6 +35,7 @@ fn usage() {
     eprintln!("      --mir-out writes the exported post-RA MIR only (no llc needed) and exits.");
     eprintln!("  amdc gen-host <kernel>|--shipped [--out <dir>]   generate C++ ABI/validate/launch header + JSON metadata");
     eprintln!("  amdc opgraph <graph.json> [--cut k1=n1+n2,k2=n3]   review text of an op graph and its cut (kernels, stages, on-chip edges with classes, HBM tensors, estimates)");
+    eprintln!("  amdc opgraph <graph.json> --roofline [--m ROWS] | --kloop-contract   estimate mono costs or emit the bucket summary");
     eprintln!("  amdc skeleton <graph.json> <kernel> [--nodes n1,n2|all] [--graph-file <path>] [--out <file.rs>]   generate the Rust skeleton (orchestration slots) of one kernel of the graph");
     eprintln!("  amdc backend probe|check|write-lock   version probe / verify / rewrite backend.lock
   amdc weave-report <kernel>|--from-ir <file>   the back-end Weaver unit graph of the final MIR (docs/two-weavers.md)
@@ -345,18 +346,33 @@ fn main() -> ExitCode {
             ExitCode::SUCCESS
         }
         "opgraph" | "skeleton" => {
-            use amdgpu_graph::opgraph::{skeleton, Budget, Cut, Graph, KernelCut};
+            use amdgpu_graph::opgraph::{roofline, skeleton, Budget, Cut, Graph, KernelCut};
             let Some(path) = args.get(1) else { usage(); return ExitCode::from(2); };
             let text = match fs::read_to_string(path) { Ok(t) => t, Err(e) => { eprintln!("{path}: {e}"); return ExitCode::from(1); } };
             let g = match Graph::from_json_str(&text) { Ok(g) => g, Err(e) => { eprintln!("{path}: {e}"); return ExitCode::from(1); } };
             let flag = |name: &str| args.iter().position(|a| a == name).and_then(|i| args.get(i + 1)).cloned();
+            let has_flag = |name: &str| args.iter().any(|a| a == name);
             let all: Vec<String> = g.nodes.iter().map(|n| n.id.clone()).collect();
             if args[0] == "opgraph" {
+                if has_flag("--kloop-contract") {
+                    let buckets = [(36i64, 0.20), (72, 0.35), (96, 0.25), (128, 0.20)];
+                    return match roofline::emit_kloop_contract_json(&g, &buckets, 0.90) {
+                        Ok(js) => { print!("{js}"); ExitCode::SUCCESS }
+                        Err(e) => { eprintln!("kloop-contract: {e}"); ExitCode::from(1) }
+                    };
+                }
+                if has_flag("--roofline") {
+                    let m_ov = flag("--m").and_then(|s| s.parse::<i64>().ok());
+                    return match g.evaluate_mono_roofline(m_ov, roofline::HwRates::gfx1250_calibrated()) {
+                        Ok(rep) => { print!("{}", rep.text()); ExitCode::SUCCESS }
+                        Err(e) => { eprintln!("roofline: {e}"); ExitCode::from(1) }
+                    };
+                }
                 let cut = match flag("--cut") {
                     None => Cut { kernels: vec![KernelCut { name: "all".into(), nodes: all }] },
                     Some(spec) => Cut { kernels: spec.split(',').filter_map(|k| k.split_once('=')).map(|(n, ns)| KernelCut { name: n.to_string(), nodes: ns.split('+').map(|s| s.to_string()).collect() }).collect() },
                 };
-                return match g.evaluate_cut(&cut, Budget::default()) {
+                return match g.evaluate_cut(&cut, Budget::for_graph(&g)) {
                     Ok(r) => { print!("{}", r.text(&g)); ExitCode::SUCCESS }
                     Err(e) => { eprintln!("cut: {e}"); ExitCode::from(1) }
                 };
