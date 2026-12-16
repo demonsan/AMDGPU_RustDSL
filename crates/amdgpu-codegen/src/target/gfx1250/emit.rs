@@ -1591,18 +1591,28 @@ pub fn respell(line: &str) -> Result<Vec<String>, String> {
     }
     // memory operands: gfx950 cache-policy bits have no gfx1250 spelling yet (only an atomic's return); a buffer's immediate soffset 0 is
     // NULL; the LDS-DMA forms do not exist (async loads instead)
-    // the device-scope cache maintenance of the release / acquire fences (LLVM SIGfx12CacheControl, agent scope: GFX12.5 may have more than
-    // one L2 per device, so the write-back and the invalidate are device scope; their completion counts on STOREcnt / LOADcnt)
+    // cache maintenance of release / acquire fences (LLVM SIGfx12CacheControl):
+    // `sc0 sc1` (FenceSystem) -> SCOPE_SYS (cross-GPU xGMI / host DMA); plain / `sc1` -> SCOPE_DEV (device-wide across L2 slices).
     if mn == "buffer_wbl2" {
-        return Ok(vec!["global_wb scope:SCOPE_DEV".to_string()]);
+        let sys = rest.split_whitespace().any(|x| x == "sc0");
+        return Ok(vec![if sys { "global_wb scope:SCOPE_SYS" } else { "global_wb scope:SCOPE_DEV" }.to_string()]);
     }
     if mn == "buffer_inv" {
-        return Ok(vec!["global_inv scope:SCOPE_DEV".to_string()]);
+        let sys = rest.split_whitespace().any(|x| x == "sc0");
+        return Ok(vec![if sys { "global_inv scope:SCOPE_SYS" } else { "global_inv scope:SCOPE_DEV" }.to_string()]);
     }
-    // a global atomic with return: gfx950 `sc0` -> TH_ATOMIC_RETURN
+    // global atomics (gfx950 `sc0` -> TH_ATOMIC_RETURN; device-coherent `scope:SCOPE_DEV` across multi-L2 gfx1250)
     if mn == "global_atomic_add" {
         let r = wave32(rest).replace(" sc0", " th:TH_ATOMIC_RETURN");
-        return Ok(vec![format!("global_atomic_add_u32 {r}")]);
+        return Ok(vec![format!("global_atomic_add_u32 {r} scope:SCOPE_DEV")]);
+    }
+    if mn == "global_atomic_swap" {
+        let r = wave32(rest).replace(" sc0", " th:TH_ATOMIC_RETURN");
+        return Ok(vec![format!("global_atomic_swap_b32 {r} scope:SCOPE_DEV")]);
+    }
+    if mn == "global_atomic_add_x2" {
+        let r = wave32(rest).replace(" sc0", " th:TH_ATOMIC_RETURN");
+        return Ok(vec![format!("global_atomic_add_u64 {r} scope:SCOPE_DEV")]);
     }
     // a global atomic with a float / packed payload: the same return spelling
     if mn == "global_atomic_add_f32" || mn == "global_atomic_pk_add_bf16" {

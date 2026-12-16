@@ -24,10 +24,14 @@ fn or_u32(b: &mut FnBuilder, a: impl Into<Opnd>, c: impl Into<Opnd>) -> ValueId 
 fn not_i1(b: &mut FnBuilder, c: impl Into<Opnd>) -> ValueId {
     b.let_(Op::NotI1(c.into()))
 }
-/// Wave-uniform SGPR: non-zero iff ANY active lane has `cond != 0` (full 64-lane ballot).
-fn any_active_mask(b: &mut FnBuilder, cond: ValueId) -> ValueId {
+/// Wave-uniform SGPR: non-zero iff ANY active lane has `cond != 0`.
+/// On wave32 (`gfx1250`), only the low 32-bit ballot register is defined.
+fn any_active_mask_w(b: &mut FnBuilder, cond: ValueId, wave32: bool) -> ValueId {
     let (lo, hi) = b.ballot(cond);
-    or_u32(b, lo, hi)
+    if wave32 { lo } else { or_u32(b, lo, hi) }
+}
+fn any_active_mask(b: &mut FnBuilder, cond: ValueId) -> ValueId {
+    any_active_mask_w(b, cond, false)
 }
 
 /// SDMA hardware ring size in bytes (`CCO_SDMA_QUEUE_SIZE = 256 KiB`).
@@ -38,10 +42,39 @@ pub const SDMA_RING_MASK: i32 = SDMA_QUEUE_SIZE - 1;
 pub const SDMA_UNIT: i32 = 32;
 /// gfx950 SDMA linear copy packet DW0 (`op = 1, sub_op = 0`).
 pub const SDMA_COPY_HDR: i32 = 0x0000_0001;
+/// gfx1250 SDMA linear copy packet DW0 (`op = 1, sub_op = 0, npd = 1` per `CCO_SDMA_SCOPE_FIELDS`).
+pub const SDMA_COPY_HDR_GFX1250: i32 = 0x1000_0001;
+/// gfx1250 SDMA linear copy packet DW2 (`dst_scope = SYS(3) << 18 | src_scope = SYS(3) << 26`).
+pub const SDMA_COPY_PARAM_GFX1250: i32 = 0x0c0c_0000;
 /// gfx950 SDMA atomic add64 packet DW0 (`op = 10, operation = 47 << 25`).
 pub const SDMA_ATOMIC_ADD64_HDR: i32 = 0x5e00_000a;
+/// gfx1250 SDMA atomic add64 packet DW0 (`op = 10, scope = SYS(3) << 20, operation = 47 << 25`).
+pub const SDMA_ATOMIC_ADD64_HDR_GFX1250: i32 = 0x5e30_000a;
 /// High-dword mask clearing `CCO_SDMA_RINGING = 1 << 63`.
 pub const SDMA_RINGING_HI_MASK: i32 = 0x7fff_ffff;
+
+/// Architecture-specific SDMA packet header/parameter words (`gfx950` vs `gfx1250`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SdmaPktCfg {
+    pub copy_hdr: i32,
+    pub copy_param: i32,
+    pub atomic_hdr: i32,
+    pub wave32: bool,
+}
+
+impl SdmaPktCfg {
+    pub const fn gfx950() -> Self {
+        Self { copy_hdr: SDMA_COPY_HDR, copy_param: 0, atomic_hdr: SDMA_ATOMIC_ADD64_HDR, wave32: false }
+    }
+    pub const fn gfx1250() -> Self {
+        Self {
+            copy_hdr: SDMA_COPY_HDR_GFX1250,
+            copy_param: SDMA_COPY_PARAM_GFX1250,
+            atomic_hdr: SDMA_ATOMIC_ADD64_HDR_GFX1250,
+            wave32: true,
+        }
+    }
+}
 
 /// Byte offsets of Mori CCO device structures (`include/mori/cco/cco.hpp`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -233,6 +266,7 @@ impl Window {
 #[derive(Clone, Copy, Debug)]
 pub struct SdmaCtx {
     pub abi: MoriCcoAbi,
+    pub pkt: SdmaPktCfg,
     pub lsa_rank: ValueId,
     pub num_queue: ValueId,
     pub dev_handles: ValueId,
@@ -254,8 +288,13 @@ pub struct SdmaQueue {
 }
 
 impl SdmaCtx {
-    /// Load `ccoSdmaContext` from `dev_comm` (`ccoDevComm*`).
+    /// Load `ccoSdmaContext` from `dev_comm` (`ccoDevComm*`) using gfx950 packet format.
     pub fn load(b: &mut FnBuilder, dev_comm: ValueId, abi: &MoriCcoAbi) -> Self {
+        Self::load_for(b, dev_comm, abi, SdmaPktCfg::gfx950())
+    }
+
+    /// Load `ccoSdmaContext` from `dev_comm` (`ccoDevComm*`) for an explicit target packet config (`gfx950` or `gfx1250`).
+    pub fn load_for(b: &mut FnBuilder, dev_comm: ValueId, abi: &MoriCcoAbi, pkt: SdmaPktCfg) -> Self {
         let dc = b.remote_ptr(dev_comm, "mori ccoDevComm");
         let lsa_rank = b.load_global_c(dc, abi.devcomm_lsa_rank, MemTy::B32, CachePolicy::NONE);
         let sbase = abi.devcomm_sdma;
@@ -266,7 +305,7 @@ impl SdmaCtx {
         let dev_handles = U64::from_frag2(b, dh).to_remote_ptr(b, "mori sdma deviceHandles");
         let signal_buf = U64::from_frag2(b, sb).to_remote_ptr(b, "mori sdma signalBuf");
         let peer_sig_ptrs = U64::from_frag2(b, ps).to_remote_ptr(b, "mori sdma peerSignalPtrs");
-        Self { abi: *abi, lsa_rank, num_queue, dev_handles, signal_buf, peer_sig_ptrs }
+        Self { abi: *abi, pkt, lsa_rank, num_queue, dev_handles, signal_buf, peer_sig_ptrs }
     }
 
     /// Local signal slot address: `&signalBuf[src_rank * num_queue + qid]`.
@@ -365,7 +404,7 @@ impl SdmaCtx {
             let ok0 = U64::can_write_upto(end, q.cached_hw_read, b);
             not_i1(b, ok0)
         };
-        let any_need = any_active_mask(b, need_poll);
+        let any_need = any_active_mask_w(b, need_poll, self.pkt.wave32);
         let do_poll = b.cmp(CmpPred::Ne, CmpTy::U32, any_need, 0i32);
         b.begin_if(do_poll);
         {
@@ -380,7 +419,7 @@ impl SdmaCtx {
             b.set_var(v_hi, r.hi);
             let ok = U64::can_write_upto(end, r, b);
             let waiting = not_i1(b, ok);
-            let any_w = any_active_mask(b, waiting);
+            let any_w = any_active_mask_w(b, waiting, self.pkt.wave32);
             let all_ok = b.cmp(CmpPred::Eq, CmpTy::U32, any_w, 0i32);
             b.break_if(all_ok);
             b.sleep(1);
@@ -398,7 +437,7 @@ impl SdmaCtx {
         let pkt_ptr = b.ptr_add(q.queue_buf, ring_off);
         let pkt_ptr = b.remote_ptr(pkt_ptr, "mori sdma copy pkt");
         let cnt = sub_u32(b, bytes, 1i32);
-        let dw0 = b.frag4(SDMA_COPY_HDR, cnt, 0i32, src_u.lo);
+        let dw0 = b.frag4(self.pkt.copy_hdr, cnt, self.pkt.copy_param, src_u.lo);
         let dw1 = b.frag4(src_u.hi, dst_u.lo, dst_u.hi, 0i32);
         b.store_global_c(pkt_ptr, 0, dw0, MemTy::B128, false, CachePolicy::NONE);
         b.store_global_c(pkt_ptr, 16, dw1, MemTy::B128, false, CachePolicy::NONE);
@@ -410,7 +449,7 @@ impl SdmaCtx {
             let ring_off2 = and_u32(b, base_next, SDMA_RING_MASK);
             let apkt_ptr = b.ptr_add(q.queue_buf, ring_off2);
             let apkt_ptr = b.remote_ptr(apkt_ptr, "mori sdma atomic pkt");
-            let adw0 = b.frag4(SDMA_ATOMIC_ADD64_HDR, rsig_u.lo, rsig_u.hi, 1i32);
+            let adw0 = b.frag4(self.pkt.atomic_hdr, rsig_u.lo, rsig_u.hi, 1i32);
             let adw1 = b.frag4(0i32, 0i32, 0i32, 0i32);
             b.store_global_c(apkt_ptr, 0, adw0, MemTy::B128, false, CachePolicy::NONE);
             b.store_global_c(apkt_ptr, 16, adw1, MemTy::B128, false, CachePolicy::NONE);
@@ -425,7 +464,12 @@ impl SdmaCtx {
                 let cur_f2 = b.load_global_c(q.committed_wptr, 0, MemTy::B64, CachePolicy::AGENT);
                 let cur = U64::from_frag2(b, cur_f2);
                 let eq = cur.eq(b, base);
-                let eq_w = b.any_lane(eq);
+                let eq_w = if self.pkt.wave32 {
+                    let m = any_active_mask_w(b, eq, true);
+                    b.cmp(CmpPred::Ne, CmpTy::U32, m, 0i32)
+                } else {
+                    b.any_lane(eq)
+                };
                 b.break_if(eq_w);
                 b.sleep(1);
                 b.end_loop();
@@ -437,7 +481,8 @@ impl SdmaCtx {
             Some(active_mask) => {
                 // Multi-lane distinct queues (`ccoSdmaPublishInChainOrder`): wave-uniform SGPR bitmask `left`.
                 let tid = b.let_(Op::WorkitemId);
-                let lane_id = and_u32(b, tid, 63i32);
+                let lane_mask = if self.pkt.wave32 { 31i32 } else { 63i32 };
+                let lane_id = and_u32(b, tid, lane_mask);
                 let lane_bit = b.shl_i32(1i32, lane_id);
                 let vs = b.begin_loop(&[(DType::I32, Opnd::Val(active_mask))]);
                 let v_left = vs[0];
@@ -611,7 +656,7 @@ impl SdmaCtx {
         let cur_f2 = b.load_global_c(rptr, 0, MemTy::B64, CachePolicy::SYSTEM);
         let cur = U64::from_frag2(b, cur_f2);
         let behind = cur.lt(b, target);
-        let any_behind = any_active_mask(b, behind);
+        let any_behind = any_active_mask_w(b, behind, self.pkt.wave32);
         let all_done = b.cmp(CmpPred::Eq, CmpTy::U32, any_behind, 0i32);
         b.break_if(all_done);
         b.sleep(1);
@@ -665,16 +710,37 @@ pub fn spin_until_u32(b: &mut FnBuilder, ptr: ValueId, target: impl Into<Opnd>) 
     b.end_loop();
 }
 
-/// Spin until `(i32)(*ptr - target) >= 0` (wrap-safe modulo 2^32, wave-uniform exit across active lanes).
-pub fn spin_reach_u32(b: &mut FnBuilder, ptr: ValueId, target: impl Into<Opnd>) {
+/// Spin until `(i32)(*ptr - target) >= 0` (wrap-safe modulo 2^32, wave32 / gfx1250 safe).
+/// On `gfx1250` (`wave32 == true`), peer xGMI stores land at system scope (`SCOPE_SYS`), so
+/// polling MUST use `CachePolicy::SYSTEM` (`scope:SCOPE_SYS`) instead of `SCOPE_DEV` (L2-cached).
+pub fn spin_reach_u32_w(b: &mut FnBuilder, ptr: ValueId, target: impl Into<Opnd>, wave32: bool) {
     let target = target.into();
+    let pol = if wave32 { CachePolicy::SYSTEM } else { CachePolicy::AGENT };
     b.begin_loop(&[]);
-    let cur = signal_load_u32(b, ptr);
+    let cur = b.load_global_c(ptr, 0, MemTy::B32, pol);
     let diff = sub_u32(b, cur, target);
     let behind = b.cmp(CmpPred::Lt, CmpTy::I32, diff, 0i32);
-    let any_w = any_active_mask(b, behind);
+    let any_w = any_active_mask_w(b, behind, wave32);
     let done = b.cmp(CmpPred::Eq, CmpTy::U32, any_w, 0i32);
     b.break_if(done);
+    b.end_loop();
+}
+
+/// Spin until `(i32)(*ptr - target) >= 0` (wrap-safe modulo 2^32, wave-uniform exit across active lanes).
+pub fn spin_reach_u32(b: &mut FnBuilder, ptr: ValueId, target: impl Into<Opnd>) {
+    spin_reach_u32_w(b, ptr, target, false);
+}
+
+/// Spin until `*ptr >=u target` (unsigned 64-bit, system-coherent load, wave32 / wave64 safe).
+pub fn spin_until_u64_w(b: &mut FnBuilder, ptr: ValueId, target: U64, wave32: bool) {
+    b.begin_loop(&[]);
+    let cur_f2 = b.load_global_c(ptr, 0, MemTy::B64, CachePolicy::SYSTEM);
+    let cur = U64::from_frag2(b, cur_f2);
+    let behind = cur.lt(b, target);
+    let any_w = any_active_mask_w(b, behind, wave32);
+    let done = b.cmp(CmpPred::Eq, CmpTy::U32, any_w, 0i32);
+    b.break_if(done);
+    b.sleep(1);
     b.end_loop();
 }
 
@@ -713,13 +779,18 @@ pub fn post_credit(b: &mut FnBuilder, w: &Window, rank: ValueId, peer: impl Into
     signal_store_u32(b, slot, epoch);
 }
 
-/// Wait until `peer` has posted WAR credit reaching `epoch` (wrap-safe modulo 2^32).
-pub fn wait_credit(b: &mut FnBuilder, w: &Window, rank: impl Into<Opnd>, peer: ValueId, credit_off: impl Into<Opnd>, epoch: impl Into<Opnd>) {
+/// Wait until `peer` has posted WAR credit reaching `epoch` (wrap-safe modulo 2^32, wave32 / gfx1250 safe).
+pub fn wait_credit_w(b: &mut FnBuilder, w: &Window, rank: impl Into<Opnd>, peer: ValueId, credit_off: impl Into<Opnd>, epoch: impl Into<Opnd>, wave32: bool) {
     let base = w.lsa_ptr(b, rank, credit_off);
     let off = b.shl_i32(peer, 2);
     let slot = b.ptr_add(base, off);
     let slot = b.remote_ptr(slot, "mori war credit wait");
-    spin_reach_u32(b, slot, epoch);
+    spin_reach_u32_w(b, slot, epoch, wave32);
+}
+
+/// Wait until `peer` has posted WAR credit reaching `epoch` (wrap-safe modulo 2^32).
+pub fn wait_credit(b: &mut FnBuilder, w: &Window, rank: impl Into<Opnd>, peer: ValueId, credit_off: impl Into<Opnd>, epoch: impl Into<Opnd>) {
+    wait_credit_w(b, w, rank, peer, credit_off, epoch, false);
 }
 
 // ------------------------------------------------------------------------------------------------
@@ -809,7 +880,7 @@ pub fn cu_acquire_signal_u32(b: &mut FnBuilder, local_flag_ptr: ValueId, target:
 /// Wave-0 parallel cross-rank all-to-all barrier over LSA flags at `start_off[0..world_size]`:
 /// flushes prior writes (`fence_system_release`), signals all `P` ranks (`lanes 0..P-1`),
 /// waits for all `P` ranks to reach `epoch`, and optionally invalidates caches (`inv_after`).
-pub fn cu_all_to_all_barrier(
+pub fn cu_all_to_all_barrier_w(
     b: &mut FnBuilder,
     w: &Window,
     rank: ValueId,
@@ -818,6 +889,7 @@ pub fn cu_all_to_all_barrier(
     epoch: ValueId,
     tid: ValueId,
     inv_after: bool,
+    wave32: bool,
 ) {
     b.fence_system_release();
     let lt = b.cmp(CmpPred::Lt, CmpTy::U32, tid, world_size);
@@ -832,9 +904,23 @@ pub fn cu_all_to_all_barrier(
         let sb = w.lsa_ptr(b, rank, start_off);
         let ss = b.ptr_add(sb, t4);
         let ss = b.remote_ptr(ss, "mori cu barrier arrival wait");
-        spin_reach_u32(b, ss, epoch);
+        spin_reach_u32_w(b, ss, epoch, wave32);
     });
     if inv_after {
         b.fence_system_acquire();
     }
+}
+
+/// Wave-0 parallel cross-rank all-to-all barrier (wave64 / gfx950).
+pub fn cu_all_to_all_barrier(
+    b: &mut FnBuilder,
+    w: &Window,
+    rank: ValueId,
+    world_size: ValueId,
+    start_off: ValueId,
+    epoch: ValueId,
+    tid: ValueId,
+    inv_after: bool,
+) {
+    cu_all_to_all_barrier_w(b, w, rank, world_size, start_off, epoch, tid, inv_after, false);
 }

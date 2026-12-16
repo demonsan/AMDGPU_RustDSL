@@ -403,6 +403,22 @@ impl MxGemmCfg {
     }
 }
 
+/// Fused intranode Mori CCO communication epilogue modes for MI450 (`gfx1250`) TDM + WMMA GEMM.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum G1250CommEpi {
+    /// Zero-copy `GEMM + All-to-All`: writes each BF16 output tile directly into
+    /// `win.lsa_ptr(dest, my_recv_slot)` (`dest = col0 / shard_n`, `stride = shard_n`) via
+    /// `global_store_b128 ... scope:SCOPE_SYS`, then last-CTA `cu_all_to_all_barrier_w(..., wave32=true)`.
+    A2aCu,
+    /// Zero-copy `GEMM + All-Gather`: broadcasts each BF16 output tile directly to every peer's
+    /// `win.lsa_ptr(p, my_recv_slot)` via `global_store_b128 ... scope:SCOPE_SYS` + last-CTA barrier.
+    AgCu,
+    /// Zero-copy `GEMM + All-Reduce` Stage 1: writes local BF16 partial directly into symmetric
+    /// `win.lsa_ptr(rank, my_recv_slot)` with `scope:SCOPE_SYS` + inline last-CTA cross-GPU barrier
+    /// so the subsequent `mori_g1250_ar_bf16_{1shot,2stage}` reduction needs zero copy & zero entry barrier.
+    ArPartial,
+}
+
 /// The epilogue of a GEMM kernel.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum G1250GemmEpi {
@@ -2386,8 +2402,167 @@ pub fn desc(b: &mut FnBuilder, ptr: ValueId, bytes: ValueId) -> ValueId {
     b.buffer_desc_dyn(ptr, v)
 }
 
+/// Fused gather + direct LSA xGMI `scope:SCOPE_SYS` BF16 store stage for MI450 (`gfx1250`) GEMM+Comm.
+#[allow(clippy::too_many_arguments)]
+fn epi_gather_store_bf16_comm_stage(
+    b: &mut FnBuilder,
+    cfg: &MxGemmCfg,
+    scratch: &Shared,
+    wid: ValueId,
+    lane_m: ValueId,
+    lane_g: ValueId,
+    lanes: &EpiLanes,
+    col0: ValueId,
+    n: ValueId,
+    win: &crate::mori_cco::Window,
+    rank: ValueId,
+    world_size: ValueId,
+    my_recv_slot: ValueId,
+    shard_n: ValueId,
+    comm: G1250CommEpi,
+    acc: &StageVal,
+) {
+    let (tm, tn) = (cfg.tile.tm(), cfg.tile.tn());
+    let rs = cfg.scratch_pitch();
+    let lane = lanes.lane;
+    let mut u = Units::new();
+    let (_, (rd_off, wr_off, single_dst_base, col_byte_off, row_stride_bytes)) =
+        u.capture(b, "gather.comm.setup", |b| {
+            let wbase = b.bind_i32(scratch.mine(wid).base());
+            let lg2tn = lg2(2 * tn);
+            let rr = b.bind_i32(ev(lane).lshr(lg2tn));
+            let c8 = b.bind_i32(ev(lane) & (2 * tn - 1));
+            let rd = b.bind_i32(ev(wbase) + ev(rr) * rs + ev(c8) * 32);
+            let wr = b.bind_i32(ev(wbase) + ev(lane_m) * 4 + ev(lane_g) * (8 * rs));
+            let col_in_cta = b.bind_i32(ev(lanes.col0) - ev(col0));
+            let boff_local = b.bind_i32(ev(col_in_cta) << 1);
+            let nb2_full = b.bind_i32(ev(n) << 1);
+
+            let (single_dst_base, col_byte_off, row_stride_bytes) = match comm {
+                G1250CommEpi::A2aCu => {
+                    let dv = b.begin_loop(&[(DType::I32, Opnd::I32(0)), (DType::I32, Opnd::Val(col0))]);
+                    let (vd, vc) = (dv[0], dv[1]);
+                    let lt = b.cmp(CmpPred::Lt, CmpTy::I32, Opnd::Var(vc), shard_n);
+                    b.break_if(lt);
+                    let nd = b.add_i32(Opnd::Var(vd), 1i32);
+                    let nc = b.bin(amdgpu_dsl::BinOp::SubU32, Opnd::Var(vc), shard_n);
+                    b.set_var(vd, nd);
+                    b.set_var(vc, nc);
+                    b.end_loop();
+                    let dest = {
+                        let v = b.add_i32(Opnd::Var(vd), 0i32);
+                        let u0 = b.read_first_lane(v);
+                        b.bitcast_i32(u0)
+                    };
+                    let cis = {
+                        let v = b.add_i32(Opnd::Var(vc), 0i32);
+                        let u0 = b.read_first_lane(v);
+                        b.bitcast_i32(u0)
+                    };
+                    let peer_base = win.lsa_ptr(b, dest, my_recv_slot);
+                    let c_off = b.bind_i32((ev(cis) << 1) + ev(boff_local));
+                    let s_bytes = b.bind_i32(ev(shard_n) << 1);
+                    (Some(peer_base), c_off, s_bytes)
+                }
+                G1250CommEpi::ArPartial => {
+                    let local_base = win.lsa_ptr(b, rank, my_recv_slot);
+                    let c_off = b.bind_i32(ev(lanes.col0) << 1);
+                    (Some(local_base), c_off, nb2_full)
+                }
+                G1250CommEpi::AgCu => {
+                    let c_off = b.bind_i32(ev(lanes.col0) << 1);
+                    (None, c_off, nb2_full)
+                }
+            };
+            (rd, wr, single_dst_base, col_byte_off, row_stride_bytes)
+        });
+
+    for i in 0..tm {
+        u.capture(b, format!("gather.write.{i}"), |b| {
+            scratch.mine(wid).write(b, i, |b| {
+                for j in 0..tn {
+                    let a = acc.values[(i * tn + j) as usize];
+                    for r in 0..8 {
+                        let x = b.frag_slice(Opnd::Val(a), r as u8, 1);
+                        let addr = b.bind_i32(ev(wr_off) + j * 64 + r * rs);
+                        b.store_lds_b32(addr, x);
+                    }
+                }
+            });
+            b.wait_lds(0);
+        });
+        let (_, rows) = u.capture(b, format!("gather.read.{i}"), |b| {
+            let rows: Vec<ValueId> = scratch.mine(wid).read_back(b, i, |b| {
+                let mut out = Vec::new();
+                for p in 0..tn {
+                    let a0 = b.bind_i32(ev(rd_off) + p * (16 / tn) * rs);
+                    let lo = b.load_lds_b128(a0);
+                    let a1 = b.bind_i32(ev(a0) + 16);
+                    let hi = b.load_lds_b128(a1);
+                    for f in [lo, hi] {
+                        for d in 0..4u8 {
+                            let x = b.frag_slice(Opnd::Val(f), d, 1);
+                            out.push(b.bitcast_f32(x));
+                        }
+                    }
+                }
+                out
+            });
+            b.wait_lds(0);
+            rows
+        });
+        for p in 0..tn as usize {
+            let st = (i * tn) as usize + p;
+            u.capture(b, format!("store.comm.bf16.{st}"), |b| {
+                let f = pack_bf16x8(b, &rows[8 * p..8 * p + 8]);
+                let row = row_of(b, lanes, cfg, st);
+                let off = b.bind_i32(ev(row) * ev(row_stride_bytes) + ev(col_byte_off));
+                if let Some(base) = single_dst_base {
+                    let dp = b.ptr_add(base, off);
+                    let dp = b.remote_ptr(dp, "mori g1250 gemm comm peer store");
+                    b.store_global_c(dp, 0, f, MemTy::B128, false, CachePolicy::SYSTEM);
+                } else {
+                    // AgCu: direct broadcast to every rank `0..world_size-1`
+                    let pv = b.begin_loop(&[(DType::I32, Opnd::I32(0))]);
+                    let vp = pv[0];
+                    let done = b.cmp(CmpPred::Ge, CmpTy::I32, Opnd::Var(vp), world_size);
+                    b.break_if(done);
+                    let p_cur = b.add_i32(Opnd::Var(vp), 0i32);
+                    let base = win.lsa_ptr(b, p_cur, my_recv_slot);
+                    let dp = b.ptr_add(base, off);
+                    let dp = b.remote_ptr(dp, "mori g1250 gemm ag peer store");
+                    b.store_global_c(dp, 0, f, MemTy::B128, false, CachePolicy::SYSTEM);
+                    let p_next = b.add_i32(p_cur, 1i32);
+                    b.set_var(vp, p_next);
+                    b.end_loop();
+                }
+            });
+        }
+    }
+    StageInst::new("move.tdm_mx_gather_comm", Prim::M, "gemm.gather_store.bf16_comm", contract(true, vec![acc.clone()]), u)
+        .param("scratch", scratch.name.clone())
+        .param("dtype", "bf16")
+        .emit(b);
+}
+
 /// The GEMM kernel `name`: kernarg ABI `MxAbi`, the host contract of the module doc. The stages are emitted in sequence (GV-STAGE checks their hand-overs).
 pub fn build_mx_gemm(name: &str, cfg: MxGemmCfg, epi: G1250GemmEpi) -> Function {
+    build_mx_gemm_inner(name, cfg, epi, None)
+}
+
+/// Fused MI450 (`gfx1250`) TDM + WMMA GEMM + Mori CCO Intranode Communication kernel.
+///
+/// Reuses 100% of [`build_mx_gemm`]'s TDM+WMMA mainloop (`MxFp8`, `Bf16`, `MxFp8Fp4`, `MxFp4_16x16`),
+/// appending 32 bytes of Mori CCO kernargs at 8-byte-aligned `comm_base = (MxAbi::size + 7) & !7`:
+/// `win (+0, Ptr)`, `rank (+8, I32)`, `world_size (+12, I32)`, `my_recv_slot (+16, I32)`,
+/// `shard_n (+20, I32)`, `bar_off (+24, I32)`, `epoch_off (+28, I32)`.
+/// Host contract: `M` is a multiple of `tile.bm`, `N = grid_x * tile.bn`.
+pub fn build_mx_gemm_comm(name: &str, cfg: MxGemmCfg, comm: G1250CommEpi) -> Function {
+    assert!(!cfg.persist && !cfg.split_k && !cfg.batch && !cfg.etdm, "build_mx_gemm_comm requires non-persistent, non-splitK, non-batch, non-etdm cfg");
+    build_mx_gemm_inner(name, cfg, G1250GemmEpi::Bf16, Some(comm))
+}
+
+fn build_mx_gemm_inner(name: &str, cfg: MxGemmCfg, epi: G1250GemmEpi, comm: Option<G1250CommEpi>) -> Function {
     let mut cfg = cfg;
     if cfg.sshuf && cfg.kind.nsub() <= 2 && (if cfg.q4 { (cfg.tile.tm() / 2) % 2 == 0 && (cfg.tile.tn() / 2) % 2 == 0 } else { cfg.tile.tm() % 2 == 0 && cfg.tile.tn() % 2 == 0 }) {
         cfg.scale_row1 = true;
@@ -2429,6 +2604,16 @@ pub fn build_mx_gemm(name: &str, cfg: MxGemmCfg, epi: G1250GemmEpi) -> Function 
         if let Some(o) = o {
             b.arg(n, DType::I32, o, 4);
         }
+    }
+    let comm_base = (abi.size + 7) & !7;
+    if comm.is_some() {
+        b.arg("win", DType::Ptr, comm_base, 8);
+        b.arg("rank", DType::I32, comm_base + 8, 4);
+        b.arg("world_size", DType::I32, comm_base + 12, 4);
+        b.arg("my_recv_slot", DType::I32, comm_base + 16, 4);
+        b.arg("shard_n", DType::I32, comm_base + 20, 4);
+        b.arg("bar_off", DType::I32, comm_base + 24, 4);
+        b.arg("epoch_off", DType::I32, comm_base + 28, 4);
     }
     // ---- host contract
     b.ka_range(abi.m, 1, mmax);
@@ -2473,8 +2658,8 @@ pub fn build_mx_gemm(name: &str, cfg: MxGemmCfg, epi: G1250GemmEpi) -> Function 
             b.ka_is(abi.m, gy_xcd * Ext::c(t.bm as i64));
         } else {
             b.grid_is(1, Ext::ka(abi.m).ceil_div(t.bm as i64));
-            if cfg.etdm {
-                b.ka_is(abi.m, Ext::grid_y() * Ext::c(t.bm as i64)); // the tensor-store epilogue writes whole tiles: M a multiple of BM
+            if cfg.etdm || comm.is_some() {
+                b.ka_is(abi.m, Ext::grid_y() * Ext::c(t.bm as i64)); // whole-tile epilogue: M a multiple of BM
             }
         }
     }
@@ -3128,7 +3313,56 @@ pub fn build_mx_gemm(name: &str, cfg: MxGemmCfg, epi: G1250GemmEpi) -> Function 
         }
     }
     // the plain bf16 epilogue is the low-register fused gather + store (per block row); the other forms keep the hand-over of the gathered rows between their stages
-    let rows = if epi == G1250GemmEpi::Bf16 && cfg.etdm {
+    let rows = if let Some(cm) = comm {
+        let cabi = crate::mori_cco::MoriCcoAbi::default();
+        let win_ptr = b.let_(Op::KernargPtr { offset: comm_base });
+        let rank_v = b.let_(Op::KernargI32 { offset: comm_base + 8 });
+        let ws_v = b.let_(Op::KernargI32 { offset: comm_base + 12 });
+        let recv_slot_v = b.let_(Op::KernargI32 { offset: comm_base + 16 });
+        let shard_n_v = b.let_(Op::KernargI32 { offset: comm_base + 20 });
+        let bar_off_v = b.let_(Op::KernargI32 { offset: comm_base + 24 });
+        let ep_off_v = b.let_(Op::KernargI32 { offset: comm_base + 28 });
+        let w = crate::mori_cco::Window::load(&mut b, win_ptr, &cabi);
+        epi_gather_store_bf16_comm_stage(
+            &mut b, &cfg, &scratch, wid, mlane, g, &lanes, col0, nn, &w, rank_v, ws_v, recv_slot_v, shard_n_v, cm, &acc,
+        );
+        // Single-kernel last-CTA cross-GPU LSA barrier + epoch bump (wave32).
+        // Every CTA MUST issue `fence_system_release` (`global_wb scope:SCOPE_SYS` + wait) BEFORE
+        // incrementing `done_cnt` so remote xGMI writes from EVERY SE/L2 slice commit before the
+        // last CTA signals peers!
+        b.wait_vm(0);
+        b.barrier();
+        let tiles_tot = b.bind_i32((ev(mm).lshr(lg2(t.bm))) * (ev(nn).lshr(lg2(t.bn))));
+        let wid_u = b.read_first_lane(wid);
+        let is_w0 = b.cmp(CmpPred::Eq, CmpTy::I32, wid_u, 0i32);
+        b.begin_if(is_w0);
+        crate::mori_cco::with_lane0(&mut b, |b| {
+            b.fence_system_release();
+            let done_off = b.add_i32(bar_off_v, 64i32);
+            let done_ptr = w.lsa_ptr(b, rank_v, done_off);
+            let done_old = b.atomic_global(amdgpu_dsl::AtomicOp::AddU32, done_ptr, 0, 1i32, true).unwrap();
+            let done_old = b.read_first_lane(done_old);
+            let done_seq = b.add_i32(done_old, 1i32);
+            let all_done = b.cmp(CmpPred::Eq, CmpTy::I32, done_seq, tiles_tot);
+            b.begin_if(all_done);
+            {
+                let neg_t = b.bin(amdgpu_dsl::BinOp::SubU32, 0i32, tiles_tot);
+                b.atomic_global(amdgpu_dsl::AtomicOp::AddU32, done_ptr, 0, neg_t, false);
+                b.exec_all();
+                let w_b = crate::mori_cco::Window::load(b, win_ptr, &cabi);
+                let (ep_b, ep_ptr) = crate::mori_cco::call_epoch(b, &w_b, rank_v, ep_off_v);
+                crate::mori_cco::cu_all_to_all_barrier_w(b, &w_b, rank_v, ws_v, bar_off_v, ep_b, tid, true, true);
+                crate::mori_cco::with_lane0(b, |b| {
+                    crate::mori_cco::local_store_u32(b, ep_ptr, ep_b);
+                });
+                b.exec_set(1);
+            }
+            b.end_if();
+        });
+        b.end_if();
+        b.barrier();
+        None
+    } else if epi == G1250GemmEpi::Bf16 && cfg.etdm {
         let p = pc_z(&mut b, 2);
         let wi_s = b.bind_i32(ev(wid).lshr(lg2(t.wn)));
         let wj_s = b.bind_i32(ev(wid) & (t.wn - 1));

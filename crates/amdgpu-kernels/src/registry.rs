@@ -27,6 +27,9 @@ pub fn kernel_by_name_raw(name: &str) -> Option<amdgpu_dsl::Function> {
     }
     // the gfx1250 row / token kernels (docs/g1250-rows.md): `*_g1250_*` names of the stage-library families
     if name.contains("_g1250_") {
+        if let Some(f) = crate::comm::g1250_comm::by_name(name) {
+            return Some(f);
+        }
         if let Some(f) = crate::rows::g1250::by_name(name) {
             return Some(f);
         }

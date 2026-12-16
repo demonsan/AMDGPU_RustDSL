@@ -372,3 +372,41 @@ MORI_IB_PATH_MTU=1024 MORI_ENABLE_DMABUF_REG=1 \
   --master_addr=<NODE0_IP> --master_port=29735 \
   python/tests/test_mori_rdma_2node.py
 ```
+
+---
+
+## 7. MI450（`gfx1250`，wave32）节点内通信与通算融合（`g1250_comm.rs` / `tdm_mx.rs` / `mori_g1250.py`）
+
+针对 `gfx1250`（MI450，wave32、多 L2 / SE、TDM + WMMA）的架构特性，补齐了完整的节点内 Mori CCO 通信原语、独立集体通信算子与零拷贝 TDM+WMMA 通算融合内核：
+
+### 7.1 `gfx1250` 底层适配要点
+- **通用指令映射（`crates/amdgpu-codegen/src/target/gfx1250/emit.rs`）**：`buffer_wbl2/inv sc0 sc1` → `global_wb/inv scope:SCOPE_SYS`（区分 `SCOPE_DEV`）；`global_atomic_{add,swap,add_x2}` 统一发射 `scope:SCOPE_DEV` + `th:TH_ATOMIC_RETURN`，保障跨多 L2 切片原子一致性。
+- **Mori CCO wave32 与 SDMA 包格式（`crates/amdgpu-stage/src/mori_cco.rs`）**：
+  - `SdmaPktCfg::gfx1250()` 严格匹配 `CCO_SDMA_SCOPE_FIELDS`（`COPY_LINEAR`: `DW0=0x1000_0001` (`npd=1`), `DW2=0x0c0c_0000` (`src/dst_scope=SYS`); `ATOMIC_ADD64`: `DW0=0x5e30_000a` (`scope=SYS`)）。
+  - wave32 ballot 仅读低 32-bit 寄存器；远程 xGMI 信号自旋（`spin_reach_u32_w(..., true)`）使用 `CachePolicy::SYSTEM`（`scope:SCOPE_SYS`）避免命中本地陈旧 L2；多 CTA 末 CTA 屏障前每个 CTA 各自执行 `fence_system_release`（`global_wb scope:SCOPE_SYS`），确保全部 SE 的远端写入落盘后再递减计数并唤醒对端。
+- **复用生产级 TDM+WMMA 主循环（`crates/amdgpu-stage/src/gemm/tdm_mx.rs`）**：新增 `G1250CommEpi::{A2aCu, AgCu, ArPartial}` 与 `build_mx_gemm_comm`，在不改动现有 `build_mx_gemm` 路径的前提下，在 epilogue 中直接通过 `global_store_b128 ... scope:SCOPE_SYS` 将 BF16 输出零拷贝直推至对端 LSA 窗口 + 末 CTA 内联 `cu_all_to_all_barrier_w(..., inv_after=true, wave32=true)`。
+
+### 7.2 已交付 16 个 MI450（`gfx1250`）内核（16 / 16 通过 `gfx1250` 严格验证与 `hang-scan` clean）
+- **8 个独立节点内通信内核**（`crates/amdgpu-kernels/src/comm/g1250_comm.rs`）：
+  `mori_g1250_lsa_barrier`、`mori_g1250_a2a_cu`、`mori_g1250_a2a_sdma`、`mori_g1250_ag_cu`、`mori_g1250_ag_sdma_start`、`mori_g1250_ag_sdma_wait`、`mori_g1250_ar_bf16_1shot`、`mori_g1250_ar_bf16_2stage`（单核融合 Reduce-Scatter + Broadcast，最优 `2(P-1)/P` xGMI 流量）。
+- **8 个零拷贝通算融合内核**（`MXFP8` & `BF16` TDM+WMMA）：
+  `gemm_a2a_{mxfp8,bf16}_g1250_{128x128w4,256x256w4}_cu_1k`、`gemm_ag_{mxfp8,bf16}_g1250_128x128w4_cu_1k`、`gemm_ar_{mxfp8,bf16}_g1250_128x128w4_1k`。
+
+### 7.3 4× MI450（`gfx1250`，`world=4`）实机验证与性能数据（5 轮 CUDA Graph 中位数，`python/tests/test_mori_g1250.py`）
+
+| 类别 | 算子 / 形状 | 实测耗时 | 对比 / 带宽 / 算力 | 精度 |
+|---|---|---:|---|---|
+| 屏障 | `mori_g1250_lsa_barrier` | **10.67 µs** | — | OK |
+| All-to-All | `slab=4 KiB / 1 MiB / 4 MiB` (`CU` vs `SDMA`) | **12.29 / 17.82 / 41.04 µs** | CU 达 **408.8 GB/s** algbw；SDMA: 22.41 / 37.08 / 103.03 µs | `bad=0` OK |
+| All-Gather | `slab=4 KiB / 64 KiB / 1 MiB / 4 MiB` (`Rust-CU` / `Rust-SDMA` vs Mori `SdmaAllGatherOp`) | **12.40 / 12.85 / 19.89 / 31.53 µs** | `<=1 MiB` CU 比 Mori-SDMA 快 **1.23×–1.82×**；`4 MiB` `Rust-SDMA` (**31.53 µs**) 比 Mori-SDMA (`35.03 µs`) 快 **1.11×** | `bad=0` OK |
+| BF16 All-Reduce | `64 KiB / 1 MiB` (`1-Shot`) / `4 MiB / 16 MiB` (`2-Stage`) | **26.32 / 27.69 / 45.96 / 139.03 µs** | `2-Stage` 在 `4/16 MiB` 比 `1-Shot` 快 **1.39× / 1.53×**，达 **120.7 GB/s** algbw | `err=0.0000` OK |
+| Fused `GEMM+A2A` (`MXFP8`) | `128×2048²` / `512×4096²` / `1024×4096²` | **21.06 / 29.83 / 59.74 µs** | `512/1024×4096²` 端到端 **575.8 / 575.1 TF/s**（含完整 4 卡 A2A + 屏障） | `rel<=0.0047` OK |
+| Fused `GEMM+A2A` (`BF16`) | `128×2048²` / `512×4096²` / `1024×4096²` | **30.72 / 51.84 / 110.44 µs** | `512/1024×4096²` 端到端 **331.4 / 311.1 TF/s** | `rel<=0.0046` OK |
+| Fused `GEMM+AG` | `BF16` `256×2048²` / `MXFP8` `256×4096²` | **203.43 / 203.33 µs** | 1-kernel 零 staging 广播 | `rel<=0.0047` OK |
+| Fused `GEMM+AR` | `BF16` `256×4096×2048` / `MXFP8` `512×4096²` | **51.65 / 64.87 µs** | 零拷贝对称 partial + 内联屏障 + AR，**264.8 TF/s** e2e | `rel<=0.0048` OK |
+
+```bash
+# MI450 (gfx1250) 节点内通信与通算融合校验和基准
+AMDGPU_JIT_ARCH=gfx1250 MORI_ENABLE_SDMA=1 MORI_SOCKET_IFNAME=lo \
+  torchrun --standalone --nproc_per_node=4 python/tests/test_mori_g1250.py
+```
