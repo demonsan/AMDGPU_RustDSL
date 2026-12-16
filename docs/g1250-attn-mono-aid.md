@@ -5,8 +5,8 @@ This note separates three decisions: route work to a requester, pack weights for
 
 Two [joint layouts](#joint-aid-placement) are implemented as explicit opt-in BM128 W16 symbols, separate from the [upper-PV diagnostic](#upper-pv-only-implemented-opt-in):
 
-* `_joint_hw` (9 TDM) combines dynamic routing with W/SW placement for WQ_B, WO_A and WO_B, grouped O/SA placement and one map for the full `[16,80)` MiB partial arena, including producer-keyed S6 reads. **GPU verification and crossover timing have not run.**
-* `_joint_qy_hw` (27 TDM) adds Q/ML/Y/YS placement with split TDM for Q and Y. **Static verification only; runtime launch paths reject it.**
+* `_joint_hw` (9 TDM) combines dynamic routing with W/SW placement for WQ_B, WO_A and WO_B, grouped O/SA placement and one map for the full `[16,80)` MiB partial arena, including producer-keyed S6 reads. **One verify-only attempt completed 19 parity calls but was EXCLUDED from qualification. No timing process ran.**
+* `_joint_qy_hw` (27 TDM) adds Q/ML/Y/YS placement with split TDM for Q and Y. **Static only; never loaded or run.**
 
 Use normalized AID labels 0 and 1 for both requesters and address homes. Their correspondence is an SPX/NPS1 observation, not a silicon guarantee.
 A mismatch means a modeled AID crossing, not generic cross-die traffic, a cache miss, an HBM transaction or a latency prediction.
@@ -95,7 +95,7 @@ for t in accepted rotations, WG in range(256), tid in range(512):
     record mask, padding and each in-bounds source row [base+r*stride, base+r*stride+width)
 ```
 
-For these byte tiles [descriptor construction](../crates/amdgpu-dsl/src/lib.rs#L4381) gives `g1[0] & 65535` for the mask and `g1[3] >> 16`, `g1[4]`, `g1[5]` for width, height, stride.
+For these byte tiles [descriptor construction](../crates/amdgpu-dsl/src/lib.rs#L4441) gives `g1[0] & 65535` for the mask and `g1[3] >> 16`, `g1[4]`, `g1[5]` for width, height, stride.
 Count wave 0 of **each** participating WG for Quad multicast and all 16 waves for S4 unicast, before any merging.
 For PV, repeat each rotation separately with uniform conflict flags 0/8/4/2 (share widths 8/4/2/1), stepping by two rows within each pass and retaining masks.
 This does not cover mixed flags, every mask or indirect KV addresses.
@@ -186,25 +186,29 @@ The reserved scratch tail holds 32 × 32 B records starting at `90 MiB - 2048 B`
 * `w3`: scratch pages 8–39, one bit per page of the partial arena. For `g = x >> 14`, the phase bit is `(w3 >> (g >> 6)) & 1`.
 * `w4`: bits 0–2 cover scratch pages 40–42 (A/SA). Bits 3–7 cover pages 3–7 (Q/ML/Y/YS) for `_joint_qy_hw` and are zero for `_joint_hw`.
 
-**Reverse (`remote`) changes placement, never dynamic routing.** Keep the measured phases intact. XOR all five fields with `(0x1fffff, 0x1ffff, 0x1fffff, 0xffffffff, 0x7)` respectively (`0xff` for the last mask in the static Q/Y layout). Use the same complemented maps for host W/SW scatter and the table entry, so both ends of every scratch handoff also agree. For reverse `_joint_hw`, [`mla_error`](../tools/mi450/g1250_fam_attn_mono.py#L1287) gathers A/SA with the matching `aux_bits ^ 7`.
+**Reverse (`remote`) changes placement, never dynamic routing.** Keep the measured phases intact. XOR all five fields with `(0x1fffff, 0x1ffff, 0x1fffff, 0xffffffff, 0x7)` respectively (`0xff` for the last mask in the static Q/Y layout). Use the same complemented maps for host W/SW scatter and the table entry, so both ends of every scratch handoff also agree. For reverse `_joint_hw`, [`mla_error`](../tools/mi450/g1250_fam_attn_mono.py#L1304) gathers A/SA with the matching `aux_bits ^ 7`.
 
 #### Static manifest and CPU verification
 
 The read-only IR auditor [`audit_bm128_w16_aid`](../crates/amdgpu-kernels/src/mono/aid_cert.rs) checks `route_hw`, `pv_hi_hw` and both joint symbols before lowering. It checks stages, synchronization, metadata and tensor descriptors, scratch lifetimes and aliasing. It enumerates all 256 WGs for all five accepted keys to check routing and logical producer–consumer pairs. Active and masked address checks use boundary cases, not an exhaustive proof. The certificate explicitly reports `static_logical_model_only: true`.
 
-| BM128 W16 | ASM lines | VGPR/SGPR | Spills | Buffer loads | Buffer stores | `s_load` | TDM | Atomics | `wait_alu` | Barrier waits |
+| BM128 W16 | Recognized instructions | VGPR/SGPR | Spills | Buffer loads | Buffer stores | `s_load` | TDM | Atomics | `wait_alu` | Barrier waits |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
-| `route_hw` | 11,543 | 256/75 | 0 | 341 | 73 | 36 | 9 | 27 | 566 | 127 |
-| `joint_hw` | 11,943 | 256/75 | 0 | 350 | 73 | 37 | 9 | 27 | 588 | 127 |
-| `joint_qy_hw` | 12,805 | 256/75 | 0 | 352 | 73 | 37 | 27 | 27 | 583 | 127 |
+| `route_hw` | 11,525 | 256/75 | 0 | 341 | 73 | 36 | 9 | 27 | 559 | 127 |
+| `joint_hw` | 11,926 | 256/75 | 0 | 350 | 73 | 37 | 9 | 27 | 584 | 127 |
+| `joint_qy_hw` | 12,788 | 256/75 | 0 | 352 | 73 | 37 | 27 | 27 | 578 | 127 |
 
-These are static counts. In the 23-object manifest, **21/21 prior objects** retained both their ASM and code-object (CO) hashes. **131 selected Rust tests** (including `aid_cert` and `hang_rules_1250`) and **151 Python host tests** passed.
+These static counts use the newer backend. An independent rebuild without the joint feature matched both ASM and code-object (CO) hashes for **21/21 prior variants** in the 23-object set built with the **same newer backend**. This comparison does not extend across backend versions.
+
+CPU checks passed for the updated joint scope: 10/10 stage tests, 8/8 integration tests, 87/87 `hang_rules_1250` tests, 144 Mono Host unit tests and 9 ordinary Host unit tests.
 
 #### Split API and GPU status
 
-**GPU verification and crossover timing for `_joint_hw` have not run yet:** the shared GPU was occupied. `_joint_qy_hw` is static-only and refused by the [runtime launch paths](../tools/mi450/g1250_fam_attn_mono.py). There are no latency or traffic results for either joint variant.
+One verify-only GPU attempt for 9-TDM `_joint_hw` completed **19 in-process parity calls against the [local reference](g1250-attn-mono.md#numerics-and-validation)**: five shared cases (including the adversarial case), two BM128 controls (stock and `route_hw`) and six each for `local` and `remote`. Immediate postflight showed another client and its queues, so exclusive access could not be confirmed. **EXCLUDED from qualification.** No timed process ran. The observation establishes neither contention nor any performance effect.
 
-After the [mandatory preflight](g1250-attn-mono.md#mandatory-launch-protocol), [`run_joint_only`](../tools/mi450/g1250_mono_joint.py) accepts **only `_joint_hw`** as the joint candidate. It requires seven distinct checked handles: stock BM16/48/80/96/128, BM128 `route_hw` and BM128 `joint_hw`. Verification (`verify_only=True`) supports `seq_len` 8/4/2/1; timing requires 8.
+The 27-TDM `_joint_qy_hw` remains static only; it was never loaded or run. The [v2 shim](../tools/mi450/g1250_fam_attn_mono.py#L262) rejects the static-only name on load and checks the actual HIP kernel name again at [dispatch](../tools/mi450/g1250_fam_attn_mono.py#L332).
+
+After the [mandatory preflight](g1250-attn-mono.md#mandatory-launch-protocol), [`run_joint_only`](../tools/mi450/g1250_mono_joint.py#L148) requires seven distinct, valid live handles: stock BM16/48/80/96/128, BM128 `route_hw` and BM128 `joint_hw`. Before calibration, `mono_check_fn` compares each name returned by `hipKernelNameRef` with the expected symbol. A name match does not identify the binary: the caller must verify and retain each expected CO and its loaded module throughout the run. Verification (`verify_only=True`) supports `seq_len` 8/4/2/1; timing requires 8.
 
 The runner probes each endpoint's `[16,86)` MiB scratch window and each W/SW store twice. It requires 19 parity checks covering both orientations, tails and changed SWA before timing. The planned comparisons are `route_aa`, `route_vs_local` and `local_vs_remote`. X/Y keep their scratch and weight banks through crossover; both graphs retire before repacking and checking the records for the next phase.
 
@@ -247,7 +251,7 @@ The five fixed comparisons are `route_aa` (noise), `route_vs_identity` (address 
 
 #### Evidence and limits
 
-* **Static comparison.** In the earlier 20→21 object manifest, all 20 prior assembly and code-object hashes matched. Relative to `route_hw`, recognized assembly lines were 11,543→11,564, `s_load` 36→37 and total `s_wait_alu` 566→571. Both had 256 VGPRs, 75 SGPRs, no spills or private scratch, 320 KiB LDS, 512 threads/WG and 16 WGs/cluster. Both had 341 buffer loads, 73 buffer stores, nine TDM, 27 atomics, one HW read and 127 barrier waits. These are static counts, not dynamic traffic.
+* **Historical static comparison (before the backend update).** In the earlier 20→21 object manifest, all 20 prior assembly and code-object hashes matched. Relative to `route_hw`, recognized assembly lines were 11,543→11,564, `s_load` 36→37 and total `s_wait_alu` 566→571. Both had 256 VGPRs, 75 SGPRs, no spills or private scratch, 320 KiB LDS, 512 threads/WG and 16 WGs/cluster. Both had 341 buffer loads, 73 buffer stores, nine TDM, 27 atomics, one HW read and 127 barrier waits. These are static counts, not dynamic traffic.
 * **Address checks.** The [Rust IR test](../crates/amdgpu-kernels/tests/attn_mono_1250.rs#L607) confines map uses to PV vector offsets: **8 stores + 32 loads** (static B128 instructions, paired at immediates 0 and 16, `RW_SE`). A separate offline IR audit covered **90 cases**: five keys × three controls × six cases each (M=128 with uniform share widths 8/4/2/1, M=97 width 1 and M=1 width 4). It checked active addresses against the absolute pairs and inactive accesses against the masks, not all mixed sharing patterns or physical homes.
 * **Correctness.** One verify-only process succeeded and two timed processes completed. All three had zero weak pages and minimum class agreement 1.0. Each passed **25 parity calls**: five shared cases, BM128 stock and route, then six per PV control, including tails and changed-SWA graph replay. **Only for M=128, `seq_len=8`**, after the synchronized repeat and before changing SWA, all three controls matched `route_hw` bitwise on the entire **32 MiB** upper PV gathered in logical order and on `h_out`, `x_ffn`, `gates_out` and `win_kv`. This is not bitwise agreement with the FP32 reference or a production guarantee.
 

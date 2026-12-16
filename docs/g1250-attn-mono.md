@@ -27,7 +27,9 @@ One persistent dispatch runs all seven [stages](../crates/amdgpu-stage/src/g1250
 
 **Upper PV (BM128 W16, split API only).** The opt-in `dsv41_attn_mono_g1250_bm128_pv_hi_hw` changes only the upper part of S3's internal FP32 handoff, not grouped S3→S4 activations or weights. Verification succeeded; both timing processes were excluded in full. See the [address map, `run_pv_only` API and evidence limits](g1250-attn-mono-aid.md#upper-pv-only-implemented-opt-in).
 
-* **[Joint AID placement](g1250-attn-mono-aid.md#joint-aid-placement) (BM128 W16).** `_joint_hw` is a 9-TDM opt-in with CPU/IR/CO checks complete; GPU verification and crossover timing are pending. `_joint_qy_hw` is a 27-TDM static-only candidate.
+* **[Joint AID placement](g1250-attn-mono-aid.md#joint-aid-placement) (BM128 W16).** One verify-only attempt for 9-TDM `_joint_hw` completed **19 in-process parity calls against the [local reference](#numerics-and-validation)**: five shared cases (including the adversarial case), two BM128 controls (stock and `route_hw`) and six per orientation (`local`, `remote`). Immediate postflight showed another client and its queues, so exclusive access could not be confirmed. **EXCLUDED from qualification.** No timed process ran. The observation establishes neither contention nor any performance effect.
+
+  The 27-TDM `_joint_qy_hw` is static only and was never loaded or run. The [v2 shim](../tools/mi450/g1250_fam_attn_mono.py#L262) rejects the static-only name on load and dispatch. Before calibration, [`run_joint_only`](../tools/mi450/g1250_mono_joint.py#L148) checks the actual HIP kernel name of each of seven distinct, valid live handles (stock BM16/48/80/96/128, BM128 `route_hw` and BM128 `joint_hw`) against its expected symbol. The caller must still verify and retain each expected code object (CO) and its loaded module throughout the run.
 
 **Evidence limits.** Timings compare whole kernels, not isolated gains from fusion, multicast, scheduling or cache locality. BM128 W16 uses `reorder,ldshoist` and register compaction; check cluster metadata, 320 KiB LDS, ≤256 VGPRs and zero private scratch. Passing these checks or reducing static instruction counts does not predict latency.
 
@@ -35,9 +37,9 @@ One persistent dispatch runs all seven [stages](../crates/amdgpu-stage/src/g1250
 
 The four learned RMSNorms above use `1e-20`. Q normalization happens **before WQ_B**. There is no additional per-head norm after it.
 
-**Uncorrected discrepancy: mHC gate statistics only.** The separate gate RMS over 4 × 5,120 = 20,480 values uses `rsqrt(mean(r²) + 1e-6)` in both [Rust](../crates/amdgpu-stage/src/g1250_attn_mono.rs#L810-L813) and the [local `delayed_seam_mhc_ref`](../tools/mi450/g1250_fam_attn_mono.py#L585). The published DeepSeek-V4.1-Flash reference (revision `314113f8a7da`, `inference/model.py` lines 950–957 and `config.json`) uses `norm_eps=1e-20` here; `hc_eps=1e-6` is for HC/Sinkhorn. Local parity cannot detect this shared discrepancy. It is independent of BF16 approximation and routing; no fix, model equivalence or timing effect is claimed.
+**Uncorrected discrepancy: mHC gate statistics only.** The separate gate RMS over 4 × 5,120 = 20,480 values uses `rsqrt(mean(r²) + 1e-6)` in both [Rust](../crates/amdgpu-stage/src/g1250_attn_mono.rs#L810-L813) and the [local `delayed_seam_mhc_ref`](../tools/mi450/g1250_fam_attn_mono.py#L614). The published DeepSeek-V4.1-Flash reference (revision `314113f8a7da`, `inference/model.py` lines 950–957 and `config.json`) uses `norm_eps=1e-20` here; `hc_eps=1e-6` is for HC/Sinkhorn. Local parity cannot detect this shared discrepancy. It is independent of BF16 approximation and routing; no fix, model equivalence or timing effect is claimed.
 
-[`verify_bucket`](../tools/mi450/g1250_fam_attn_mono.py#L1311) requires exact repeat outputs and untouched SWA rows; weight placement checks W/SW byte round trips. Stock and candidates use the same local reference. Agreement is tolerance-based (output cosine thresholds and worst-token MLA relative L2 < 0.05), not bitwise FP32 agreement.
+[`verify_bucket`](../tools/mi450/g1250_fam_attn_mono.py#L1328) requires exact repeat outputs and untouched SWA rows; weight placement checks W/SW byte round trips. Stock and candidates use the same local reference. Agreement is tolerance-based (output cosine thresholds and worst-token MLA relative L2 < 0.05), not bitwise FP32 agreement.
 
 ## Mandatory launch protocol
 
@@ -220,7 +222,7 @@ After `verify_cluster_launch`, call [`run_weight_only(shim, handles, device, obs
 
 Only the selected W and SW move. Routing, linear activation scratch, other weights, TDM and cache policies stay as in `route_hw`. Timed X/Y endpoints each keep an independent bank of 16 double-probed stores. Retire graphs before swapping roles and repacking in place; check bytes outside timing. Each store has 21 aligned 2 MiB pages: 40 MiB W followed by a dedicated SW page. Linear SW is **40 KiB**; placed SW is **64 KiB** including zero padding. The [launch word](../tools/mi450/g1250_mono_queue.py) uses bits 0–19 for W phases and bit 20 for SW, all higher bits zero. `remote` complements all 21 bits at **both host scatter and kernel decode**, never the task route.
 
-**Static assembly manifest, not timings.** `asm_lines` counts recognized static instruction lines, not bytes. `wait_alu` counts all `s_wait_alu` instructions, not just full drains. For comparison, ordinary BM128 W16 stock uses 256/80 VGPR/SGPR, 11,432 such lines and 561 total `s_wait_alu` instructions.
+**Historical static assembly manifest (before the backend update), not timings.** `asm_lines` counts recognized static instruction lines, not bytes. `wait_alu` counts all `s_wait_alu` instructions, not just full drains. In that manifest, ordinary BM128 W16 stock used 256/80 VGPR/SGPR, 11,432 such lines and 561 total `s_wait_alu` instructions.
 
 | BM128 W16 | `asm_lines` | VGPR/SGPR | `wait_alu` | `s_load` |
 |---|---:|---:|---:|---:|

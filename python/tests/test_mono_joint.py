@@ -107,6 +107,11 @@ class JointTests(unittest.TestCase):
     def setUp(self):
         self.handles = {m.kernel_symbol(bm): bm for bm in (16, 48, 80, 96, 128)}
         self.handles.update({ROUTE: 129, JOINT: 130})
+        # The loaded functions keep their identities even if the caller relabels them.
+        loaded = {fn: name.encode("ascii") for name, fn in self.handles.items()}
+        loaded[131] = QY.encode("ascii")
+        self.shim = mock.Mock(spec=["mono_check_fn", "mono_launch_cluster"])
+        self.shim.mono_check_fn.side_effect = lambda fn, expected: int(loaded.get(fn) != expected)
         self.trace = []
         self.addresses = count(1 << 44, 128 << 20)
         self.cuda = mock.Mock()
@@ -157,7 +162,7 @@ class JointTests(unittest.TestCase):
         return phase, 0, [.95] * 8, 4
 
     def invoke(self, **kwargs):
-        return joint.run_joint_only("shim", self.handles, DEVICE, "observer", "probe", **kwargs)
+        return joint.run_joint_only(self.shim, self.handles, DEVICE, "observer", "probe", **kwargs)
 
     def test_preconditions_before_observation(self):
         for name in tuple(self.handles):
@@ -183,10 +188,32 @@ class JointTests(unittest.TestCase):
         namespace = vars(joint).copy()
         exec(compile(inspect.getsource(joint.run_joint_only), joint.__file__, "exec", optimize=1), namespace)
         with self.assertRaisesRegex(RuntimeError, "assertions enabled"):
-            namespace["run_joint_only"]("shim", self.handles, DEVICE, "observer", "probe")
+            namespace["run_joint_only"](self.shim, self.handles, DEVICE, "observer", "probe")
+        self.shim.mono_check_fn.assert_not_called()
         self.observe.assert_not_called()
         self.loader.assert_not_called()
         self.verify.assert_not_called()
+
+    def test_mislabeled_handles_stop_before_observation(self):
+        swapped = {m.kernel_symbol(16): 48, m.kernel_symbol(48): 16}
+        for changes, verify_only in ((swapped, False), ({JOINT: ctypes.c_void_p(131)}, True)):
+            with self.subTest(changes=changes), mock.patch.dict(self.handles, changes), \
+                    self.assertRaisesRegex(ValueError, "HIP function handle does not match"):
+                self.invoke(verify_only=verify_only)
+        self.shim.mono_check_fn.assert_called_with(131, JOINT.encode("ascii"))
+        self.observe.assert_not_called()
+        self.loader.assert_not_called()
+        self.verify.assert_not_called()
+        self.shim.mono_launch_cluster.assert_not_called()
+
+    def test_missing_identity_check_stops_before_observation(self):
+        del self.shim.mono_check_fn
+        with self.assertRaisesRegex(RuntimeError, "mono_check_fn"):
+            self.invoke()
+        self.observe.assert_not_called()
+        self.loader.assert_not_called()
+        self.verify.assert_not_called()
+        self.shim.mono_launch_cluster.assert_not_called()
 
     def test_untrusted_second_scratch_read_stops_before_parity(self):
         def corrupt(window):
@@ -291,6 +318,8 @@ class JointTests(unittest.TestCase):
             scatter.assert_not_called()
 
     def check_calibration(self, result, verify_only, seq):
+        self.assertCountEqual(self.shim.mono_check_fn.call_args_list,
+                              [mock.call(fn, name.encode("ascii")) for name, fn in self.handles.items()])
         json.dumps(result, allow_nan=False)
         self.assertIs(result["verify_only"], verify_only)
         self.assertEqual(result["seq_len"], seq)

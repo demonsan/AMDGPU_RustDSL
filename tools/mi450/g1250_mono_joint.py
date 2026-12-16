@@ -146,7 +146,7 @@ def _compare(shim, handles, device, seq_len, scratch, banks, originals, check_li
 
 
 def run_joint_only(shim, handles, device, observer, probe_path, *, verify_only=False, seq_len=8):
-    """Use checked symbols after verify_cluster_launch. Admission applies to the entire timed run."""
+    """Run after verify_cluster_launch. Keep all HIP functions and their modules live throughout the run."""
     if not __debug__:
         raise RuntimeError("verification requires assertions enabled")
     if type(seq_len) is not int or seq_len not in m.PAIR_SEQ_LENS or type(verify_only) is not bool:
@@ -158,6 +158,12 @@ def run_joint_only(shim, handles, device, observer, probe_path, *, verify_only=F
     if set(handles) != names or len(set(handles.values())) != 7:
         raise ValueError("expected seven distinct stock, route_hw and joint_hw handles")
     cal._check_device(m.torch, device)
+    check_fn = getattr(shim, "mono_check_fn", None)
+    if not callable(check_fn):
+        raise RuntimeError("joint diagnostics require a shim with mono_check_fn")
+    for name in sorted(names):
+        if check_fn(handles[name], name.encode("ascii")) != 0:
+            raise ValueError(f"HIP function handle does not match {name}")
     stream = m.torch.cuda.current_stream(device)
     result = dict(verify_only=verify_only, seq_len=seq_len, observations={}, scratch={}, weights={})
     workspaces, pinned, storage = [], [], []

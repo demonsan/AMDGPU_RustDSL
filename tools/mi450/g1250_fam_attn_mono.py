@@ -233,8 +233,10 @@ TRACE_BASELINE_US = {
 
 _HIP_SHIM_CPP = r"""
 #include <hip/hip_runtime.h>
+#include <hip/hip_runtime_api.h>
 #include <cstdint>
 #include <cstdio>
+#include <cstring>
 
 // Post-replay full-chip FMA proxy: all 256 WGs x 512 threads work, only one lane samples.
 __global__ void mono_sclk_sample_k(uint64_t* out, int iters) {
@@ -257,9 +259,21 @@ __global__ void mono_sclk_sample_k(uint64_t* out, int iters) {
     if (acc == -999999.0f) out[2] = 1;
 }
 
+static bool mono_runnable_name(const char* name) {
+    return name && *name && std::strcmp(name, "dsv41_attn_mono_g1250_bm128_joint_qy_hw") != 0;
+}
+
 extern "C" {
 
+int mono_check_fn(hipFunction_t fn, const char* expected) {
+    if (!fn || !expected) return (int)hipErrorInvalidValue;
+    const char* actual = hipKernelNameRef(fn);
+    if (!mono_runnable_name(actual) || std::strcmp(actual, expected) != 0) return (int)hipErrorInvalidValue;
+    return 0;
+}
+
 int mono_load_fn(const char* co_path, const char* sym, void** out_mod, void** out_fn) {
+    if (!mono_runnable_name(sym)) return (int)hipErrorInvalidValue;
     hipModule_t mod = nullptr;
     hipFunction_t fn = nullptr;
     hipError_t e = hipModuleLoad(&mod, co_path);
@@ -315,6 +329,7 @@ int mono_launch_cluster(
     };
     // A non-cluster fallback is invalid for multicast and grid synchronization.
     if (gx != 256 || (thr != 512 && thr != 256) || cx != 16 || karg_size != 288) return (int)hipErrorInvalidValue;
+    if (!fn || !mono_runnable_name(hipKernelNameRef(fn))) return (int)hipErrorInvalidValue;
     HIP_LAUNCH_CONFIG lc{};
     lc.gridDimX = gx; lc.gridDimY = 1; lc.gridDimZ = 1;
     lc.blockDimX = thr; lc.blockDimY = 1; lc.blockDimZ = 1;
@@ -334,7 +349,7 @@ int mono_launch_cluster(
 """
 
 def build_shim_libs(work_dir: Path):
-    shim_so = work_dir / "libmono_shim.so"
+    shim_so = work_dir / "libmono_shim_v2.so"
     if not shim_so.exists():
         cpp = work_dir / "mono_shim.cpp"
         cpp.write_text(_HIP_SHIM_CPP)
@@ -359,6 +374,8 @@ def build_shim_libs(work_dir: Path):
         ctypes.POINTER(ctypes.c_void_p),
     ]
     lib.mono_load_fn.restype = ctypes.c_int
+    lib.mono_check_fn.argtypes = [ctypes.c_void_p, ctypes.c_char_p]
+    lib.mono_check_fn.restype = ctypes.c_int
     lib.mono_launch_cluster.argtypes = [
         ctypes.c_void_p,
         ctypes.c_uint32,
